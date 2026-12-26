@@ -4,26 +4,32 @@ use super::*;
 use windows::Win32::Graphics::DirectWrite::{DWRITE_TEXT_ALIGNMENT, DWRITE_TEXT_ALIGNMENT_TRAILING};
 
 use windows::Win32::Graphics::Direct2D::{
-    Common::D2D1_GRADIENT_STOP, D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2,
-    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, ID2D1LinearGradientBrush, ID2D1RenderTarget,
+    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, ID2D1LinearGradientBrush,
 };
 
-fn gradient(dc: &ID2D1DeviceContext, a: Vector2, b: Vector2, from: Rgba, to: Rgba) -> Result<ID2D1LinearGradientBrush> {
-    let stops = [
+fn gradient(
+    dc: &ID2D1DeviceContext, cache: &RenderCache, a: Vector2, b: Vector2, from: Rgba, to: Rgba,
+) -> Result<ID2D1LinearGradientBrush> {
+    let ramp = cache.ramp(dc, &[
         D2D1_GRADIENT_STOP { position: 0., color: col(from) },
         D2D1_GRADIENT_STOP { position: 1., color: col(to) },
-    ];
+    ])?;
     unsafe {
-        let stops = ID2D1RenderTarget::CreateGradientStopCollection(dc, &stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)?;
         dc.CreateLinearGradientBrush(
-            &D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: a, endPoint: b }, None, &stops,
+            &D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: a, endPoint: b }, None, &ramp,
         )
     }
 }
 
+mod devices;
+mod notifications;
 mod performance;
+mod settings_page;
 mod weather;
+pub use devices::{bluetooth_rows, wifi_rows};
+pub use notifications::{draw_notifications_panel, notification_max_scroll, notification_panel_height};
 pub(super) use performance::draw_performance;
+pub(super) use settings_page::draw_settings;
 pub(super) use weather::{draw_weather, draw_weather_tile};
 
 const TRAY_COLUMNS: usize = 6;
@@ -32,21 +38,42 @@ const TRAY_PAD: f32 = 12.;
 const TRAY_TOP: f32 = 30.;
 const TRAY_ICON: f32 = 16.;
 
-pub fn popout_size(kind: PopoutKind, tray_count: usize, aspect: Option<f32>) -> (f32, f32) {
+/// Output devices listed in the volume popup.
+const OUTPUT_ROWS: usize = 6;
+const OUTPUT_ROW: f32 = 42.;
+
+/// What decides a popout's height.
+#[derive(Clone, Copy, Default)]
+pub struct PopoutContent {
+    pub tray_icons: usize,
+    pub preview_aspect: Option<f32>,
+    pub audio_outputs: usize,
+    pub wifi_switch: bool,
+    /// Rows in the Wi-Fi popup's network list.
+    pub wifi_rows: usize,
+    /// Rows in the Bluetooth popup's device list.
+    pub bluetooth_rows: usize,
+}
+
+pub fn popout_size(kind: PopoutKind, content: PopoutContent) -> (f32, f32) {
     match kind {
-        PopoutKind::ActiveWindow => match aspect {
+        PopoutKind::ActiveWindow => match content.preview_aspect {
             Some(ratio) => {
                 let width = (ratio * 292.).clamp(228., 392.);
                 (width + 32., 84. + (width / ratio).clamp(112., 292.))
             }
             None => (268., 78.),
         },
-        PopoutKind::Audio => (334., 202.),
-        PopoutKind::Network | PopoutKind::Bluetooth => (308., 132.),
+        PopoutKind::Audio => {
+            let rows = content.audio_outputs.min(OUTPUT_ROWS);
+            (334., 202. + if rows > 0 { 23. + rows as f32 * OUTPUT_ROW } else { 0. })
+        }
+        PopoutKind::Network => (308., devices::network_height(content)),
+        PopoutKind::Bluetooth => (308., devices::bluetooth_height(content)),
         PopoutKind::Battery => (324., 206.),
         PopoutKind::TrayOverflow => (
             TRAY_PAD * 2. + TRAY_COLUMNS as f32 * TRAY_CELL,
-            TRAY_TOP + tray_count.div_ceil(TRAY_COLUMNS).max(1) as f32 * TRAY_CELL + TRAY_PAD,
+            TRAY_TOP + content.tray_icons.div_ceil(TRAY_COLUMNS).max(1) as f32 * TRAY_CELL + TRAY_PAD,
         ),
         PopoutKind::None => (0., 0.),
     }
@@ -73,6 +100,18 @@ impl Hover {
     }
 }
 
+/// The palette for popups. Their cards sit on the glass, so they let it through
+/// by `layer_opacity`, like the pills on the bar.
+fn layered(snap: &RenderSnapshot<'_>) -> M3DarkPalette {
+    let a = &snap.config.appearance;
+    let layer = |base| snap.palette.layer_surface(base, a.surface_opacity, a.layer_opacity, snap.wall_luminance);
+    M3DarkPalette {
+        surface_container: layer(snap.palette.surface_container),
+        surface_container_high: layer(snap.palette.surface_container_high),
+        ..snap.palette.clone()
+    }
+}
+
 struct Panel<'a> {
     dc: &'a ID2D1DeviceContext,
     fonts: &'a FontEngine,
@@ -83,6 +122,21 @@ struct Panel<'a> {
 
 fn r(x: f32, y: f32, w: f32, h: f32) -> RectF {
     RectF::new(x, y, w, h)
+}
+
+fn mix(a: Rgba, b: Rgba, t: f32) -> Rgba {
+    let channel = |a: u8, b: u8| (f32::from(a) + (f32::from(b) - f32::from(a)) * t).round() as u8;
+    Rgba::new(channel(a.r, b.r), channel(a.g, b.g), channel(a.b, b.b), channel(a.a, b.a))
+}
+
+/// Picks a symbol from the Windows `EndpointFormFactor`.
+fn output_icon(form: u32) -> &'static str {
+    match form {
+        3 => "headphones",
+        5 => "headset_mic",
+        9 => "tv",
+        _ => "speaker",
+    }
 }
 
 impl<'a> Panel<'a> {
@@ -176,7 +230,7 @@ impl<'a> Panel<'a> {
         let (w, y) = (self.width(), self.height() - 55.);
         let b = r(14., y, w - 28., 40.);
         let active = hover.at(hits.len());
-        self.fill(b, 13., self.p.surface_container_high.with_alpha(0.76))?;
+        self.fill(b, 13., self.p.surface_container_high)?;
         self.fill(b, 13., self.p.primary.with_alpha(active * 0.16))?;
         let tint = self.p.primary;
         self.icon(r(26., y, 20., 40.), "settings", 17., tint)?;
@@ -249,6 +303,57 @@ impl<'a> Panel<'a> {
         hits.push(PanelHitRegion { rect: self.px(r(x, track_y - 14., span, 28.)), action: set });
         Ok(())
     }
+    /// A pill switch. `on` is the knob's animated position, 0 to 1.
+    fn switch(&self, b: RectF, on: f32, hot: f32) -> Result<()> {
+        let p = self.p;
+        let on = on.clamp(0., 1.);
+        self.fill(b, b.h * 0.5, mix(p.surface_container_highest, p.primary, on))?;
+        let (cx, cy) = (b.x + b.h * 0.5 + (b.w - b.h) * on, b.y + b.h * 0.5);
+        self.fill(r(cx - 14., cy - 14., 28., 28.), 14., p.primary.with_alpha(0.16 * hot))?;
+        let radius = 6. + 3. * on;
+        let knob = mix(p.outline, p.on_primary, on);
+        self.fill(r(cx - radius, cy - radius, 2. * radius, 2. * radius), radius, knob)
+    }
+    fn outputs(
+        &self,
+        y: f32,
+        outputs: &[AudioOutput],
+        hover: Hover,
+        hits: &mut Vec<PanelHitRegion>,
+    ) -> Result<()> {
+        if outputs.is_empty() {
+            return Ok(());
+        }
+        let (p, w) = (self.p, self.width());
+        self.line(18., y, w - 36.)?;
+        self.text(r(20., y + 6., w - 40., 18.), "Output", 12., p.on_surface_variant, DWRITE_TEXT_ALIGNMENT_LEADING, true)?;
+        // Keep the device in use visible when there are more than fit.
+        let mut shown: Vec<&AudioOutput> = outputs.iter().take(OUTPUT_ROWS).collect();
+        if let Some(active) = outputs.iter().skip(OUTPUT_ROWS).find(|o| o.active) {
+            shown[OUTPUT_ROWS - 1] = active;
+        }
+        for (i, output) in shown.into_iter().enumerate() {
+            let row = r(14., y + 27. + i as f32 * OUTPUT_ROW, w - 28., OUTPUT_ROW - 2.);
+            if output.active {
+                self.fill(row, 14., p.primary.with_alpha(0.14))?;
+            }
+            self.fill(row, 14., p.primary.with_alpha(0.12 * hover.at(hits.len())))?;
+            let tint = if output.active { p.primary } else { p.on_surface_variant };
+            self.icon(r(row.x + 10., row.y, 24., row.h), output_icon(output.form), 19., tint)?;
+            let (x, width) = (row.x + 44., row.w - 80.);
+            if output.detail.is_empty() {
+                self.text(r(x, row.y, width, row.h), &output.name, 13., p.on_surface, DWRITE_TEXT_ALIGNMENT_LEADING, true)?;
+            } else {
+                self.text(r(x, row.y + 4., width, 18.), &output.name, 13., p.on_surface, DWRITE_TEXT_ALIGNMENT_LEADING, true)?;
+                self.text(r(x, row.y + 21., width, 16.), &output.detail, 11., p.on_surface_variant, DWRITE_TEXT_ALIGNMENT_LEADING, false)?;
+            }
+            if output.active {
+                self.icon(r(row.right() - 32., row.y, 22., row.h), "check", 17., p.primary)?;
+            }
+            hits.push(PanelHitRegion { rect: self.px(row), action: PanelClickAction::AudioOutput(output.id.clone()) });
+        }
+        Ok(())
+    }
 }
 
 pub(super) fn media_slider(
@@ -267,30 +372,32 @@ pub fn draw_popout_panel(
     dc: &ID2D1DeviceContext,
     offset: POINT,
     fonts: &FontEngine,
+    cache: &RenderCache,
     snap: &RenderSnapshot<'_>,
     kind: PopoutKind,
     w: f32,
     h: f32,
     scale: f32,
     hover_tray: Option<usize>,
+    switch: f32,
     hover: Hover,
     hits: &mut Vec<PanelHitRegion>,
 ) -> Result<()> {
     hits.clear();
     start(dc, offset);
-    let p = snap.palette;
+    let p = &layered(snap);
     let ui = Panel::new(dc, fonts, p, r(0., 0., w, h), scale);
     let (w, h) = (ui.width(), ui.height());
     match kind {
         PopoutKind::ActiveWindow => {
-            let focused = snap.glaze.focused_window.as_ref();
+            let focused = snap.motionwm.focused_window.as_ref();
             let preview = snap
                 .active_preview
                 .filter(|a| Some(a.hwnd) == focused.map(|f| f.handle) && a.width > 0 && a.height > 0);
             let app = focused.map_or("Desktop", |f| f.process_name.trim_end_matches(".exe"));
             let title = focused.map_or("", |f| f.title.trim());
             let icon = r(20., 16., 38., 38.);
-            if !draw_active_icon(dc, snap, ui.px(icon)) {
+            if !draw_active_icon(dc, cache, snap, ui.px(icon)) {
                 ui.fill(icon, 13., p.primary.with_alpha(0.14))?;
                 ui.icon(icon, app_category_icon(app), 21., p.primary)?;
             }
@@ -320,40 +427,11 @@ pub fn draw_popout_panel(
             ui.slider(15., false, snap.audio, hover, hits)?;
             ui.line(76., 73., w - 98.)?;
             ui.slider(82., true, snap.audio, hover, hits)?;
+            ui.outputs(137., &snap.audio.outputs, hover, hits)?;
             ui.settings("Sound settings", "ms-settings:sound", hover, hits)?;
         }
-        PopoutKind::Network => {
-            let n = snap.network;
-            let (title, sub) = if !n.connected {
-                ("Network", "Disconnected".into())
-            } else if n.is_ethernet {
-                ("Ethernet", "Connected".into())
-            } else {
-                (
-                    if n.ssid.is_empty() { "Wi-Fi" } else { n.ssid.as_str() },
-                    format!("Connected  ·  {}% signal", n.signal_pct),
-                )
-            };
-            ui.summary(network_icon(n), title, &sub, n.connected)?;
-            ui.settings(
-                "Network settings",
-                if n.is_ethernet { "ms-settings:network-ethernet" } else { "ms-settings:network-wifi" },
-                hover,
-                hits,
-            )?;
-        }
-        PopoutKind::Bluetooth => {
-            let b = snap.bluetooth;
-            let detail = match (b.available, b.powered, b.connected_count) {
-                (false, _, _) => "No adapter detected".into(),
-                (_, false, _) => "Off".into(),
-                (_, true, 0) => "On".into(),
-                (_, true, 1) => "1 device connected".into(),
-                (_, true, n) => format!("{n} devices connected"),
-            };
-            ui.summary(if b.powered { "bluetooth" } else { "bluetooth_disabled" }, "Bluetooth", &detail, b.powered)?;
-            ui.settings("Bluetooth settings", "ms-settings:bluetooth", hover, hits)?;
-        }
+        PopoutKind::Network => devices::network(&ui, snap, switch, hover, hits)?,
+        PopoutKind::Bluetooth => devices::bluetooth(&ui, snap, switch, hover, hits)?,
         PopoutKind::Battery => {
             let b = snap.battery;
             let status = if b.charging {
@@ -369,10 +447,15 @@ pub fn draw_popout_panel(
                 [("eco", "Saver"), ("balance", "Balanced"), ("bolt", "Performance")].into_iter().enumerate()
             {
                 let tile = r(14. + i as f32 * (bw + 8.), 77., bw, 62.);
-                ui.fill(tile, 15., p.surface_container)?;
+                let (fill, icon, text) = if b.mode == Some(i as u8) {
+                    (p.primary_container, p.on_primary_container, p.on_primary_container)
+                } else {
+                    (p.surface_container, p.primary, p.on_surface)
+                };
+                ui.fill(tile, 15., fill)?;
                 ui.fill(tile, 15., p.primary.with_alpha(0.16 * hover.at(hits.len())))?;
-                ui.icon(r(tile.x, 84., bw, 24.), glyph, 20., p.primary)?;
-                ui.text(r(tile.x, 110., bw, 20.), label, 12., p.on_surface, DWRITE_TEXT_ALIGNMENT_CENTER, true)?;
+                ui.icon(r(tile.x, 84., bw, 24.), glyph, 20., icon)?;
+                ui.text(r(tile.x, 110., bw, 20.), label, 12., text, DWRITE_TEXT_ALIGNMENT_CENTER, true)?;
                 hits.push(PanelHitRegion { rect: ui.px(tile), action: PanelClickAction::PowerProfile(i as u8) });
             }
             ui.settings("Power settings", "ms-settings:powersleep", hover, hits)?;
@@ -395,8 +478,9 @@ pub fn draw_popout_panel(
                 if hover.index == Some(i) {
                     ui.fill(tile, 9., p.primary.with_alpha(0.18 * hover.at(i)))?;
                 }
-                if let Some((iw, ih, bytes)) = entry.icon_bgra.as_deref() {
-                    draw_bgra_bitmap(dc, *iw, *ih, bytes, ui.px(r(x + inset, y + inset, TRAY_ICON, TRAY_ICON)))?;
+                if let Some(source) = &entry.icon_bgra {
+                    let dst = ui.px(r(x + inset, y + inset, TRAY_ICON, TRAY_ICON));
+                    draw_bitmap(dc, &cache.icon(dc, source)?, dst)?;
                 }
                 hits.push(PanelHitRegion { rect: ui.px(tile), action: PanelClickAction::TrayClick(i) });
             }
@@ -414,15 +498,25 @@ pub fn draw_session_panel(
     w: f32,
     h: f32,
     scale: f32,
+    switch: f32,
     hover: Hover,
     hits: &mut Vec<PanelHitRegion>,
 ) -> Result<()> {
     hits.clear();
     start(dc, offset);
-    let p = snap.palette;
+    let p = &layered(snap);
     let ui = Panel::new(dc, fonts, p, r(0., 0., w, h), scale);
     let w = ui.width();
     ui.title(r(24., 15., w - 48., 26.), "Session")?;
+    let awake = r(12., 46., w - 24., 42.);
+    let hot = hover.at(hits.len());
+    ui.fill(awake, 14., p.surface_container)?;
+    ui.fill(awake, 14., p.primary.with_alpha(0.14 * hot))?;
+    ui.icon(r(24., awake.y, 26., awake.h), "coffee", 20., p.primary)?;
+    ui.text(r(58., awake.y, w - 122., awake.h), "Keep awake", 13., p.on_surface, DWRITE_TEXT_ALIGNMENT_LEADING, true)?;
+    ui.switch(r(w - 62., 56., 40., 22.), switch, hot)?;
+    hits.push(PanelHitRegion { rect: ui.px(awake), action: PanelClickAction::KeepAwake });
+    ui.line(24., 96., w - 48.)?;
     let items = [
         ("lock", "Lock", "lock"),
         ("bedtime", "Sleep", "sleep"),
@@ -430,17 +524,15 @@ pub fn draw_session_panel(
         ("restart_alt", "Restart", "reboot"),
         ("power_settings_new", "Shut down", "shutdown"),
     ];
-    let row = (ui.height() - 79.) / 5.;
+    let row = (ui.height() - 135.) / 5.;
     for (i, (icon, label, action)) in items.into_iter().enumerate() {
-        let y = 48. + i as f32 * row + if i >= 3 { 16. } else { 0. };
+        let y = 104. + i as f32 * row + if i >= 3 { 16. } else { 0. };
         if i == 3 {
             ui.line(24., y - 9., w - 48.)?;
         }
         let rect = r(12., y, w - 24., row - 2.);
         let color = if i == 4 { p.error } else { p.primary };
-        if hover.index == Some(i) {
-            ui.fill(rect, 14., color.with_alpha(0.14 * hover.at(i)))?;
-        }
+        ui.fill(rect, 14., color.with_alpha(0.14 * hover.at(hits.len())))?;
         ui.icon(r(24., y, 26., rect.h), icon, 21., color)?;
         ui.text(
             r(64., y, w - 80., rect.h),
@@ -505,114 +597,12 @@ pub fn draw_osd_panel(
     ui.text(r(0., h - 39., w, 23.), &label, 13., accent, DWRITE_TEXT_ALIGNMENT_CENTER, true)
 }
 
-pub fn draw_notifications_panel(
-    dc: &ID2D1DeviceContext,
-    offset: POINT,
-    fonts: &FontEngine,
-    snap: &RenderSnapshot<'_>,
-    toast: Option<&NotificationItem>,
-    first: usize,
-    w: f32,
-    h: f32,
-    scale: f32,
-    hover: Hover,
-    hits: &mut Vec<PanelHitRegion>,
-) -> Result<()> {
-    hits.clear();
-    start(dc, offset);
-    let p = snap.palette;
-    let ui = Panel::new(dc, fonts, p, r(0., 0., w, h), scale);
-    let (w, h) = (ui.width(), ui.height());
-    let items = if let Some(one) = toast {
-        std::slice::from_ref(one)
-    } else {
-        ui.text(r(22., 16., w - 126., 30.), "Notifications", 18., p.on_surface, DWRITE_TEXT_ALIGNMENT_LEADING, true)?;
-        if snap.notifications.is_empty() {
-            ui.icon(r(0., h * 0.36, w, 50.), "notifications_none", 36., p.primary)?;
-            return ui.text(
-                r(0., h * 0.36 + 53., w, 24.),
-                "All caught up",
-                14.,
-                p.on_surface_variant,
-                DWRITE_TEXT_ALIGNMENT_CENTER,
-                false,
-            );
-        }
-        let clear = r(w - 98., 15., 80., 32.);
-        ui.fill(clear, 16., p.surface_container_high)?;
-        ui.fill(clear, 16., p.primary.with_alpha(0.16 * hover.at(0)))?;
-        ui.text(clear, "Clear all", 12.5, p.primary, DWRITE_TEXT_ALIGNMENT_CENTER, true)?;
-        hits.push(PanelHitRegion { rect: ui.px(clear), action: PanelClickAction::NotifClearAll });
-        let count = snap.notifications.len();
-        let visible = ((h - 62.) / 96.).round().max(1.) as usize;
-        let first = first.min(count.saturating_sub(visible));
-        if count > visible {
-            let track = h - 80.;
-            let step = track / count as f32;
-            ui.fill(
-                r(w - 9., 63. + step * first as f32, 3., (step * visible as f32).max(3.)),
-                1.5,
-                p.outline.with_alpha(0.6),
-            )?;
-        }
-        &snap.notifications[first..]
-    };
-    let mut y = if toast.is_some() { 18. } else { 62. };
-    for item in items {
-        if y + 78. > h {
-            break;
-        }
-        let name = item.app_name.trim();
-        let badge = r(20., y + 2., 36., 36.);
-        ui.fill(badge, 13., p.primary.with_alpha(0.13))?;
-        let glyph = match app_category_icon(name) {
-            "desktop_windows" => "notifications",
-            icon => icon,
-        };
-        ui.icon(badge, glyph, 18., p.primary)?;
-        let x = 68.;
-        ui.text(r(x, y, w - x - 102., 19.), name, 12., p.primary, DWRITE_TEXT_ALIGNMENT_LEADING, true)?;
-        ui.text(
-            r(w - 97., y, 46., 19.),
-            &item.time_label,
-            11.5,
-            p.on_surface_variant,
-            DWRITE_TEXT_ALIGNMENT_TRAILING,
-            false,
-        )?;
-        let close = r(w - 46., y - 5., 30., 30.);
-        ui.fill(close, 15., p.primary.with_alpha(0.18 * hover.at(hits.len())))?;
-        ui.icon(close, "close", 16., p.on_surface_variant)?;
-        hits.push(PanelHitRegion { rect: ui.px(close), action: PanelClickAction::NotifDismiss(item.id) });
-        let title = if item.title.trim().is_empty() { name } else { item.title.trim() };
-        ui.title(r(x, y + 21., w - x - 20., 22.), title)?;
-        draw_text(
-            dc,
-            fonts,
-            &item.body.replace(['\r', '\n'], " "),
-            FAMILY_SANS,
-            12.5 * scale,
-            FontEngine::weight_normal(),
-            DWRITE_TEXT_ALIGNMENT_LEADING,
-            DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
-            ui.px(r(x, y + 46., w - x - 20., 32.)),
-            p.on_surface_variant,
-            true,
-        )?;
-        y += 96.;
-        if y + 78. <= h {
-            ui.line(x, y - 11., w - x - 20.)?;
-        }
-    }
-    Ok(())
-}
-
 pub(super) fn dashboard_header(
     dc: &ID2D1DeviceContext,
     fonts: &FontEngine,
     snap: &RenderSnapshot<'_>,
     dashboard: &Dashboard,
-    cache: &DashboardCache,
+    cache: &RenderCache,
     hovered: Option<usize>,
     hits: &mut Vec<PanelHitRegion>,
     update_left: i32,
@@ -624,11 +614,12 @@ pub(super) fn dashboard_header(
     let ui = Panel::new(dc, fonts, p, r(0., 0., w, h), scale);
     let cy = ui.height() * 0.5;
     let first = dashboard.tab_bounds(0).x;
+    // The overview shows the date here; its profile card has the avatar.
+    let show_avatar = dashboard.tab() != 0;
     if first > update_left as f32 {
         let available = first / scale - 92.;
         let avatar = r(29., cy - 16., 32., 32.);
-        // The overview already has a full profile card.
-        if dashboard.tab() == 0 {
+        if !show_avatar {
             let now = unsafe { GetLocalTime() };
             let day = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"][now.wDayOfWeek as usize];
             let month = MONTHS[now.wMonth as usize - 1];
@@ -636,14 +627,22 @@ pub(super) fn dashboard_header(
             ui.title(r(70., cy - 18., available, 20.), day)?;
             ui.sub(r(70., cy + 1., available, 18.), &format!("{month} {}, {}", now.wDay, now.wYear))?;
         } else {
+            // Highlight the avatar as the button that opens the settings.
+            let button = r(21., cy - 21., 56. + available.clamp(0., 118.), 42.);
+            if dashboard.tab() == SETTINGS_TAB {
+                ui.fill(button, 13., p.primary.with_alpha(0.12))?;
+            } else if hovered == Some(HEADER_TABS) {
+                ui.fill(button, 13., p.on_surface.with_alpha(0.07))?;
+            }
             if let Some(bitmap) = cache.portrait(dc) {
                 draw_circular_bgra_bitmap(dc, bitmap, 45. * scale, h * 0.5, 16. * scale)?;
             } else {
                 ui.fill(avatar, 16., p.primary_container)?;
                 ui.icon(avatar, "nightlight", 19., p.primary)?;
             }
+            gear_badge(&ui, 56., cy + 11., 8.)?;
             ui.title(r(70., cy - 18., available, 20.), &snap.config.appearance.profile_name)?;
-            let platform = if snap.glaze.connected { "Windows 11 · GlazeWM" } else { "Windows 11" };
+            let platform = if snap.motionwm.connected { "Windows 11 · MotionWM" } else { "Windows 11" };
             ui.text(r(70., cy + 1., available, 18.), platform, 11., p.on_surface_variant, DWRITE_TEXT_ALIGNMENT_LEADING, false)?;
         }
     }
@@ -664,7 +663,34 @@ pub(super) fn dashboard_header(
         ui.symbol(r(x, cy - 11., 16., 22.), icon, 15., color)?;
         ui.text(r(x + 21., cy - 12., width - 20., 24.), label, 13., color, DWRITE_TEXT_ALIGNMENT_LEADING, selected)?;
     }
+    if show_avatar {
+        // Pushed after the tabs, so its hover index is `HEADER_TABS`.
+        let width = (56. + (first / scale - 92.).clamp(0., 118.)) * scale;
+        let rect = r(21. * scale, 0., width, h);
+        hits.push(PanelHitRegion { rect, action: PanelClickAction::DashTab(SETTINGS_TAB) });
+    }
     ui.line(0., ui.height(), ui.width())
+}
+
+/// The small gear on an avatar that opens the settings.
+fn gear_badge(ui: &Panel<'_>, cx: f32, cy: f32, radius: f32) -> Result<()> {
+    let p = ui.p;
+    ui.fill(r(cx - radius - 1.5, cy - radius - 1.5, 2. * radius + 3., 2. * radius + 3.), radius + 1.5, p.surface)?;
+    let badge = r(cx - radius, cy - radius, 2. * radius, 2. * radius);
+    ui.fill(badge, radius, p.surface_container_highest)?;
+    ui.icon(badge, "settings", radius * 1.4, p.primary)
+}
+
+/// Where a click on the profile card's avatar lands, in physical pixels.
+pub(super) fn profile_avatar_hit(bounds: RectF, scale: f32) -> RectF {
+    let (cx, cy, radius) = profile_avatar(bounds, scale);
+    let reach = radius + 4. * scale;
+    RectF::new(cx - reach, cy - reach, 2. * reach, 2. * reach)
+}
+
+/// Center and radius of the profile card's avatar, in physical pixels.
+fn profile_avatar(bounds: RectF, scale: f32) -> (f32, f32, f32) {
+    ((bounds.x + 59. * scale).round(), (bounds.y + bounds.h * 0.5).round(), (39. * scale).round())
 }
 
 pub(super) fn profile(
@@ -673,14 +699,13 @@ pub(super) fn profile(
     snap: &RenderSnapshot<'_>,
     bounds: RectF,
     scale: f32,
-    cache: &DashboardCache,
+    cache: &RenderCache,
     update_left: f32,
+    hovered: bool,
 ) -> Result<()> {
     let p = snap.palette;
     let ui = Panel::new(dc, fonts, p, bounds, scale);
-    let cx = (bounds.x + 59. * scale).round();
-    let cy = (bounds.y + bounds.h * 0.5).round();
-    let radius = (39. * scale).round();
+    let (cx, cy, radius) = profile_avatar(bounds, scale);
     let frame =
         D2D1_ELLIPSE { point: Vector2::new(cx, cy), radiusX: radius + 3. * scale, radiusY: radius + 3. * scale };
     let ring = brush(dc, p.primary.with_alpha(0.52))?;
@@ -692,6 +717,13 @@ pub(super) fn profile(
             let avatar = r(20., (ui.height() - 78.) * 0.5, 78., 78.);
             ui.fill(avatar, 39., p.primary_container)?;
             ui.icon(avatar, "nightlight", 44., p.primary)?;
+        }
+        let avatar = r(20., (ui.height() - 78.) * 0.5, 78., 78.);
+        if hovered {
+            ui.fill(avatar, 39., p.surface.with_alpha(0.78))?;
+            ui.icon(avatar, "settings", 30., p.on_surface)?;
+        } else {
+            gear_badge(&ui, avatar.right() - 11., avatar.bottom() - 11., 11.)?;
         }
     }
     let x = 118.;
@@ -705,7 +737,7 @@ pub(super) fn profile(
     } else {
         format!("Uptime  {}h {}m", minutes / 60, minutes % 60)
     };
-    let platform = if snap.glaze.connected { "Windows 11  ·  GlazeWM" } else { "Windows 11" };
+    let platform = if snap.motionwm.connected { "Windows 11  ·  MotionWM" } else { "Windows 11" };
     for (glyph, label, y) in [("desktop_windows", platform, 49.), ("schedule", uptime.as_str(), 74.)] {
         ui.icon(r(x, y, 17., 20.), glyph, 15., p.primary)?;
         ui.sub(r(x + 24., y, ui.width() - x - 36., 20.), label)?;

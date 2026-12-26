@@ -1,5 +1,5 @@
 //! DirectWrite `IDWriteFactory5` in-memory font loader.
-//! Embeds Material Symbols, Rubik, Google Sans Flex, and JetBrainsMono
+//! Embeds Material Symbols, Rubik and Google Sans Flex
 //! directly in memory with zero disk I/O at runtime.
 
 use std::borrow::Cow;
@@ -22,9 +22,8 @@ static FONT_MATERIAL_SYMBOLS: &[u8] = include_bytes!("../../../../assets/fonts/M
 static FONT_OUTLINED: &[u8] = include_bytes!("../../../../assets/fonts/MaterialSymbolsOutlined.ttf");
 static FONT_RUBIK: &[u8] = include_bytes!("../../../../assets/fonts/Rubik.ttf");
 static FONT_GOOGLE_SANS: &[u8] = include_bytes!("../../../../assets/fonts/GoogleSansFlex.ttf");
-static FONT_JETBRAINS_MONO: &[u8] = include_bytes!("../../../../assets/fonts/JetBrainsMono-Regular.ttf");
 
-// DirectWrite retains this owner instead of copying the font data. All five
+// DirectWrite retains this owner instead of copying the font data. All four
 // slices live in the executable for the lifetime of the process.
 #[windows::core::implement()]
 struct EmbeddedFonts;
@@ -70,7 +69,7 @@ impl FontEngine {
 
         let builder: IDWriteFontSetBuilder1 = unsafe { factory.CreateFontSetBuilder()? };
         let owner: windows::core::IUnknown = EmbeddedFonts.into();
-        for font_bytes in [FONT_MATERIAL_SYMBOLS, FONT_OUTLINED, FONT_RUBIK, FONT_GOOGLE_SANS, FONT_JETBRAINS_MONO] {
+        for font_bytes in [FONT_MATERIAL_SYMBOLS, FONT_OUTLINED, FONT_RUBIK, FONT_GOOGLE_SANS] {
             let font_file = unsafe {
                 loader.CreateInMemoryFontFileReference(
                     &factory,
@@ -190,7 +189,7 @@ impl FontEngine {
 fn directwrite_reads_embedded_fonts_in_place() -> Result<()> {
     let fonts = FontEngine::new()?;
     let collection: IDWriteFontCollection1 = fonts.collection.cast()?;
-    let mut expected = [FONT_MATERIAL_SYMBOLS, FONT_OUTLINED, FONT_RUBIK, FONT_GOOGLE_SANS, FONT_JETBRAINS_MONO]
+    let mut expected = [FONT_MATERIAL_SYMBOLS, FONT_OUTLINED, FONT_RUBIK, FONT_GOOGLE_SANS]
         .map(|bytes| bytes.as_ptr());
     // Read through the actual collection after the local owner has gone out of scope.
     unsafe {

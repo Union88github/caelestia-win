@@ -6,7 +6,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ShellConfig {
     pub appearance: AppearanceConfig,
@@ -16,10 +16,13 @@ pub struct ShellConfig {
     pub hotkeys: HotkeyConfig,
     pub launcher: LauncherConfig,
     pub weather: WeatherConfig,
-    pub glazewm: GlazeWmConfig,
+    pub media: MediaConfig,
+    /// `[glazewm]` is the old section name; existing configs keep working.
+    #[serde(alias = "glazewm")]
+    pub motionwm: MotionWmConfig,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppearanceConfig {
     /// Display name on the dashboard profile card.
@@ -30,12 +33,12 @@ pub struct AppearanceConfig {
     pub dynamic_wallpaper: bool,
     /// Optional hex seed override (e.g. "#a8627b") when dynamic_wallpaper = false.
     pub pinned_seed: String,
-    /// Live D2D1 Gaussian blur sigma in dp.
+    /// Blur behind the frame and popups in dp. 0 gives plain see-through.
     pub blur_sigma_dp: f32,
     /// Dark surface tint opacity (0.0..1.0). Upstream Caelestia dark default is 0.85;
     /// 0.78 keeps high contrast while letting concave live blur shine through.
     pub surface_opacity: f32,
-    /// Surface container pill opacity (0.0..1.0).
+    /// Opacity of the pills on the bar and the cards in popups (0.0..1.0).
     pub layer_opacity: f32,
     /// Outer screen frame border thickness in dp (upstream default: 10).
     pub border_thickness_dp: f32,
@@ -47,7 +50,7 @@ pub struct AppearanceConfig {
     pub panel_rounding_dp: f32,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BarConfig {
     /// Full left bar width in dp (upstream: innerWidth 40 + 2*10 padding = 60).
@@ -69,7 +72,7 @@ pub struct BarConfig {
     pub clock_show_seconds: bool,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MonitorOverride {
     pub enabled: bool,
@@ -79,7 +82,7 @@ pub struct MonitorOverride {
     pub modules: Option<Vec<String>>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct InteractionConfig {
     /// Hover over bar modules reveals concave popouts (matches upstream Caelestia).
@@ -92,7 +95,7 @@ pub struct InteractionConfig {
     pub hide_on_fullscreen: bool,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct HotkeyConfig {
     pub dashboard: String,
@@ -102,7 +105,7 @@ pub struct HotkeyConfig {
     pub launcher: String,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LauncherConfig {
     /// "external" (default, since user already runs Flow Launcher) or "builtin".
@@ -111,7 +114,7 @@ pub struct LauncherConfig {
     pub external_command: String,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WeatherConfig {
     pub enabled: bool,
@@ -125,11 +128,19 @@ pub struct WeatherConfig {
     pub refresh_minutes: u64,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
-pub struct GlazeWmConfig {
+pub struct MediaConfig {
+    /// Show synced lyrics on the Media page. Looking them up sends the song's
+    /// title and artist to lrclib.net.
+    pub lyrics: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MotionWmConfig {
     pub ws_url: String,
-    /// Compensate for GlazeWM's `gaps.outer_gap` (in dp) so tiled windows sit flush
+    /// Compensate for MotionWM's outer gap (in dp) so tiled windows sit flush
     /// inside the rounded Caelestia screen border without exposing square corners.
     pub outer_gap_compensation_dp: f32,
 }
@@ -156,7 +167,8 @@ impl Default for ShellConfig {
             hotkeys: HotkeyConfig::default(),
             launcher: LauncherConfig::default(),
             weather: WeatherConfig::default(),
-            glazewm: GlazeWmConfig::default(),
+            media: MediaConfig::default(),
+            motionwm: MotionWmConfig::default(),
         }
     }
 }
@@ -275,7 +287,13 @@ impl Default for WeatherConfig {
     }
 }
 
-impl Default for GlazeWmConfig {
+impl Default for MediaConfig {
+    fn default() -> Self {
+        Self { lyrics: true }
+    }
+}
+
+impl Default for MotionWmConfig {
     fn default() -> Self {
         Self {
             ws_url: "ws://127.0.0.1:6123".into(),
@@ -335,9 +353,23 @@ impl ShellConfig {
         self.weather.latitude = self.weather.latitude.filter(|v| v.is_finite());
         self.weather.longitude = self.weather.longitude.filter(|v| v.is_finite());
 
-        let glazewm_default = GlazeWmConfig::default();
-        self.glazewm.outer_gap_compensation_dp =
-            finite_f32(self.glazewm.outer_gap_compensation_dp, glazewm_default.outer_gap_compensation_dp);
+        let motionwm_default = MotionWmConfig::default();
+        self.motionwm.outer_gap_compensation_dp =
+            finite_f32(self.motionwm.outer_gap_compensation_dp, motionwm_default.outer_gap_compensation_dp);
+    }
+
+    /// Whether moving to `next` changes window or reserved screen space, so the
+    /// bar has to be built again. Everything else can change in place.
+    pub fn needs_rebuild(&self, next: &Self) -> bool {
+        let (a, b) = (&self.appearance, &next.appearance);
+        self.monitors != next.monitors
+            || self.bar.width_dp != next.bar.width_dp
+            || self.bar.compact_width_dp != next.bar.compact_width_dp
+            || a.border_thickness_dp != b.border_thickness_dp
+            || a.border_rounding_dp != b.border_rounding_dp
+            || a.border_smoothing_dp != b.border_smoothing_dp
+            || a.panel_rounding_dp != b.panel_rounding_dp
+            || self.motionwm.outer_gap_compensation_dp != next.motionwm.outer_gap_compensation_dp
     }
 
     pub fn to_pretty_toml(&self) -> String {
@@ -407,6 +439,15 @@ mod tests {
     }
 
     #[test]
+    fn old_glazewm_section_still_configures_motionwm() {
+        for name in ["glazewm", "motionwm"] {
+            let toml = format!("[{name}]\nws_url = \"ws://127.0.0.1:7000\"\n");
+            assert_eq!(ShellConfig::parse_str(&toml).unwrap().motionwm.ws_url, "ws://127.0.0.1:7000");
+        }
+        assert!(ShellConfig::default().to_pretty_toml().contains("[motionwm]"));
+    }
+
+    #[test]
     fn parse_str_sanitizes_non_finite_floats_and_clamps_opacity() {
         let toml = r#"
 [appearance]
@@ -423,7 +464,7 @@ compact_width_dp = inf
 latitude = nan
 longitude = inf
 
-[glazewm]
+[motionwm]
 outer_gap_compensation_dp = nan
 
 [monitors."\\\\.\\DISPLAY1"]
@@ -447,8 +488,8 @@ border_thickness_dp = inf
         assert!(cfg.weather.latitude.is_none());
         assert!(cfg.weather.longitude.is_none());
         assert_eq!(
-            cfg.glazewm.outer_gap_compensation_dp,
-            GlazeWmConfig::default().outer_gap_compensation_dp
+            cfg.motionwm.outer_gap_compensation_dp,
+            MotionWmConfig::default().outer_gap_compensation_dp
         );
         let monitor = cfg.monitors.get("\\\\.\\DISPLAY1").unwrap();
         assert!(monitor.bar_width_dp.is_none());

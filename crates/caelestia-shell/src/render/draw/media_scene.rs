@@ -1,13 +1,16 @@
 //! The Media page's transparent pixel art and album visualizer.
 use super::*;
-use windows::Win32::Graphics::Direct2D::D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR;
-use std::{cell::RefCell, time::Instant};
+use windows::core::Interface;
+use windows::Win32::Graphics::Direct2D::{
+    D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, ID2D1Brush,
+};
+use std::{cell::RefCell, sync::Mutex, time::Instant};
 use windows::Win32::{
     Graphics::Imaging::{
         CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICBitmapDecoder, IWICImagingFactory,
         WICConvertBitmapSource, WICDecodeMetadataCacheOnLoad,
     },
-    System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance},
+    System::Com::{CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize},
     UI::Shell::SHCreateMemStream,
 };
 
@@ -15,6 +18,14 @@ use windows::Win32::{
 // We can seek straight to the current frame after a tab change or a long sleep.
 const GIF: &[u8] = include_bytes!("../../../../../assets/media-companion.gif");
 const FRAME_MS: u64 = 40;
+
+/// Decoded backdrop waiting for the Media tab to upload it.
+static BACKDROP: Mutex<Option<(u32, u32, Vec<u8>)>> = Mutex::new(None);
+
+fn decode_backdrop() -> Option<(u32, u32, Vec<u8>)> {
+    let bytes = include_bytes!("../../../../../assets/media-harbor.png");
+    crate::services::media::decode_texture(bytes, 768, 960)
+}
 
 pub(super) struct Companion {
     decoder: IWICBitmapDecoder,
@@ -107,7 +118,32 @@ impl Companion {
     }
 }
 
-impl DashboardCache {
+impl RenderCache {
+    /// Decode the backdrop off the UI thread. It takes about 20 ms, which would
+    /// otherwise stall the first slide to the Media tab for a few frames.
+    pub fn prewarm_media(&self) {
+        // Nothing to do once the bitmap is on the GPU, or while the pixels are
+        // being decoded or already waiting.
+        if self.harbor.get().is_some() || BACKDROP.try_lock().map_or(true, |slot| slot.is_some()) {
+            return;
+        }
+        std::thread::Builder::new()
+            .name("media-backdrop".into())
+            .spawn(|| {
+                unsafe {
+                    let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+                }
+                // Holding the lock while decoding makes an early painter wait
+                // for this result instead of decoding the image a second time.
+                let mut slot = BACKDROP.lock().unwrap_or_else(|e| e.into_inner());
+                if slot.is_none() {
+                    *slot = decode_backdrop();
+                }
+                unsafe { CoUninitialize() };
+            })
+            .ok();
+    }
+
     pub fn companion_wait_ms(&self) -> u32 {
         let Some(cell) = self.companion.get() else { return u32::MAX };
         let gif = cell.borrow();
@@ -139,11 +175,11 @@ fn sprite(dc: &ID2D1DeviceContext, bitmap: &ID2D1Bitmap1, dst: RectF) {
 
 pub(super) fn draw(
     dc: &ID2D1DeviceContext, snap: &RenderSnapshot<'_>, scene: RectF, scale: f32,
-    cache: &DashboardCache, viz_phase: f32, audio_peak: f32,
+    cache: &RenderCache, viz_phase: f32, audio_peak: f32,
 ) -> Result<()> {
     if cache.harbor.get().is_none() {
-        let bytes = include_bytes!("../../../../../assets/media-harbor.png");
-        if let Some((w, h, pixels)) = crate::services::media::decode_texture(bytes, 768, 960) {
+        let ready = BACKDROP.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some((w, h, pixels)) = ready.or_else(decode_backdrop) {
             let bitmap = upload_bitmap(dc, w, h, &pixels)?;
             cache.harbor.get_or_init(|| bitmap);
         }
@@ -160,33 +196,101 @@ pub(super) fn draw(
     let art_r = scene.h * 0.15;
     let cover_rot = viz_phase * 0.22;
 
-    let bars = 52usize;
-    let max_bar_len = scene.h * 0.063;
-    let viz_br = brush(dc, Rgba::from_rgb(235, 216, 255))?;
-    let viz_dim = brush(dc, Rgba::from_rgb(214, 193, 250).with_alpha(0.65))?;
-    let cap_style = cache.round_stroke(dc)?;
-    let live_energy = if snap.media.playing {
-        (0.28 + audio_peak * 1.15).clamp(0.25, 1.0)
-    } else {
-        0.08
+    let max_reach_right = (scene.right() - left_cx) - art_r * 1.085 - dp(9.0);
+    let max_reach_top = (left_cy - scene.y) - art_r * 1.085 - dp(9.0);
+    let max_bar_len = (scene.h * 0.072).min(max_reach_right).min(max_reach_top).max(dp(12.0));
+    let outer_r = art_r * 1.085 + dp(5.0) + max_bar_len;
+
+    // Keep the rays luminous over the dark starry harbor sky in both dark and light themes.
+    let mix_rgb = |a: Rgba, b: Rgba, t: f32| -> Rgba {
+        let ch = |x: u8, y: u8| (f32::from(x) + (f32::from(y) - f32::from(x)) * t).round() as u8;
+        Rgba::from_rgb(ch(a.r, b.r), ch(a.g, b.g), ch(a.b, b.b))
     };
-    for bi in 0..bars {
-        let ang = (bi as f32 / bars as f32) * std::f32::consts::TAU - std::f32::consts::FRAC_PI_2;
-        let contour_r = art_r * (1.0 + 0.085 * (9.0 * (ang - cover_rot)).cos()) + dp(5.);
-        let wave = if snap.media.playing {
-            let f1 = (viz_phase * 4.2 + bi as f32 * 0.55).sin() * 0.5 + 0.5;
-            let f2 = (viz_phase * 7.1 - bi as f32 * 0.85).cos() * 0.5 + 0.5;
-            let f3 = (viz_phase * 2.5 + bi as f32 * 0.30).sin() * 0.5 + 0.5;
-            let band = f1 * 0.45 + f2 * 0.35 + f3 * 0.20;
-            (0.12 + 0.88 * band * live_energy).clamp(0.08, 1.0)
-        } else {
-            0.10
-        };
-        let len = dp(3.) + max_bar_len * wave;
-        let p0 = Vector2::new(left_cx + contour_r * ang.cos(), left_cy + contour_r * ang.sin());
-        let p1 = Vector2::new(left_cx + (contour_r + len) * ang.cos(), left_cy + (contour_r + len) * ang.sin());
+    let (top_col, mid_col, bot_col) = if pal.surface.r >= 128 {
+        (
+            mix_rgb(pal.tertiary_container, Rgba::from_rgb(255, 250, 245), 0.20),
+            mix_rgb(pal.primary_container, Rgba::from_rgb(255, 245, 248), 0.24),
+            mix_rgb(pal.secondary_container, Rgba::from_rgb(245, 236, 255), 0.16).with_alpha(0.84),
+        )
+    } else {
+        (
+            mix_rgb(pal.tertiary, Rgba::from_rgb(255, 244, 252), 0.16),
+            mix_rgb(pal.primary, Rgba::from_rgb(248, 240, 255), 0.26),
+            mix_rgb(pal.secondary, Rgba::from_rgb(218, 206, 255), 0.16).with_alpha(0.82),
+        )
+    };
+    let has_spectrum = !snap.spectrum.is_empty();
+    let active_rays = snap.media.playing
+        || (has_spectrum && snap.spectrum.iter().any(|&v| v.is_finite() && v > 0.01));
+    let ray_brush: ID2D1Brush = if active_rays {
+        let stops = [
+            D2D1_GRADIENT_STOP { position: 0.0, color: col(top_col) },
+            D2D1_GRADIENT_STOP { position: 0.48, color: col(mid_col) },
+            D2D1_GRADIENT_STOP { position: 1.0, color: col(bot_col) },
+        ];
+        let ramp = cache.ramp(dc, &stops)?;
         unsafe {
-            dc.DrawLine(p0, p1, if snap.media.playing { &viz_br } else { &viz_dim }, dp(2.6), cap_style);
+            dc.CreateLinearGradientBrush(
+                &D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                    startPoint: Vector2::new(left_cx, left_cy - outer_r),
+                    endPoint: Vector2::new(left_cx, left_cy + outer_r),
+                },
+                None,
+                &ramp,
+            )?
+            .cast()?
+        }
+    } else {
+        brush(dc, mid_col.with_alpha(0.58))?.cast()?
+    };
+    let cap_style = cache.round_stroke(dc)?;
+    let ray_w = dp(2.6);
+
+    if has_spectrum {
+        // 52 mirrored rays: bass at 12 o'clock descending symmetrically down both sides to 6 o'clock.
+        let step = std::f32::consts::PI / SPECTRUM_BANDS as f32;
+        for band in 0..SPECTRUM_BANDS {
+            let raw = snap.spectrum[band * snap.spectrum.len() / SPECTRUM_BANDS];
+            let level = if raw.is_finite() { raw.clamp(0.0, 1.0) } else { 0.0 };
+            let len = dp(3.0) + max_bar_len * level;
+            let delta = (band as f32 + 0.5) * step;
+            for side in [-1.0f32, 1.0] {
+                let ang = -std::f32::consts::FRAC_PI_2 + side * delta;
+                let contour_r = art_r * (1.0 + 0.085 * (9.0 * (ang - cover_rot)).cos()) + dp(5.0);
+                let (sin, cos) = ang.sin_cos();
+                let p0 = Vector2::new(left_cx + contour_r * cos, left_cy + contour_r * sin);
+                let p1 = Vector2::new(left_cx + (contour_r + len) * cos, left_cy + (contour_r + len) * sin);
+                unsafe {
+                    dc.DrawLine(p0, p1, &ray_brush, ray_w, cap_style);
+                }
+            }
+        }
+    } else {
+        let bars = SPECTRUM_BANDS * 2;
+        let live_energy = if snap.media.playing {
+            (0.28 + audio_peak * 1.15).clamp(0.25, 1.0)
+        } else {
+            0.08
+        };
+        for bi in 0..bars {
+            let ang = (bi as f32 / bars as f32) * std::f32::consts::TAU - std::f32::consts::FRAC_PI_2;
+            let contour_r = art_r * (1.0 + 0.085 * (9.0 * (ang - cover_rot)).cos()) + dp(5.0);
+            let wave = if snap.media.playing {
+                let f1 = (viz_phase * 4.2 + bi as f32 * 0.55).sin() * 0.5 + 0.5;
+                let f2 = (viz_phase * 7.1 - bi as f32 * 0.85).cos() * 0.5 + 0.5;
+                let f3 = (viz_phase * 2.5 + bi as f32 * 0.30).sin() * 0.5 + 0.5;
+                let band = f1 * 0.45 + f2 * 0.35 + f3 * 0.20;
+                (0.12 + 0.88 * band * live_energy).clamp(0.08, 1.0)
+            } else {
+                0.10
+            };
+            let len = dp(3.0) + max_bar_len * wave;
+            let (sin, cos) = ang.sin_cos();
+            let p0 = Vector2::new(left_cx + contour_r * cos, left_cy + contour_r * sin);
+            let p1 = Vector2::new(left_cx + (contour_r + len) * cos, left_cy + (contour_r + len) * sin);
+            unsafe {
+                dc.DrawLine(p0, p1, &ray_brush, ray_w, cap_style);
+            }
         }
     }
 

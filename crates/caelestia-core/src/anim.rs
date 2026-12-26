@@ -379,7 +379,7 @@ mod tests {
                 motion.set_bounds(48. * scale, 86. * scale, true);
                 for _ in 0..(hz * 0.1_f32).round() as usize {
                     motion.step(1. / hz);
-                    // Redraws and duplicate GlazeWM updates cannot restart the trail.
+                    // Redraws and duplicate MotionWM updates cannot restart the trail.
                     motion.set_bounds(48. * scale, 86. * scale, true);
                 }
                 let edge = (motion.end.value / scale - 44.) / 42.;

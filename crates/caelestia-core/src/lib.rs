@@ -1,7 +1,10 @@
 pub mod anim;
 pub mod color;
 pub mod config;
+pub mod devices;
 pub mod geometry;
-pub mod glazewm;
+pub mod motionwm;
+pub mod settings;
 pub mod launcher;
+pub mod lyrics;
 pub mod state;

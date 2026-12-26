@@ -1,7 +1,7 @@
 //! Opt-in, visible presentation check using the production renderer and synthetic state.
 //! Never switches real workspaces, registers hotkeys, reserves work areas or reads desktop content.
 use super::*;
-use caelestia_core::glazewm::{GlazeMonitorState, GlazeWindow, GlazeWorkspace};
+use caelestia_core::motionwm::{MotionWmMonitorState, MotionWmWindow, MotionWmWorkspace};
 use caelestia_core::state::{MediaTimeline, SharedBitmap};
 use windows::UI::Color;
 use windows_numerics::Vector2;
@@ -47,7 +47,7 @@ fn visible_motion() -> Result<()> {
     let config = ShellConfig::default();
     let palette = M3DarkPalette::caelestia_default();
     let mut hosts = Vec::new();
-    let mut glaze = GlazeState::default();
+    let mut motionwm = MotionWmState::default();
     let compare = std::env::var_os("CAELESTIA_COMPARE_WORKSPACE").is_some();
     for (i, desc) in enumerate_monitors().into_iter().enumerate() {
         // The reference moves down from a short slot into a taller one.
@@ -55,7 +55,7 @@ fn visible_motion() -> Result<()> {
         let workspaces = [first, "code", "", ""]
             .into_iter()
             .enumerate()
-            .map(|(j, app)| GlazeWorkspace {
+            .map(|(j, app)| MotionWmWorkspace {
                 name: (j + 1).to_string(),
                 window_count: usize::from(!app.is_empty()),
                 window_processes: if app.is_empty() {
@@ -66,9 +66,9 @@ fn visible_motion() -> Result<()> {
                 ..Default::default()
             })
             .collect();
-        glaze.monitors.insert(
+        motionwm.monitors.insert(
             desc.device_name.clone(),
-            GlazeMonitorState {
+            MotionWmMonitorState {
                 workspaces,
                 ..Default::default()
             },
@@ -87,6 +87,7 @@ fn visible_motion() -> Result<()> {
         time_label: "12:38".into(),
         title: "Sample notification".into(),
         body: "Motion test".into(),
+        icon: None,
     });
     let tray = (0..12)
         .map(|i| TrayIconInfo {
@@ -200,12 +201,12 @@ fn visible_motion() -> Result<()> {
                     } else {
                         [1, 3, 0, 2][step / 48]
                     };
-                    glaze
+                    motionwm
                         .monitors
                         .get_mut(&device)
                         .unwrap()
                         .active_workspace_idx = index;
-                    glaze.focused_window = Some(GlazeWindow {
+                    motionwm.focused_window = Some(MotionWmWindow {
                         handle: 42,
                         title: format!("Sample window {index}"),
                         process_name: "code".into(),
@@ -227,7 +228,9 @@ fn visible_motion() -> Result<()> {
                         "tray" => PopoutKind::TrayOverflow,
                         _ => PopoutKind::ActiveWindow,
                     };
-                    let (w, height) = h.popout_target_dims_px(kind, &config, tray.len());
+                    // The snapshot below has a Wi-Fi radio, so the popout carries its switch.
+                    let content = PopoutContent { tray_icons: tray.len(), wifi_switch: true, ..Default::default() };
+                    let (w, height) = h.popout_target_dims_px(kind, &config, content);
                     let y = h.desc.height() as f32 * if scene == "preview" { 0.24 } else { 0.58 };
                     let open = h.popout_kind != PopoutKind::None;
                     h.popout_kind = kind;
@@ -265,6 +268,7 @@ fn visible_motion() -> Result<()> {
                         .set_target(1., 0.5, AnimCurve::ExpressiveDefaultSpatial);
                     h.cpu_anim.set_target(38., 0.36, AnimCurve::StandardDecel);
                     h.playback = PlaybackMotion::new(true);
+                    h.render_cache.prewarm_media();
                     h.hovered_panel_idx = None;
                     h.panel_dirty = true;
                 }
@@ -285,7 +289,7 @@ fn visible_motion() -> Result<()> {
                     h.dash_anim.set_target(0., 0.22, AnimCurve::Standard);
                 }
                 "session" | "osd" | "toast" | "notifications" if step == 0 => {
-                    h.notification_count = notices.len();
+                    h.layout_notifications(&notices);
                     h.right_mode = match scene {
                         "osd" => RightPanelMode::Osd(OsdKind::Volume),
                         "notifications" => RightPanelMode::Notifications,
@@ -310,7 +314,7 @@ fn visible_motion() -> Result<()> {
                 palette: &palette,
                 wall_luminance: 0.18,
                 config: &config,
-                glaze: &glaze,
+                motionwm: &motionwm,
                 audio: &AudioState {
                     volume: 0.65,
                     ..Default::default()
@@ -331,6 +335,9 @@ fn visible_motion() -> Result<()> {
                 active_icon: None,
                 active_preview: Some(&preview),
                 brightness_pct: 0.7,
+                wifi_radio: Some(true),
+                keep_awake: false,
+                wifi: &Default::default(), bluetooth_devices: &[], lyrics: None, spectrum: &[],
             };
             // A frame code in the corner lets a desktop-duplication trace detect missed commits.
             ink.SetColor(Color {
@@ -339,7 +346,7 @@ fn visible_motion() -> Result<()> {
                 G: 229,
                 B: if compare {
                     // Mark each change of target independently of the moving pixels.
-                    26 + 40 * glaze.monitors[&device].active_workspace_idx as u8
+                    26 + 40 * motionwm.monitors[&device].active_workspace_idx as u8
                 } else {
                     ((id / 256) * 40 + 26) as u8
                 },

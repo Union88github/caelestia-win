@@ -15,12 +15,12 @@ pub struct WorkspaceInk {
 
 impl WorkspaceInk {
     pub(super) fn layout(
-        monitor: Option<&GlazeMonitorState>, compact: bool, width: f32, scale: f32, palette: &M3DarkPalette,
+        monitor: Option<&MotionWmMonitorState>, compact: bool, width: f32, scale: f32, palette: &M3DarkPalette,
     ) -> Self {
         let inset = (if compact { 5. } else { 6. }) * scale;
         let diameter = (width - 2. * inset).max(scale);
         let icon_size = (if compact { 14. } else { 18. }) * scale;
-        // Use GlazeWM's first window consistently even while switching focus.
+        // Use MotionWM's first window consistently even while switching focus.
         let icons: Vec<_> = match monitor {
             Some(m) => m.workspaces.iter().map(|w| {
                 w.window_processes.first().map(|process| app_category_icon(process))
@@ -99,7 +99,7 @@ impl WorkspaceInk {
 
 #[test]
 fn extra_windows_do_not_add_icons_or_move_workspaces() {
-    let mut monitor = GlazeMonitorState::default();
+    let mut monitor = MotionWmMonitorState::default();
     monitor.workspaces = vec![Default::default(); 3];
     monitor.workspaces[0].window_processes = vec!["chrome".into()];
     monitor.workspaces[2].window_processes = vec!["T3 Code".into(), "Spotify".into(), "pwsh".into()];

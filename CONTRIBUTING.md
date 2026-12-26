@@ -56,6 +56,6 @@ Timing is the estimated time for the highlight center to cover 10% to 90% of its
 
 ## Report a problem
 
-Include your Windows build, GPU, monitor scaling and refresh rates, and the shortest steps that reproduce the problem. Mention whether GlazeWM is running. For animation issues, distinguish first opening from repeated openings and note whether media was playing.
+Include your Windows build, GPU, monitor scaling and refresh rates, and the shortest steps that reproduce the problem. Mention whether MotionWM (or GlazeWM) is running. For animation issues, distinguish first opening from repeated openings and note whether media was playing.
 
 Remove window titles, notification text, network names and location data from any recording or configuration you share.

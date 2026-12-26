@@ -4,7 +4,7 @@ Caelestia Win is an independent Windows project inspired by [Caelestia Shell](ht
 
 ## Color and typography
 
-The original code in this repository is distributed under the [MIT license](LICENSE). The following components retain their own terms. Font files are embedded in the Windows executable.
+The original code in this repository is distributed under the [MIT license](LICENSE). The following components retain their own terms. Font files are embedded in the Windows executable, except JetBrains Mono, which is only kept in the repository.
 
 | Component | Attribution | Terms |
 | --- | --- | --- |
@@ -18,8 +18,9 @@ The Outlined font is a dashboard icon subset from Google Fonts.
 
 ## Integrations
 
-- Workspace data and commands use the local [GlazeWM](https://github.com/glzr-io/glazewm) WebSocket interface.
+- Workspace data and commands use MotionWM's local WebSocket server, which follows the [GlazeWM](https://github.com/glzr-io/glazewm) protocol.
 - Weather data by [Open-Meteo](https://open-meteo.com/), available under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). The dashboard formats temperatures, dates and icons for display. Automatic location uses [ipwho.is](https://ipwho.is/).
+- Synced lyrics are fetched from [LRCLIB](https://lrclib.net/) while the Media page is open.
 - The README demo uses sample data rendered by Caelestia Win. No desktop recording is included.
 
 The Rust dependency versions are pinned in [Cargo.lock](https://github.com/braces157/caelestia-win/blob/main/Cargo.lock).

@@ -380,35 +380,83 @@ fn local_path(gfx: &GraphicsEngine, frame: &ID2D1PathGeometry, r: RectF) -> Resu
     CompositionPath::Create(&src)
 }
 
+/// How far past its own edges each piece of glass samples, in blur sigmas. A
+/// piece that only sees its own area blurs to a different colour from its
+/// neighbour, which shows as a join once the tint lets the blur through.
+const BLUR_BLEED_SIGMAS: f32 = 2.0;
+
+#[derive(Clone, Copy)]
+struct Bleed {
+    margin: f32,
+    screen: Vector2,
+}
+
+impl Bleed {
+    fn new(blur_sigma_px: f32, screen: Vector2) -> Self {
+        Self { margin: (BLUR_BLEED_SIGMAS * blur_sigma_px).ceil(), screen }
+    }
+
+    /// The area to blur for a piece at `r`: wider than `r`, but never off screen.
+    fn around(self, r: RectF) -> RectF {
+        let x = (r.x - self.margin).max(0.);
+        let y = (r.y - self.margin).max(0.);
+        let right = (r.right() + self.margin).min(self.screen.X);
+        let bottom = (r.bottom() + self.margin).min(self.screen.Y);
+        RectF::new(x, y, right - x, bottom - y)
+    }
+}
+
+fn blur_brush(gfx: &GraphicsEngine, sigma: f32) -> Result<CompositionEffectBrush> {
+    let effect: IGraphicsEffect = GaussianBlurEffect::new(sigma)?.into();
+    let brush = gfx.compositor.CreateEffectFactory(&effect)?.CreateBrush()?;
+    brush.SetSourceParameter(&HSTRING::from("backdrop"), &gfx.compositor.CreateHostBackdropBrush()?)?;
+    Ok(brush)
+}
+
 struct Glass {
     group: ContainerVisual,
     blur: SpriteVisual,
     tint: SpriteVisual,
+    bleed: Bleed,
 }
 
 impl Glass {
     fn new(gfx: &GraphicsEngine, root: &ContainerVisual, blur_brush: &CompositionEffectBrush,
-           tint_brush: &CompositionColorBrush, path: Option<&CompositionPathGeometry>) -> Result<Self> {
+           tint_brush: &CompositionColorBrush, bleed: Bleed,
+           path: Option<&CompositionPathGeometry>) -> Result<Self> {
         let c = &gfx.compositor;
         let group = c.CreateContainerVisual()?;
-        if let Some(path) = path {
-            group.SetClip(&c.CreateGeometricClipWithGeometry(path)?)?;
+        // The blur is larger than the piece, so something has to cut it back.
+        match path {
+            Some(path) => group.SetClip(&c.CreateGeometricClipWithGeometry(path)?)?,
+            None => group.SetClip(&c.CreateInsetClip()?)?,
         }
         let blur = c.CreateSpriteVisual()?;
-        blur.SetBrush(blur_brush)?;
         let tint = c.CreateSpriteVisual()?;
         tint.SetBrush(tint_brush)?;
         group.Children()?.InsertAtTop(&blur)?;
         group.Children()?.InsertAtTop(&tint)?;
         root.Children()?.InsertAtTop(&group)?;
-        Ok(Self { group, blur, tint })
+        let mut glass = Self { group, blur, tint, bleed };
+        glass.set_blur(blur_brush, bleed)?;
+        Ok(glass)
+    }
+
+    fn set_blur(&mut self, blur_brush: &CompositionEffectBrush, bleed: Bleed) -> Result<()> {
+        self.bleed = bleed;
+        self.blur.SetBrush(blur_brush)?;
+        // Windows softens the backdrop on its own, so `blur_sigma_dp = 0` has to
+        // drop the backdrop altogether to give plain see-through.
+        self.blur.SetIsVisible(bleed.margin > 0.)
     }
 
     fn place(&self, r: RectF) -> Result<()> {
         let size = Vector2::new(r.w, r.h);
+        let sample = self.bleed.around(r);
         self.group.SetOffset(windows_numerics::Vector3::new(r.x, r.y, 0.))?;
         self.group.SetSize(size)?;
-        self.blur.SetSize(size)?;
+        self.blur.SetOffset(windows_numerics::Vector3::new(sample.x - r.x, sample.y - r.y, 0.))?;
+        self.blur.SetSize(Vector2::new(sample.w, sample.h))?;
         self.tint.SetSize(size)?;
         self.group.SetIsVisible(true)
     }
@@ -418,6 +466,8 @@ pub struct MonitorVisualTree {
     _target: DesktopWindowTarget,
     pub root: ContainerVisual,
     panel_glass: Glass,
+    /// The edge strips and corner tiles, with where each one sits.
+    frame_glass: Vec<(Glass, RectF)>,
     frame_path: CompositionPathGeometry,
     panel_brush: CompositionSurfaceBrush,
     pub tint_brush: CompositionColorBrush,
@@ -459,11 +509,7 @@ impl MonitorVisualTree {
 
         // Reuse the same effect and tint for every section of glass.
         let d2d_path = gfx.build_d2d_path(initial_spec)?;
-        let blur_fx: IGraphicsEffect = GaussianBlurEffect::new(blur_sigma_px)?.into();
-        let factory = gfx.compositor.CreateEffectFactory(&blur_fx)?;
-        let blur_brush = factory.CreateBrush()?;
-        let host_backdrop = gfx.compositor.CreateHostBackdropBrush()?;
-        blur_brush.SetSourceParameter(&HSTRING::from("backdrop"), &host_backdrop)?;
+        let blur_brush = blur_brush(gfx, blur_sigma_px)?;
 
         let tint_brush = gfx.compositor.CreateColorBrushWithColor(Color {
             A: tint.a, R: tint.r, G: tint.g, B: tint.b,
@@ -471,6 +517,8 @@ impl MonitorVisualTree {
         let inner = initial_spec.inner_rect();
         let top = initial_spec.border_t;
         let (w, h) = (mon_w as f32, mon_h as f32);
+        let bleed = Bleed::new(blur_sigma_px, Vector2::new(w, h));
+        let mut frame_glass = Vec::with_capacity(8);
         // Rectangular edges need no mask. Only the four small corner tiles
         // and the moving panel need a geometric clip.
         for r in [
@@ -480,7 +528,9 @@ impl MonitorVisualTree {
             RectF::new(inner.x, h - top, inner.w, top),
         ] {
             if r.w > 0. && r.h > 0. {
-                Glass::new(gfx, &root, &blur_brush, &tint_brush, None)?.place(r)?;
+                let glass = Glass::new(gfx, &root, &blur_brush, &tint_brush, bleed, None)?;
+                glass.place(r)?;
+                frame_glass.push((glass, r));
             }
         }
         let edge = initial_spec.inner_r.ceil().min(inner.w * 0.5).min(inner.h * 0.5);
@@ -489,12 +539,14 @@ impl MonitorVisualTree {
                 for y in [inner.y, h - top - edge] {
                     let r = RectF::new(x, y, edge, edge);
                     let path = gfx.compositor.CreatePathGeometryWithPath(&local_path(gfx, &d2d_path, r)?)?;
-                    Glass::new(gfx, &root, &blur_brush, &tint_brush, Some(&path))?.place(r)?;
+                    let glass = Glass::new(gfx, &root, &blur_brush, &tint_brush, bleed, Some(&path))?;
+                    glass.place(r)?;
+                    frame_glass.push((glass, r));
                 }
             }
         }
         let frame_path = gfx.compositor.CreatePathGeometry()?;
-        let panel_glass = Glass::new(gfx, &root, &blur_brush, &tint_brush, Some(&frame_path))?;
+        let panel_glass = Glass::new(gfx, &root, &blur_brush, &tint_brush, bleed, Some(&frame_path))?;
         panel_glass.group.SetIsVisible(false)?;
 
         // Tight left-bar surface (bar_w x mon_h ONLY!)
@@ -544,6 +596,7 @@ impl MonitorVisualTree {
             _target: target,
             root,
             panel_glass,
+            frame_glass,
             frame_path,
             panel_brush,
             tint_brush,
@@ -590,6 +643,18 @@ impl MonitorVisualTree {
         let frame = gfx.build_d2d_path(spec)?;
         self.frame_path.SetPath(&local_path(gfx, &frame, bounds)?)?;
         self.panel_glass.place(bounds)
+    }
+
+    /// Changes the blur behind the frame and popups without rebuilding them.
+    /// The popup glass follows on the next `update_clip`.
+    pub fn set_blur(&mut self, gfx: &GraphicsEngine, blur_sigma_px: f32) -> Result<()> {
+        let brush = blur_brush(gfx, blur_sigma_px)?;
+        let bleed = Bleed::new(blur_sigma_px, self.panel_glass.bleed.screen);
+        for (glass, rect) in &mut self.frame_glass {
+            glass.set_blur(&brush, bleed)?;
+            glass.place(*rect)?;
+        }
+        self.panel_glass.set_blur(&brush, bleed)
     }
 
     pub fn set_tint(&self, tint: Rgba) -> Result<()> {

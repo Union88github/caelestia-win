@@ -1,13 +1,14 @@
 //! Direct2D 1.1 + DirectWrite renderer for Caelestia Shell (Phases 1–4):
 //! - Left vertical bar (full & compact modes, customizable module ordering)
-//! - Elastic trailing GlazeWM workspace indicator, rotated active window,
+//! - Elastic trailing MotionWM workspace indicator, rotated active window,
 //!   stacked Rubik clock, status pill, downscaled system tray icons
 //! - Live-blurred concave popouts, right-edge OSDs, session drawer,
 //!   top-center bento dashboard (media, gauges, calendar, weather),
 //!   and WinRT notification center / live toasts.
 
-use std::cell::OnceCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
+use std::sync::{Arc, Weak};
 use windows::core::{Result, PCWSTR};
 use windows::Win32::Foundation::POINT;
 use windows::Win32::Graphics::Direct2D::Common::{
@@ -16,6 +17,8 @@ use windows::Win32::Graphics::Direct2D::Common::{
     D2D_RECT_F,
 };
 use windows::Win32::Graphics::Direct2D::{
+    Common::D2D1_GRADIENT_STOP, D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2, ID2D1GradientStopCollection,
+    ID2D1RenderTarget,
     ID2D1Bitmap1, ID2D1DeviceContext, ID2D1SolidColorBrush, ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
     D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_LARGE, D2D1_ARC_SIZE_SMALL, D2D1_BITMAP_OPTIONS_NONE,
     D2D1_BITMAP_PROPERTIES1, D2D1_CAP_STYLE_ROUND, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE,
@@ -34,10 +37,13 @@ use windows_numerics::{Matrix3x2, Vector2};
 use caelestia_core::anim::WorkspaceTrailAnim;
 use caelestia_core::color::{M3DarkPalette, Rgba};
 use caelestia_core::config::ShellConfig;
+use caelestia_core::devices::{BluetoothDevice, WifiList};
+use caelestia_core::lyrics::Lyrics;
+use caelestia_core::settings::{Setting, Slider};
 use caelestia_core::geometry::RectF;
-use caelestia_core::glazewm::{app_category_icon, GlazeMonitorState, GlazeState};
+use caelestia_core::motionwm::{app_category_icon, MotionWmMonitorState, MotionWmState};
 use caelestia_core::state::{
-    AudioState, BatteryState, BluetoothState, LockKeysState, MediaState, MediaTimeline, NetworkState,
+    AudioOutput, AudioState, BatteryState, BluetoothState, LockKeysState, MediaState, MediaTimeline, NetworkState,
     NotificationItem, OsdKind, PopoutKind, SysGaugesState, TrayIconInfo, WeatherState,
     SharedBitmap, WindowPreview,
 };
@@ -54,6 +60,7 @@ pub enum BarHitAction {
     TrayOverflow,
     Clock,
     Status(PopoutKind),
+    KeepAwake,
     Power,
 }
 
@@ -83,6 +90,35 @@ pub enum PanelClickAction {
     CalendarToday,
     OpenSettings(&'static str),
     PowerProfile(u8),
+    /// The Media page's progress bar.
+    MediaSeek,
+    /// The arc over the cover on the overview: a ring, not a rectangle.
+    MediaSeekArc { cx: f32, cy: f32, r: f32, slop: f32 },
+    AudioOutput(String),
+    WifiSwitch,
+    BluetoothSwitch,
+    KeepAwake,
+    /// A switch or chip on the settings page.
+    Setting(Setting),
+    /// A slider on the settings page, dragged like the volume slider.
+    SettingSlider(Slider),
+    /// Opens the config file in a text editor.
+    EditConfig,
+    /// The overview's avatar, or the settings tile in the notification center.
+    SettingsPage,
+    Screenshot,
+    /// Shows or folds away the rest of an app's notifications.
+    NotifExpand(String),
+    /// Dismisses all of an app's notifications.
+    NotifDismissGroup(String),
+    /// Connects to a saved network in the Wi-Fi list.
+    WifiConnect(String),
+    /// Connects or disconnects a paired device in the Bluetooth list.
+    BluetoothDevice(String),
+    /// Switches the Media page between track controls and full lyrics.
+    LyricsToggle,
+    /// A lyric line; seeks to its time in seconds.
+    LyricSeek(f32),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -91,11 +127,35 @@ pub struct PanelHitRegion {
     pub action: PanelClickAction,
 }
 
+impl PanelHitRegion {
+    pub fn contains(&self, x: f32, y: f32) -> bool {
+        match self.action {
+            PanelClickAction::MediaSeekArc { cx, cy, r, slop } => {
+                y <= cy + slop && ((x - cx).hypot(y - cy) - r).abs() <= slop
+            }
+            _ => self.rect.contains(x, y),
+        }
+    }
+
+    /// Where a seek at this point lands, as a fraction of the track.
+    pub fn seek_fraction(&self, x: f32, y: f32) -> Option<f32> {
+        match self.action {
+            PanelClickAction::MediaSeek => Some(((x - self.rect.x) / self.rect.w.max(1.)).clamp(0., 1.)),
+            PanelClickAction::MediaSeekArc { cx, cy, .. } => {
+                // The arc runs from its left end, over the top, to its right end.
+                let angle = (cy - y).max(0.).atan2(x - cx);
+                Some((1. - angle / std::f32::consts::PI).clamp(0., 1.))
+            }
+            _ => None,
+        }
+    }
+}
+
 pub struct RenderSnapshot<'a> {
     pub palette: &'a M3DarkPalette,
     pub wall_luminance: f32,
     pub config: &'a ShellConfig,
-    pub glaze: &'a GlazeState,
+    pub motionwm: &'a MotionWmState,
     pub audio: &'a AudioState,
     pub media: &'a MediaState,
     pub network: &'a NetworkState,
@@ -109,7 +169,21 @@ pub struct RenderSnapshot<'a> {
     pub active_icon: Option<&'a SharedBitmap>,
     pub active_preview: Option<&'a WindowPreview>,
     pub brightness_pct: f32,
+    /// `None` without a Wi-Fi radio.
+    pub wifi_radio: Option<bool>,
+    pub keep_awake: bool,
+    /// Nearby networks for the Wi-Fi popup.
+    pub wifi: &'a WifiList,
+    /// Paired devices for the Bluetooth popup.
+    pub bluetooth_devices: &'a [BluetoothDevice],
+    /// Lyrics for the current track, once found.
+    pub lyrics: Option<&'a Lyrics>,
+    /// Live visualizer levels, low to high, empty when nothing is captured.
+    pub spectrum: &'a [f32],
 }
+
+/// Bands in `RenderSnapshot::spectrum`.
+pub const SPECTRUM_BANDS: usize = 26;
 
 #[inline]
 fn col(c: Rgba) -> D2D1_COLOR_F {
@@ -154,9 +228,17 @@ fn draw_text(
     Ok(())
 }
 
-// Per monitor. Rebuilt with the host when the graphics device changes.
+type BitmapSource = (u32, u32, Vec<u8>);
+
+/// GPU resources kept per monitor. Rebuilt with the host when the graphics device changes.
 #[derive(Default)]
-pub struct DashboardCache {
+pub struct RenderCache {
+    /// Tray and app icons are drawn on every bar repaint. Uploading them again
+    /// each time was about a third of the cost of a repaint.
+    icons: RefCell<Vec<(Weak<BitmapSource>, ID2D1Bitmap1)>>,
+    /// Gradient ramps are small textures. Building one costs more than
+    /// everything it fills, so each set of stops is built once.
+    ramps: RefCell<Vec<(Vec<D2D1_GRADIENT_STOP>, ID2D1GradientStopCollection)>>,
     album: OnceCell<ID2D1Bitmap1>,
     companion: OnceCell<std::cell::RefCell<media_scene::Companion>>,
     portrait: OnceCell<ID2D1Bitmap1>,
@@ -178,7 +260,7 @@ pub fn profile_pixels() -> Option<&'static (u32, u32, Vec<u8>)> {
     }).as_ref()
 }
 
-impl DashboardCache {
+impl RenderCache {
     fn round_stroke(&self, dc: &ID2D1DeviceContext) -> Result<&ID2D1StrokeStyle> {
         if let Some(style) = self.round_stroke.get() {
             return Ok(style);
@@ -194,6 +276,34 @@ impl DashboardCache {
 
     pub fn clear_album(&mut self) {
         self.album.take();
+    }
+
+    fn icon(&self, dc: &ID2D1DeviceContext, icon: &SharedBitmap) -> Result<ID2D1Bitmap1> {
+        let mut icons = self.icons.borrow_mut();
+        // The Weak keeps the allocation reserved, so an equal address is the same icon.
+        if let Some((_, bitmap)) = icons.iter().find(|(source, _)| std::ptr::eq(source.as_ptr(), Arc::as_ptr(icon))) {
+            return Ok(bitmap.clone());
+        }
+        let bitmap = upload_bitmap(dc, icon.0, icon.1, &icon.2)?;
+        icons.retain(|(source, _)| source.strong_count() > 0);
+        icons.push((Arc::downgrade(icon), bitmap.clone()));
+        Ok(bitmap)
+    }
+
+    fn ramp(&self, dc: &ID2D1DeviceContext, stops: &[D2D1_GRADIENT_STOP]) -> Result<ID2D1GradientStopCollection> {
+        let mut ramps = self.ramps.borrow_mut();
+        if let Some((_, ramp)) = ramps.iter().find(|(key, _)| key == stops) {
+            return Ok(ramp.clone());
+        }
+        let ramp = unsafe {
+            ID2D1RenderTarget::CreateGradientStopCollection(dc, stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)?
+        };
+        // Theme and weather changes add colours; start over rather than grow.
+        if ramps.len() >= 32 {
+            ramps.clear();
+        }
+        ramps.push((stops.to_vec(), ramp.clone()));
+        Ok(ramp)
     }
 
     fn portrait(&self, dc: &ID2D1DeviceContext) -> Option<&ID2D1Bitmap1> {
@@ -213,15 +323,10 @@ impl DashboardCache {
     }
 }
 
-fn draw_active_icon(dc: &ID2D1DeviceContext, snap: &RenderSnapshot<'_>, dst: RectF) -> bool {
+fn draw_active_icon(dc: &ID2D1DeviceContext, cache: &RenderCache, snap: &RenderSnapshot<'_>, dst: RectF) -> bool {
     snap.active_icon.is_some_and(|icon| {
-        let (w, h, pixels) = icon.as_ref();
-        draw_bgra_bitmap(dc, *w, *h, pixels, dst).is_ok()
+        cache.icon(dc, icon).and_then(|bitmap| draw_bitmap(dc, &bitmap, dst)).is_ok()
     })
-}
-
-fn draw_bgra_bitmap(dc: &ID2D1DeviceContext, w: u32, h: u32, bgra: &[u8], dst: RectF) -> Result<()> {
-    draw_bitmap(dc, &upload_bitmap(dc, w, h, bgra)?, dst)
 }
 
 fn upload_bitmap(dc: &ID2D1DeviceContext, w: u32, h: u32, bgra: &[u8]) -> Result<ID2D1Bitmap1> {
@@ -297,6 +402,7 @@ pub fn draw_bar(
     dc: &ID2D1DeviceContext,
     offset: POINT,
     fonts: &FontEngine,
+    cache: &RenderCache,
     snap: &RenderSnapshot<'_>,
     device_name: &str,
     bar_w_px: f32,
@@ -322,11 +428,11 @@ pub fn draw_bar(
         snap.wall_luminance,
     );
 
-    let monitor = snap.glaze.monitors.get(device_name).filter(|m| !m.workspaces.is_empty());
+    let monitor = snap.motionwm.monitors.get(device_name).filter(|m| !m.workspaces.is_empty());
     let mut workspace = None;
 
     // Status icons enabled count
-    let visible_status: Vec<&str> = snap
+    let mut visible_status: Vec<&str> = snap
         .config
         .bar
         .status_icons
@@ -338,6 +444,10 @@ pub fn draw_bar(
             _ => true,
         })
         .collect();
+    // Shown only while it is on, so it cannot be forgotten.
+    if snap.keep_awake {
+        visible_status.insert(0, "keep_awake");
+    }
     let st_item_h = dp(23.0);
     let st_gap = dp(6.0);
     let st_pad = dp(10.0);
@@ -417,7 +527,7 @@ pub fn draw_bar(
     // status controls. Re-measure once at a fitting scale before drawing.
     let minimum = fixed_h + 2. * v_pad + if active_win_present { dp(48.) } else { 0. };
     if minimum > mon_h_px + 1. && mon_h_px > 0. {
-        return draw_bar(dc, offset, fonts, snap, device_name, bar_w_px, mon_h_px,
+        return draw_bar(dc, offset, fonts, cache, snap, device_name, bar_w_px, mon_h_px,
             scale * mon_h_px / minimum, compact, modules, ws_trail, layers, out_hits);
     }
     let gaps = non_empty_count.saturating_sub(1) as f32;
@@ -493,7 +603,7 @@ pub fn draw_bar(
             }
             "active_window" => {
                 if active_win_h < dp(24.) { y += active_win_h + mod_spacing; continue; }
-                let focused = snap.glaze.focused_window.as_ref();
+                let focused = snap.motionwm.focused_window.as_ref();
                 let title = focused.map_or("Desktop", |fw| fw.title.as_str());
                 let text_avail = (active_win_h - dp(32.)).max(0.);
                 let title_size = dp(if compact { 12. } else { 14. });
@@ -510,7 +620,7 @@ pub fn draw_bar(
                 highlight(out_hits.len(),r,pal.primary);
                 let size = dp(20.).min(inner_w);
                 let logo = RectF::new((bar_w_px - size) * 0.5, top + dp(13.) - size * 0.5, size, size);
-                if !draw_active_icon(dc, snap, logo) {
+                if !draw_active_icon(dc, cache, snap, logo) {
                     let icon_name = focused.map_or("desktop_windows", |fw| app_category_icon(&fw.process_name));
                     draw_text(
                         dc, fonts, icon_name, FAMILY_ICONS, dp(18.0),
@@ -557,17 +667,17 @@ pub fn draw_bar(
             "tray" => {
                 if tray_h > 0.0 {
                     let pill_r = RectF::new(left_x, y, inner_w, tray_h);
-                    let bg = brush(dc, pill_bg.with_alpha(0.32))?;
+                    let bg = brush(dc, pill_bg)?;
                     unsafe { dc.FillRoundedRectangle(&rrect(pill_r, inner_w * 0.5), &bg) };
 
                     let mut ty = y + dp(4.0);
                     for (i, icon) in snap.tray_icons.iter().take(tray_inline).enumerate() {
                         let ir = RectF::new(left_x + (inner_w - tray_item_sz) * 0.5, ty, tray_item_sz, tray_item_sz);
                         highlight(out_hits.len(),RectF::new(left_x,ty,inner_w,ir.h),pal.primary);
-                        if let Some((w, h, bgra)) = icon.icon_bgra.as_deref() {
+                        if let Some(source) = &icon.icon_bgra {
                             let pad = dp(2.0);
                             let dst = RectF::new(ir.x + pad, ir.y + pad, ir.w - pad * 2.0, ir.h - pad * 2.0);
-                            let _ = draw_bgra_bitmap(dc, *w, *h, bgra, dst);
+                            let _ = cache.icon(dc, source).and_then(|bitmap| draw_bitmap(dc, &bitmap, dst));
                         }
                         out_hits.push(HitRegion {
                             rect: RectF::new(0.0, ty, bar_w_px, tray_item_sz),
@@ -659,6 +769,7 @@ pub fn draw_bar(
                         highlight(out_hits.len(),RectF::new(left_x + dp(4.),sy - dp(2.),inner_w - dp(8.),st_item_h + dp(4.)),pal.primary);
                         let (glyph, pop) = match id {
                             "lock_status" => ("keyboard_capslock", PopoutKind::None),
+                            "keep_awake" => ("coffee", PopoutKind::None),
                             "audio" => (volume_icon(snap.audio.volume, snap.audio.muted), PopoutKind::Audio),
                             "microphone" => (if snap.audio.mic_muted { "mic_off" } else { "mic" }, PopoutKind::Audio),
                             "network" => (network_icon(snap.network), PopoutKind::Network),
@@ -671,6 +782,8 @@ pub fn draw_bar(
                             || (id == "battery" && snap.battery.percent <= 20 && !snap.battery.charging)
                         {
                             pal.error
+                        } else if id == "keep_awake" {
+                            pal.primary
                         } else {
                             pal.secondary
                         };
@@ -682,7 +795,7 @@ pub fn draw_bar(
                         )?;
                         out_hits.push(HitRegion {
                             rect: RectF::new(0.0, sy, bar_w_px, st_item_h),
-                            action: BarHitAction::Status(pop),
+                            action: if id == "keep_awake" { BarHitAction::KeepAwake } else { BarHitAction::Status(pop) },
                             center_y: sy + st_item_h * 0.5,
                         });
                         sy += st_item_h + st_gap;
@@ -722,12 +835,16 @@ pub fn draw_bar(
 // ============================================================================
 
 mod panels;
+mod media_page;
 mod media_scene;
 mod playback;
 pub use playback::PlaybackMotion;
-pub use panels::{draw_notifications_panel, draw_osd_panel, draw_popout_panel, draw_session_panel, popout_size, Hover};
+pub use panels::{
+    draw_notifications_panel, draw_osd_panel, draw_popout_panel, draw_session_panel, bluetooth_rows, notification_max_scroll,
+    notification_panel_height, popout_size, wifi_rows, Hover, PopoutContent,
+};
 
-use super::dashboard::Dashboard;
+use super::dashboard::{Dashboard, HEADER_TABS, SETTINGS_TAB};
 
 pub fn draw_dashboard_panel(
     dc: &ID2D1DeviceContext,
@@ -736,7 +853,7 @@ pub fn draw_dashboard_panel(
     fonts: &FontEngine,
     snap: &RenderSnapshot<'_>,
     dashboard: &Dashboard,
-    cache: &DashboardCache,
+    cache: &RenderCache,
     playback: &PlaybackMotion,
     cal_month_offset: i32,
     viz_phase: f32,
@@ -787,69 +904,25 @@ pub fn draw_dashboard_panel(
     let draw_page = |active_tab: u8, hovered_panel_idx: Option<usize>, out_hits: &mut Vec<PanelHitRegion>| -> Result<()> {
         match active_tab {
             1 => {
-                let card_r = RectF::new(pad, body_y, inner_w, inner_h);
-                fill_m3_card(dc, card_r, dp(26.0), card_bg, card_rim, scale)?;
-                let scene = RectF::new(pad + dp(8.), body_y + dp(8.), inner_w * 0.43, inner_h - dp(16.));
-                media_scene::draw(dc, snap, scene, scale, cache, viz_phase, audio_peak)?;
-
-                let rx = scene.right() + dp(16.);
-                let rw = card_r.right() - rx - dp(24.);
-                let m_title = if snap.media.active { &snap.media.title } else { "Nothing playing" };
-                let m_artist = if snap.media.active { &snap.media.artist } else { "Start playback in a media app" };
-                draw_text(
-                    dc, fonts, m_title, FAMILY_SANS, dp(24.0),
-                    FontEngine::weight_semibold(), DWRITE_TEXT_ALIGNMENT_CENTER,
-                    windows::Win32::Graphics::DirectWrite::DWRITE_PARAGRAPH_ALIGNMENT_FAR,
-                    RectF::new(rx, card_r.y + inner_h * 0.23 - dp(62.), rw, dp(62.)), pal.on_surface, true,
-                )?;
-                draw_text(
-                    dc, fonts, m_artist, FAMILY_SANS, dp(15.0),
-                    FontEngine::weight_normal(), DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
-                    RectF::new(rx, card_r.y + inner_h * 0.23 + dp(6.), rw, dp(24.)), pal.primary, false,
-                )?;
-
-                playback::transport(dc, pal, playback, Vector2::new(rx + rw * 0.5, card_r.y + inner_h * 0.645),
-                    scale, false, hovered_panel_idx, out_hits)?;
-
-                if let Some(timeline) = &snap.media.timeline {
-                    let elapsed = media_timeline_elapsed(timeline);
-                    let ratio = media_progress_frac(elapsed, timeline.duration);
-                    let y = card_r.y + inner_h * 0.415;
-                    let track = RectF::new(rx + dp(24.), y, rw - dp(48.), dp(6.));
-                    let rail = brush(dc, pal.surface_container_highest)?;
-                    let ink = brush(dc, pal.primary)?;
-                    let fill = RectF::new(track.x, y, track.w * ratio, track.h);
-                    unsafe {
-                        dc.FillRoundedRectangle(&rrect(track, dp(3.)), &rail);
-                        dc.FillRoundedRectangle(&rrect(fill, dp(3.)), &ink);
-                        dc.FillEllipse(&D2D1_ELLIPSE {
-                            point: Vector2::new(fill.right(), y + dp(3.)), radiusX: dp(6.), radiusY: dp(6.),
-                        }, &ink);
-                    }
-                    for (x, secs) in [(track.x, elapsed), (track.right() - dp(64.), timeline.duration)] {
-                        let t = secs as u64;
-                        draw_text(dc, fonts, &format!("{}:{:02}", t/60, t%60), FAMILY_RUBIK, dp(13.),
-                            FontEngine::weight_medium(), if x == track.x { DWRITE_TEXT_ALIGNMENT_LEADING }
-                            else { windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_ALIGNMENT_TRAILING },
-                            DWRITE_PARAGRAPH_ALIGNMENT_CENTER, RectF::new(x,y+dp(14.),dp(64.),dp(20.)),pal.secondary,false)?;
-                    }
-                } else if snap.media.active && !snap.media.album.is_empty() {
-                    draw_text(dc, fonts, &snap.media.album, FAMILY_SANS, dp(14.), FontEngine::weight_medium(),
-                        DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-                        RectF::new(rx,card_r.y + inner_h * 0.39,rw,dp(28.)),pal.secondary,false)?;
-                }
-                let vol_r = RectF::new(rx, card_r.bottom() - dp(78.), rw, dp(60.));
-                panels::media_slider(dc, fonts, snap, vol_r, scale, Hover {index:hovered_panel_idx, strength:1.}, out_hits)?;
-                return Ok(());
+                let card = RectF::new(pad, body_y, inner_w, inner_h);
+                return media_page::draw(
+                    dc, fonts, snap, card, card_bg, card_rim, scale, cache, playback, dashboard,
+                    viz_phase, audio_peak, hovered_panel_idx, out_hits,
+                );
             }
             2 => {
                 return panels::draw_performance(
-                    dc, fonts, snap, RectF::new(0., split, w, h - split), scale, cache.round_stroke(dc)?,
+                    dc, fonts, snap, RectF::new(0., split, w, h - split), scale, cache,
                     [smooth_ram, smooth_cpu, smooth_disk],
                 );
             }
             3 => {
                 return panels::draw_weather(dc, fonts, snap, RectF::new(0., split, w, h - split), scale, cache);
+            }
+            SETTINGS_TAB => {
+                return panels::draw_settings(
+                    dc, fonts, snap, RectF::new(0., split, w, h - split), scale, dashboard, hovered_panel_idx, out_hits,
+                );
             }
             _ => {}
         }
@@ -865,15 +938,18 @@ pub fn draw_dashboard_panel(
         let wx_w = left_area_w * 0.40;
         let wx_rect = RectF::new(pad, body_y, wx_w, row0_h);
         if wx_rect.right() + 2. > left {
-            panels::draw_weather_tile(dc, fonts, snap, wx_rect, scale)?;
+            panels::draw_weather_tile(dc, fonts, snap, wx_rect, scale, cache)?;
         }
 
         let user_x = wx_rect.right() + gap;
         let user_rect = RectF::new(user_x, body_y, left_area_w - wx_w - gap, row0_h);
+        let avatar_index = out_hits.len();
         if user_rect.right() + 2. > left {
             fill_m3_card(dc, user_rect, dp(20.), card_bg, card_rim, scale)?;
-            panels::profile(dc, fonts, snap, user_rect, scale, cache, left)?;
+            panels::profile(dc, fonts, snap, user_rect, scale, cache, left, hovered_panel_idx == Some(avatar_index))?;
         }
+        let rect = panels::profile_avatar_hit(user_rect, scale);
+        out_hits.push(PanelHitRegion { rect, action: PanelClickAction::SettingsPage });
 
         // --- Row 1 Col 0: DateTime.qml ---
         let dt_w = dp(100.0);
@@ -971,6 +1047,25 @@ pub fn draw_dashboard_panel(
             dc, style, mcx, art_cy, arc_r, dp(4.5), prog_frac, viz_phase, snap.media.playing,
             pal.primary, pal.secondary_container,
         )?;
+        if snap.media.can_seek && snap.media.timeline.as_ref().is_some_and(|t| t.duration > 0.) {
+            // A thumb at the playhead shows the arc can be clicked.
+            if hovered_panel_idx == Some(out_hits.len()) {
+                let angle = std::f32::consts::PI * (prog_frac - 1.);
+                let knob = brush(dc, pal.primary)?;
+                unsafe {
+                    dc.FillEllipse(&D2D1_ELLIPSE {
+                        point: Vector2::new(mcx + arc_r * angle.cos(), art_cy + arc_r * angle.sin()),
+                        radiusX: dp(6.), radiusY: dp(6.),
+                    }, &knob);
+                }
+            }
+            let slop = dp(10.);
+            let reach = arc_r + slop;
+            out_hits.push(PanelHitRegion {
+                rect: RectF::new(mcx - reach, art_cy - reach, 2. * reach, reach + slop),
+                action: PanelClickAction::MediaSeekArc { cx: mcx, cy: art_cy, r: arc_r, slop },
+            });
+        }
 
         let art_bg = brush(dc, pal.primary_container)?;
         unsafe {
@@ -997,7 +1092,7 @@ pub fn draw_dashboard_panel(
         )?;
 
         let control_y = media_rect.bottom() - dp(51.);
-        playback::transport(dc, pal, playback, Vector2::new(mcx,control_y),
+        playback::transport(dc, cache, pal, playback, Vector2::new(mcx,control_y),
             scale, true, hovered_panel_idx, out_hits)?;
 
         // Large overview tiles are also direct links to their detail pages.
@@ -1469,12 +1564,31 @@ fn draw_calendar_card(
     let rows = (first_dow + days_in_m as usize).div_ceil(7);
     let cell_h = (r.bottom() - gy - dp(12.0)) / rows as f32;
 
-    for day in 1..=days_in_m {
-        let slot = first_dow + (day as usize - 1);
+    let days_before = if disp_month == 1 {
+        days_in_month(disp_year - 1, 12)
+    } else {
+        days_in_month(disp_year, disp_month - 1)
+    };
+
+    // The neighbouring months fill out the first and last weeks, dimmed.
+    for slot in 0..rows * 7 {
+        let (day, in_month) = if slot < first_dow {
+            (days_before - (first_dow - slot - 1) as u32, false)
+        } else {
+            let day = (slot - first_dow) as u32 + 1;
+            if day <= days_in_m { (day, true) } else { (day - days_in_m, false) }
+        };
         let col_i = slot % 7;
         let row_i = slot / 7;
         let cr = RectF::new(grid_x + col_i as f32 * cell_w, gy + row_i as f32 * cell_h, cell_w, cell_h);
-        let is_today = month_offset == 0 && day == st.wDay as u32;
+        let is_today = in_month && month_offset == 0 && day == st.wDay as u32;
+        let ink = if is_today {
+            pal.on_primary
+        } else if in_month {
+            pal.on_surface
+        } else {
+            pal.outline.with_alpha(0.6)
+        };
         if is_today {
             let p_br = brush(dc, pal.primary)?;
             let sz = (cell_h.min(cell_w) - dp(2.0)).min(dp(34.));
@@ -1485,7 +1599,7 @@ fn draw_calendar_card(
             dc, fonts, &day.to_string(), FAMILY_SANS, dp(14.0),
             if is_today { FontEngine::weight_bold() } else { FontEngine::weight_normal() },
             DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-            cr, if is_today { pal.on_primary } else { pal.on_surface }, false,
+            cr, ink, false,
         )?;
     }
     Ok(())
@@ -1514,6 +1628,11 @@ fn days_in_month(year: i32, month: u32) -> u32 {
         }
         _ => 30,
     }
+}
+
+/// Everything the bar shows about audio: two glyphs and whether each is red.
+pub fn audio_bar_key(a: &AudioState) -> (&'static str, bool, bool) {
+    (volume_icon(a.volume, a.muted), a.muted, a.mic_muted)
 }
 
 fn volume_icon(vol: f32, muted: bool) -> &'static str {

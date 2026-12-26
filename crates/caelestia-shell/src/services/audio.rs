@@ -8,21 +8,123 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use windows::core::{implement, Result, PCWSTR};
+use windows::core::{implement, interface, IUnknown, IUnknown_Vtbl, Result, GUID, HRESULT, PCWSTR, PWSTR};
 use windows::Win32::Media::Audio::Endpoints::{
     IAudioEndpointVolume, IAudioEndpointVolumeCallback, IAudioEndpointVolumeCallback_Impl,
     IAudioMeterInformation,
 };
 use windows::Win32::Media::Audio::{
-    eCapture, eConsole, eRender, EDataFlow, ERole, IMMDeviceEnumerator, IMMNotificationClient,
-    IMMNotificationClient_Impl, MMDeviceEnumerator, AUDIO_VOLUME_NOTIFICATION_DATA,
-    DEVICE_STATE,
+    eCapture, eCommunications, eConsole, eMultimedia, eRender, EDataFlow, ERole, IMMDevice,
+    IMMDeviceEnumerator, IMMNotificationClient, IMMNotificationClient_Impl, MMDeviceEnumerator,
+    AUDIO_VOLUME_NOTIFICATION_DATA, DEVICE_STATE, DEVICE_STATE_ACTIVE,
 };
-use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_MULTITHREADED};
+use windows::Win32::System::Com::StructuredStorage::{PropVariantToStringAlloc, PropVariantToUInt32};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_ALL, COINIT_MULTITHREADED, STGM_READ,
+};
 use windows::Win32::Foundation::PROPERTYKEY;
+use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore;
 
 use crate::event_bus::EventSender;
-use caelestia_core::state::{AudioState, OsdKind, ShellEvent};
+use caelestia_core::state::{AudioOutput, AudioState, OsdKind, ShellEvent};
+
+const fn property(fmtid: u128, pid: u32) -> PROPERTYKEY {
+    PROPERTYKEY { fmtid: GUID::from_u128(fmtid), pid }
+}
+const DEVICE_DESCRIPTION: PROPERTYKEY = property(0xa45c254e_df1c_4efd_8020_67d146a850e0, 2);
+const DEVICE_INTERFACE_NAME: PROPERTYKEY = property(0x026e516e_b814_414b_83cd_856d6fef4822, 2);
+const ENDPOINT_FORM_FACTOR: PROPERTYKEY = property(0x1da5d803_d492_4edd_8c23_e0c0ffee7f0e, 0);
+
+/// The undocumented interface behind the default-device choice in Sound
+/// settings. Only `SetDefaultEndpoint` is called; the rest hold vtable slots.
+#[interface("f8679f50-850a-41cf-9c72-430f290290c8")]
+unsafe trait IPolicyConfig: IUnknown {
+    unsafe fn GetMixFormat(&self) -> HRESULT;
+    unsafe fn GetDeviceFormat(&self) -> HRESULT;
+    unsafe fn ResetDeviceFormat(&self) -> HRESULT;
+    unsafe fn SetDeviceFormat(&self) -> HRESULT;
+    unsafe fn GetProcessingPeriod(&self) -> HRESULT;
+    unsafe fn SetProcessingPeriod(&self) -> HRESULT;
+    unsafe fn GetShareMode(&self) -> HRESULT;
+    unsafe fn SetShareMode(&self) -> HRESULT;
+    unsafe fn GetPropertyValue(&self) -> HRESULT;
+    unsafe fn SetPropertyValue(&self) -> HRESULT;
+    unsafe fn SetDefaultEndpoint(&self, id: PCWSTR, role: ERole) -> HRESULT;
+}
+const POLICY_CONFIG_CLIENT: GUID = GUID::from_u128(0x870af99c_171d_4f9e_af0d_e63df40c2bc9);
+
+/// Copies a COM-allocated string and frees it.
+unsafe fn take_string(text: PWSTR) -> Option<String> {
+    if text.is_null() {
+        return None;
+    }
+    unsafe {
+        let copy = text.to_string().ok();
+        CoTaskMemFree(Some(text.0 as *const _));
+        copy
+    }
+}
+
+fn device_id(device: &IMMDevice) -> Option<String> {
+    unsafe { take_string(device.GetId().ok()?) }
+}
+
+fn property_string(store: &IPropertyStore, key: &PROPERTYKEY) -> String {
+    unsafe {
+        store.GetValue(key).ok()
+            .and_then(|value| PropVariantToStringAlloc(&value).ok())
+            .and_then(|text| take_string(text))
+            .unwrap_or_default()
+    }
+}
+
+/// Active playback devices, in the order Windows lists them.
+fn list_outputs(enumerator: &IMMDeviceEnumerator) -> Vec<AudioOutput> {
+    let current = unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) }
+        .ok()
+        .and_then(|device| device_id(&device));
+    let Ok(devices) = (unsafe { enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) }) else {
+        return Vec::new();
+    };
+    (0..unsafe { devices.GetCount() }.unwrap_or(0))
+        .filter_map(|index| unsafe {
+            let device = devices.Item(index).ok()?;
+            let id = device_id(&device)?;
+            let store = device.OpenPropertyStore(STGM_READ).ok()?;
+            let name = property_string(&store, &DEVICE_DESCRIPTION);
+            Some(AudioOutput {
+                active: current.as_deref() == Some(id.as_str()),
+                detail: property_string(&store, &DEVICE_INTERFACE_NAME),
+                // 10 is `UnknownFormFactor`.
+                form: store.GetValue(&ENDPOINT_FORM_FACTOR).ok()
+                    .and_then(|value| PropVariantToUInt32(&value).ok())
+                    .unwrap_or(10),
+                name: if name.is_empty() { "Audio device".into() } else { name },
+                id,
+            })
+        })
+        .collect()
+}
+
+/// Makes a device the default, like picking it in Windows. Calls move with it
+/// unless a different device was chosen for them.
+fn set_default_output(enumerator: &IMMDeviceEnumerator, id: &str) -> Result<()> {
+    let current = |role| unsafe { enumerator.GetDefaultAudioEndpoint(eRender, role) }
+        .ok()
+        .and_then(|device| device_id(&device));
+    let calls_follow = current(eCommunications) == current(eConsole);
+    let wide: Vec<u16> = id.encode_utf16().chain(Some(0)).collect();
+    unsafe {
+        let policy: IPolicyConfig = CoCreateInstance(&POLICY_CONFIG_CLIENT, None, CLSCTX_ALL)?;
+        for role in [eConsole, eMultimedia] {
+            policy.SetDefaultEndpoint(PCWSTR(wide.as_ptr()), role).ok()?;
+        }
+        if calls_follow {
+            policy.SetDefaultEndpoint(PCWSTR(wide.as_ptr()), eCommunications).ok()?;
+        }
+    }
+    Ok(())
+}
 
 pub enum AudioCommand {
     SetVolume(f32),
@@ -30,6 +132,8 @@ pub enum AudioCommand {
     ToggleMute,
     SetMicVolume(f32),
     ToggleMicMute,
+    SetOutput(String),
+    RefreshOutputs,
     RebindDevices,
 }
 
@@ -53,6 +157,9 @@ impl AudioController {
     }
     pub fn toggle_mic_mute(&self) {
         let _ = self.tx.send(AudioCommand::ToggleMicMute);
+    }
+    pub fn set_output(&self, id: String) {
+        let _ = self.tx.send(AudioCommand::SetOutput(id));
     }
 }
 
@@ -95,12 +202,15 @@ struct DeviceNotifyClient {
 
 impl IMMNotificationClient_Impl for DeviceNotifyClient_Impl {
     fn OnDeviceStateChanged(&self, _: &PCWSTR, _: DEVICE_STATE) -> Result<()> {
+        let _ = self.cmd_tx.send(AudioCommand::RefreshOutputs);
         Ok(())
     }
     fn OnDeviceAdded(&self, _: &PCWSTR) -> Result<()> {
+        let _ = self.cmd_tx.send(AudioCommand::RefreshOutputs);
         Ok(())
     }
     fn OnDeviceRemoved(&self, _: &PCWSTR) -> Result<()> {
+        let _ = self.cmd_tx.send(AudioCommand::RefreshOutputs);
         Ok(())
     }
     fn OnDefaultDeviceChanged(&self, _: EDataFlow, role: ERole, _: &PCWSTR) -> Result<()> {
@@ -244,6 +354,7 @@ fn audio_thread(sender: EventSender, cmd_tx: Sender<AudioCommand>, rx: Receiver<
             g.mic_volume = unsafe { ep.GetMasterVolumeLevelScalar().unwrap_or(0.8) };
             g.mic_muted = unsafe { ep.GetMute().map(|b| b.as_bool()).unwrap_or(false) };
         }
+        g.outputs = list_outputs(&enumerator);
         sender.send(ShellEvent::AudioUpdated { state: g.clone(), show_osd: None });
     };
 
@@ -279,6 +390,20 @@ fn audio_thread(sender: EventSender, cmd_tx: Sender<AudioCommand>, rx: Receiver<
                 if let Some(ref ep) = mic_ep {
                     let muted = unsafe { ep.GetMute().map(|b| b.as_bool()).unwrap_or(false) };
                     let _ = unsafe { ep.SetMute(!muted, std::ptr::null()) };
+                }
+            }
+            AudioCommand::SetOutput(id) => {
+                // The default-device callback reports the change back.
+                if let Err(err) = set_default_output(&enumerator, &id) {
+                    eprintln!("Could not switch the output device: {err}");
+                }
+            }
+            AudioCommand::RefreshOutputs => {
+                let outputs = list_outputs(&enumerator);
+                let mut g = shared.lock().unwrap_or_else(|e| e.into_inner());
+                if g.outputs != outputs {
+                    g.outputs = outputs;
+                    sender.send(ShellEvent::AudioUpdated { state: g.clone(), show_osd: None });
                 }
             }
             AudioCommand::RebindDevices => {

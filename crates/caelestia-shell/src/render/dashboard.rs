@@ -3,11 +3,21 @@ use caelestia_core::{anim::{AnimCurve, TimedAnim}, geometry::RectF};
 
 const WIDTH: f32 = 870.;
 const HEIGHT: f32 = 510.;
+/// Dashboard, Media, Performance, Weather and Settings.
+pub const TABS: usize = 5;
+/// The pages with a tab in the header. Settings opens from the avatar instead.
+pub const HEADER_TABS: usize = 4;
+pub const SETTINGS_TAB: u8 = 4;
+
+/// Where a page sits from left to right: Settings is by the avatar, before the tabs.
+fn order(tab: u8) -> f32 {
+    if tab == SETTINGS_TAB { -1. } else { f32::from(tab) }
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct Frame {
     pub indicator: f32,
-    pub left: [Option<f32>; 4],
+    pub left: [Option<f32>; TABS],
 }
 
 #[derive(Clone)]
@@ -17,7 +27,15 @@ pub struct Dashboard {
     size: (f32, f32),
     start: Frame,
     selected: u8,
+    /// The page to go back to when Settings closes.
+    previous: u8,
     progress: TimedAnim,
+    /// The Media page shows the full lyrics instead of the track controls.
+    pub lyrics_open: bool,
+    /// First line shown when the lyrics have no times to follow.
+    pub lyrics_scroll: usize,
+    /// The settings switch being animated: its hit index and knob position.
+    pub switch_flip: Option<(usize, f32)>,
 }
 
 impl Dashboard {
@@ -29,7 +47,10 @@ impl Dashboard {
         let sy = (height / 1080.).clamp(scale * 0.95, scale);
         let size = ((WIDTH * sx).round(), (HEIGHT * sy).round());
         let progress = TimedAnim::new(1., AnimCurve::Standard);
-        Self { page_snapshot: false, scale, size, start: Frame { indicator: 0., left: [Some(0.), None, None, None] }, selected: 0, progress }
+        let mut left = [None; TABS];
+        left[0] = Some(0.);
+        let start = Frame { indicator: 0., left };
+        Self { page_snapshot: false, scale, size, start, selected: 0, previous: 0, progress, lyrics_open: false, lyrics_scroll: 0, switch_flip: None }
     }
 
     /// Paint a stationary page once. During the slide the compositor owns
@@ -50,16 +71,21 @@ impl Dashboard {
     /// Tab content bounds also drive the hit regions and moving indicator.
     pub fn tab_bounds(&self, index: usize) -> RectF {
         let widths = [88., 60., 102., 74.];
-        let after = widths[index + 1..].iter().sum::<f32>() + (3 - index) as f32 * 36.;
+        let after = widths[index + 1..].iter().sum::<f32>() + (HEADER_TABS - 1 - index) as f32 * 36.;
         let x = self.size.0 - (30. + after + widths[index]) * self.scale;
         RectF::new(x, 0., widths[index] * self.scale, self.body_top() - 1.)
     }
 
+    /// The header avatar, which the indicator sits under on the Settings page.
+    pub fn avatar_bounds(&self) -> RectF {
+        RectF::new(29. * self.scale, 0., 32. * self.scale, self.body_top() - 1.)
+    }
+
     pub fn underline(&self) -> RectF {
-        let pos = self.frame().indicator.clamp(0., 3.);
-        let a = self.tab_bounds(pos.floor() as usize);
-        let b = self.tab_bounds(pos.ceil() as usize);
-        let mix = |x: f32, y: f32| x + (y - x) * pos.fract();
+        let pos = self.frame().indicator.clamp(-1., (HEADER_TABS - 1) as f32);
+        let bounds = |i: f32| if i < 0. { self.avatar_bounds() } else { self.tab_bounds(i as usize) };
+        let (a, b) = (bounds(pos.floor()), bounds(pos.ceil()));
+        let mix = |x: f32, y: f32| x + (y - x) * (pos - pos.floor());
         let h = 2. * self.scale;
         RectF::new(mix(a.x, b.x), a.h - h, mix(a.w, b.w), h)
     }
@@ -97,9 +123,16 @@ impl Dashboard {
         self.progress.step(dt)
     }
 
+    pub fn previous_tab(&self) -> u8 {
+        self.previous
+    }
+
     pub fn select(&mut self, tab: u8) {
-        if tab == self.selected || tab >= 4 {
+        if tab == self.selected || tab as usize >= TABS {
             return;
+        }
+        if tab == SETTINGS_TAB {
+            self.previous = self.selected;
         }
         let mut start = self.frame();
         // Reverse a visible slide in place. A new destination enters just
@@ -109,7 +142,7 @@ impl Dashboard {
             // Their far edges may already be outside the current viewport.
             let width = self.size.0;
             let visible = start.left.iter().flatten().copied();
-            let edge = if tab > self.selected {
+            let edge = if order(tab) > order(self.selected) {
                 visible.fold(0., f32::max) + width
             } else {
                 visible.fold(0., f32::min) - width
@@ -122,13 +155,28 @@ impl Dashboard {
         self.progress.set_target(1., 0.36, AnimCurve::Standard);
     }
 
+    /// Shows a tab at once, without sliding to it.
+    pub fn jump(&mut self, tab: u8) {
+        if tab as usize >= TABS {
+            return;
+        }
+        if tab == SETTINGS_TAB && self.selected != SETTINGS_TAB {
+            self.previous = self.selected;
+        }
+        let mut left = [None; TABS];
+        left[tab as usize] = Some(0.);
+        self.start = Frame { indicator: order(tab), left };
+        self.selected = tab;
+        self.progress.snap(1.);
+    }
+
     pub fn frame(&self) -> Frame {
         let width = self.size.0;
         let t = self.progress.value;
-        let mut left = [None; 4];
+        let mut left = [None; TABS];
         if t >= 1. {
             left[self.selected as usize] = Some(0.);
-            return Frame { indicator: self.selected as f32, left };
+            return Frame { indicator: order(self.selected), left };
         }
         let mix = |a: f32, b: f32| a + (b - a) * t;
         let travel = self.start.left[self.selected as usize].unwrap_or_default() * t;
@@ -140,7 +188,7 @@ impl Dashboard {
                 }
             }
         }
-        Frame { indicator: mix(self.start.indicator, self.selected as f32), left }
+        Frame { indicator: mix(self.start.indicator, order(self.selected)), left }
     }
 }
 
@@ -174,6 +222,20 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn settings_slides_in_from_the_avatar_and_back() {
+        let mut d = Dashboard::new(2880., 1800., 1.75, 2618.);
+        d.select(2);
+        d.step(1.);
+        d.select(SETTINGS_TAB);
+        d.step(0.075);
+        let frame = d.frame();
+        assert!(frame.left[2].unwrap() > 0. && frame.left[SETTINGS_TAB as usize].unwrap() < 0.);
+        d.step(1.);
+        assert_eq!(d.underline().x, d.avatar_bounds().x);
+        assert_eq!(d.previous_tab(), 2);
     }
 
     #[test]

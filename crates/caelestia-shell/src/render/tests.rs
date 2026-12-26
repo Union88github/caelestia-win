@@ -1,5 +1,5 @@
 //! Render the actual Direct2D UI without installing an AppBar or taking over the tray.
-use super::{dashboard::Dashboard, draw::*, fonts::FontEngine};
+use super::{dashboard::{Dashboard, HEADER_TABS, TABS}, draw::*, fonts::FontEngine};
 use caelestia_core::{anim::WorkspaceTrailAnim, color::M3DarkPalette, config::ShellConfig, state::*};
 use windows::Win32::{
     Foundation::POINT,
@@ -17,7 +17,7 @@ fn render_shell() -> Result<()> {
         palette: &palette,
         wall_luminance: 0.18,
         config: &config,
-        glaze: &Default::default(),
+        motionwm: &Default::default(),
         audio: &AudioState { volume: 0.65, mic_volume: 0.43, device_name: "Speakers".into(), ..Default::default() },
         media: &MediaState {
             active: true,
@@ -72,6 +72,9 @@ fn render_shell() -> Result<()> {
         active_icon: None,
         active_preview: None,
         brightness_pct: 0.6,
+        wifi_radio: None,
+        keep_awake: false,
+        wifi: &Default::default(), bluetooth_devices: &[], lyrics: None, spectrum: &[],
     };
     unsafe {
         CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
@@ -92,10 +95,10 @@ fn render_shell() -> Result<()> {
             art_bgra: Some(SharedBitmap::new((32, 32, [0x80, 0x41, 0x7f, 0xff].repeat(32 * 32)))),
             ..snap.media.clone()
         };
-        let mut desktop = caelestia_core::glazewm::GlazeState::default();
-        let monitor = |apps: &[&[&str]], active| caelestia_core::glazewm::GlazeMonitorState {
+        let mut desktop = caelestia_core::motionwm::MotionWmState::default();
+        let monitor = |apps: &[&[&str]], active| caelestia_core::motionwm::MotionWmMonitorState {
             active_workspace_idx: active,
-            workspaces: apps.iter().enumerate().map(|(i, names)| caelestia_core::glazewm::GlazeWorkspace {
+            workspaces: apps.iter().enumerate().map(|(i, names)| caelestia_core::motionwm::MotionWmWorkspace {
                 name: (i + 1).to_string(),
                 window_count: names.len(),
                 window_processes: names.iter().map(|s| s.to_string()).collect(),
@@ -108,7 +111,7 @@ fn render_shell() -> Result<()> {
         desktop.monitors.insert("stack".into(), monitor(&[
             &["chrome", "pwsh"], &[], &["T3 Code", "Spotify", "Discord", "explorer", "steam", "chrome"], &["ChatGPT"],
         ], 2));
-        desktop.focused_window = Some(caelestia_core::glazewm::GlazeWindow {
+        desktop.focused_window = Some(caelestia_core::motionwm::MotionWmWindow {
             title: "Weekend forecast".into(),
             process_name: "Weather".into(),
             handle: 42,
@@ -145,6 +148,7 @@ fn render_shell() -> Result<()> {
                 _ => "See you at the studio.",
             }
             .into(),
+            icon: None,
         });
         let rainy = WeatherState {
             night: true,
@@ -183,6 +187,17 @@ fn render_shell() -> Result<()> {
             ..Default::default()
         };
         let paused = MediaState { playing: false, ..snap.media.clone() };
+        let seekable = MediaState { can_seek: true, ..snap.media.clone() };
+        let with_outputs = AudioState {
+            outputs: [("Speakers", "Realtek(R) Audio", 1), ("Headphones", "WH-1000XM4", 3), ("DELL U2720Q", "Display Audio", 9)]
+                .into_iter()
+                .enumerate()
+                .map(|(i, (name, detail, form))| AudioOutput {
+                    id: name.into(), name: name.into(), detail: detail.into(), form, active: i == 1,
+                })
+                .collect(),
+            ..snap.audio.clone()
+        };
         let initial_media = snap.media;
         let mut tray = Vec::new();
         for i in 0..14 {
@@ -230,10 +245,10 @@ fn render_shell() -> Result<()> {
             (10, dash),
             (11, dash),
             (12, (742, 525)),
-            (13, (308, 132)),
+            (13, (308, 176)),
             (14, (308, 132)),
             (15, (324, 206)),
-            (16, (204, 316)),
+            (16, (204, 372)),
             (17, (68, 210)),
             (BRIGHTNESS_OSD, (68, 210)),
             (18, (380, 350)),
@@ -245,7 +260,7 @@ fn render_shell() -> Result<()> {
             (24, dash),
             (34, dash),
             (25, (424, 300)),
-            (26, (539, 231)),
+            (26, (539, 308)),
             (27, dash),
             (28, (380, 158)),
             (35, dash),
@@ -253,7 +268,25 @@ fn render_shell() -> Result<()> {
             (37, dash),
             (42, dash),
             (43, dash),
+            (44, (334, 351)),
+            (45, (308, 176)),
+            (46, dash),
+            (47, dash),
+            (48, (204, 372)),
+            (49, (60, 1080)),
         ] {
+            if view == 44 {
+                snap.palette = &palette;
+                snap.audio = &with_outputs;
+                snap.media = &seekable;
+                snap.network = &connected;
+            }
+            if view == 48 {
+                snap.keep_awake = true;
+            }
+            if view == 49 {
+                snap.active_preview = None;
+            }
             if view == 42 {
                 snap.media = &idle_media;
             }
@@ -269,15 +302,16 @@ fn render_shell() -> Result<()> {
             }
             if view == 12 {
                 snap.palette = &palette;
-                snap.glaze = &desktop;
+                snap.motionwm = &desktop;
                 snap.active_icon = icon_bgra.as_ref();
                 snap.active_preview = stored_preview.get();
                 snap.tray_icons = &tray;
                 snap.network = &connected;
                 snap.bluetooth = &BluetoothState { available: true, powered: true, connected_count: 2 };
-                snap.battery = &BatteryState { present: true, percent: 76, charging: false, plugged_in: false };
+                snap.battery = &BatteryState { present: true, percent: 76, charging: false, plugged_in: false, mode: Some(1) };
                 snap.notifications = &notices;
                 snap.weather = &rainy;
+                snap.wifi_radio = Some(true);
             }
             if view == 23 {
                 snap.notifications = &[];
@@ -297,9 +331,9 @@ fn render_shell() -> Result<()> {
             if matches!(view, 34 | 36) {
                 snap.gauges = &traffic;
                 snap.battery = if view == 34 {
-                    &BatteryState { present: true, percent: 79, plugged_in: true, charging: false }
+                    &BatteryState { present: true, percent: 79, plugged_in: true, charging: false, mode: Some(2) }
                 } else {
-                    &BatteryState { present: true, percent: 100, plugged_in: true, charging: false }
+                    &BatteryState { present: true, percent: 100, plugged_in: true, charging: false, mode: Some(2) }
                 };
             }
             if view == 35 {
@@ -316,6 +350,7 @@ fn render_shell() -> Result<()> {
             };
             let tab = match view {
                 1 | 6 | 11 | 30 | 32 | 42 | 43 => 1,
+                47 => 1,
                 2 | 8 | 33 | 34 | 36 => 2,
                 3 | 20 | 24 | 27 | 35 | 37 => 3,
                 _ => 0,
@@ -333,9 +368,9 @@ fn render_shell() -> Result<()> {
             let (width, height) = (w as f32, h as f32);
             let mut logo_center = None;
             match view {
-                4 | 9 | 38..=41 => {
+                4 | 9 | 38..=41 | 49 => {
                     let device = match view {
-                        38 | 39 => "full",
+                        38 | 39 | 49 => "full",
                         40 => "compact",
                         41 => "stack",
                         _ => "",
@@ -343,7 +378,7 @@ fn render_shell() -> Result<()> {
                     let compact = device == "compact";
                     let mut bar = RenderSnapshot { ..snap };
                     if !device.is_empty() {
-                        bar.glaze = &desktop;
+                        bar.motionwm = &desktop;
                         bar.active_icon = Some(icon_bgra.as_ref().unwrap_or(&test_logo));
                         assert!(bar.active_preview.is_none());
                     }
@@ -352,6 +387,7 @@ fn render_shell() -> Result<()> {
                         &dc,
                         off,
                         &fonts,
+                        &RenderCache::default(),
                         &bar,
                         device,
                         width,
@@ -373,14 +409,16 @@ fn render_shell() -> Result<()> {
                         assert!(slots.windows(2).all(|s| s[0].1.bottom() < s[1].1.y));
                         assert!(slots.iter().all(|s| s.1.h == slots[0].1.h));
                     }
+                    let awake = bar_hits.iter().any(|hit| matches!(hit.action, BarHitAction::KeepAwake));
+                    assert_eq!(awake, view == 49, "the cup shows only while keep awake is on");
                     if matches!(view, 38 | 39) && icon_bgra.is_none() {
                         let hit = bar_hits.iter().find(|hit| matches!(hit.action, BarHitAction::ActiveWindow)).unwrap();
                         logo_center = Some((hit.rect.y + 13. * width / 60.) as i32);
                     }
                 }
-                12..=15 | 21 | 25 | 26 => {
+                12..=15 | 21 | 25 | 26 | 45 => {
                     let kind = match view {
-                        13 | 26 => PopoutKind::Network,
+                        13 | 26 | 45 => PopoutKind::Network,
                         14 => PopoutKind::Bluetooth,
                         15 => PopoutKind::Battery,
                         21 => PopoutKind::TrayOverflow,
@@ -391,19 +429,22 @@ fn render_shell() -> Result<()> {
                         &dc,
                         off,
                         &fonts,
+                        &RenderCache::default(),
                         &snap,
                         kind,
                         width,
                         height,
                         scale,
                         Some(1),
+                        1.,
                         Hover::default(),
                         &mut hits,
                     )?;
                     if kind == PopoutKind::TrayOverflow {
-                        assert_eq!(popout_size(kind, tray.len(), None), (width, height));
-                        assert_eq!(popout_size(kind, 27, None), (204., 192.));
-                        assert_eq!(popout_size(kind, 37, None), (204., 252.));
+                        let tiles = |tray_icons| popout_size(kind, PopoutContent { tray_icons, ..Default::default() });
+                        assert_eq!(tiles(tray.len()), (width, height));
+                        assert_eq!(tiles(27), (204., 192.));
+                        assert_eq!(tiles(37), (204., 252.));
                         for (i, hit) in hits.iter().enumerate() {
                             assert!(matches!(hit.action, PanelClickAction::TrayClick(index) if index == i));
                             assert_eq!((hit.rect.w, hit.rect.h), (30., 30.));
@@ -415,11 +456,12 @@ fn render_shell() -> Result<()> {
                             PopoutKind::Battery => 4,
                             PopoutKind::ActiveWindow => 0,
                             PopoutKind::TrayOverflow => 14,
-                            _ => 1,
+                            // A radio switch and the link to Windows settings.
+                            _ => 2,
                         }
                     );
                 }
-                16 => {
+                16 | 48 => {
                     draw_session_panel(
                         &dc,
                         off,
@@ -428,10 +470,13 @@ fn render_shell() -> Result<()> {
                         width,
                         height,
                         1.,
+                        f32::from(u8::from(snap.keep_awake)),
                         Hover { index: Some(1), strength: 1. },
                         &mut hits,
                     )?;
-                    assert_eq!(hits.len(), 5);
+                    assert_eq!(hits.len(), 6);
+                    assert!(matches!(hits[0].action, PanelClickAction::KeepAwake));
+                    assert!(hits.windows(2).all(|pair| pair[0].rect.bottom() <= pair[1].rect.y));
                 }
                 17 | 22 | BRIGHTNESS_OSD => draw_osd_panel(
                     &dc,
@@ -454,6 +499,7 @@ fn render_shell() -> Result<()> {
                         &fonts,
                         &snap,
                         if view == 19 { Some(&notices[0]) } else { None },
+                        &[],
                         if view == 28 { 2 } else { 0 },
                         width,
                         height,
@@ -464,10 +510,10 @@ fn render_shell() -> Result<()> {
                     assert_eq!(
                         hits.len(),
                         match view {
-                            18 => 4,
+                            18 => 9,
                             19 => 1,
-                            28 => 2,
-                            _ => 0,
+                            28 => 3,
+                            _ => 6,
                         }
                     );
                 }
@@ -475,42 +521,85 @@ fn render_shell() -> Result<()> {
                     &dc,
                     off,
                     &fonts,
+                    &RenderCache::default(),
                     &snap,
                     PopoutKind::Audio,
                     width,
                     height,
                     1.,
                     None,
+                    0.,
                     Hover::default(),
                     &mut hits,
                 )?,
-                _ => {
-                    draw_dashboard_panel(
-                        &dc,
-                        off,
-                        0,
-                        &fonts,
-                        &snap,
-                        &dashboard,
-                        &DashboardCache::default(),
-                        &PlaybackMotion::new(snap.media.playing),
-                        0,
-                        0.5,
-                        0.4,
-                        if view == 36 { 100. } else { 18. },
-                        31.,
-                        49.,
-                        None,
-                        &mut hits,
+                44 => {
+                    let content = PopoutContent { audio_outputs: 3, ..Default::default() };
+                    assert_eq!(popout_size(PopoutKind::Audio, content), (width, height));
+                    draw_popout_panel(
+                        &dc, off, &fonts, &RenderCache::default(), &snap, PopoutKind::Audio,
+                        width, height, 1., None, 0., Hover { index: Some(4), strength: 1. }, &mut hits,
                     )?;
+                    let ids: Vec<_> = hits.iter().filter_map(|hit| match &hit.action {
+                        PanelClickAction::AudioOutput(id) => Some(id.as_str()),
+                        _ => None,
+                    }).collect();
+                    assert_eq!(ids, ["Speakers", "Headphones", "DELL U2720Q"]);
+                    assert!(hits.windows(2).all(|pair| pair[0].rect.y < pair[1].rect.y));
+                }
+                _ => {
+                    let seek = |hit: &PanelHitRegion| {
+                        matches!(hit.action, PanelClickAction::MediaSeek | PanelClickAction::MediaSeekArc { .. })
+                    };
+                    let mut hovered = None;
+                    // Views 46 and 47 find the seek control, then paint it hovered.
+                    for _ in 0..if matches!(view, 46 | 47) { 2 } else { 1 } {
+                        draw_dashboard_panel(
+                            &dc,
+                            off,
+                            0,
+                            &fonts,
+                            &snap,
+                            &dashboard,
+                            &RenderCache::default(),
+                            &PlaybackMotion::new(snap.media.playing),
+                            0,
+                            0.5,
+                            0.4,
+                            if view == 36 { 100. } else { 18. },
+                            31.,
+                            49.,
+                            hovered,
+                            &mut hits,
+                        )?;
+                        hovered = hits.iter().position(seek);
+                    }
+                    if view == 46 {
+                        let arc = &hits[hovered.expect("the arc over the cover seeks")];
+                        let PanelClickAction::MediaSeekArc { cx, cy, r, .. } = arc.action else { panic!("{arc:?}") };
+                        for (x, y, fraction) in [(cx - r, cy, 0.), (cx, cy - r, 0.5), (cx + r, cy, 1.)] {
+                            assert!(arc.contains(x, y));
+                            assert!((arc.seek_fraction(x, y).unwrap() - fraction).abs() < 0.001);
+                        }
+                        // The cover still opens the Media page, and the ends do not wrap.
+                        assert!(!arc.contains(cx, cy));
+                        assert_eq!(arc.seek_fraction(cx - r, cy + 3.), Some(0.));
+                        assert_eq!(hits.iter().position(|hit| hit.contains(cx, cy - r)), hovered);
+                    }
+                    if view == 47 {
+                        let bar = &hits[hovered.expect("the progress bar seeks")];
+                        assert_eq!(bar.seek_fraction(bar.rect.x, bar.rect.y), Some(0.));
+                        let middle = bar.seek_fraction(bar.rect.x + bar.rect.w * 0.5, bar.rect.y).unwrap();
+                        assert!((middle - 0.5).abs() < 0.001);
+                        assert_eq!(bar.seek_fraction(bar.rect.right() + 50., bar.rect.y), Some(1.));
+                    }
                     assert!(
                         hits.iter()
-                            .take(4)
+                            .take(HEADER_TABS)
                             .enumerate()
                             .all(|(i, h)| matches!(h.action,PanelClickAction::DashTab(n) if n==i as u8))
                     );
-                    assert!(hits.len() >= 4);
-                    assert!(hits[..4].windows(2).all(|pair| pair[0].rect.right() <= pair[1].rect.x));
+                    assert!(hits.len() >= HEADER_TABS);
+                    assert!(hits[..HEADER_TABS].windows(2).all(|pair| pair[0].rect.right() <= pair[1].rect.x));
                     if !dashboard.active() {
                         let target = hits[tab as usize].rect;
                         let line = dashboard.underline();
@@ -540,8 +629,12 @@ fn render_shell() -> Result<()> {
                         }
                     }
                     if matches!(view, 6 | 27) {
-                        assert_eq!(hits.len(), 4, "Moving content should not accept clicks");
+                        assert!(
+                            hits.iter().all(|h| matches!(h.action, PanelClickAction::DashTab(_))),
+                            "Moving content should not accept clicks",
+                        );
                     }
+                    assert_eq!(hits.iter().any(seek), matches!(view, 46 | 47), "view {view}");
                 }
             }
             dc.EndDraw(None, None)?;
@@ -561,7 +654,7 @@ fn render_shell() -> Result<()> {
                     Ok(pixels)
                 };
                 let reference = read()?;
-                let cache = DashboardCache::default();
+                let cache = RenderCache::default();
                 for gauges in [false, true] {
                     let left = dashboard.overview_update_left(gauges);
                     assert!(left > 0);
@@ -633,7 +726,7 @@ fn export_demo(
     let (w, h) = dashboard.size();
     let (width, height) = (w as u32 + 60, h as u32);
     let mut pixels = vec![0; (width * height * 4) as usize];
-    let cache = DashboardCache::default();
+    let cache = RenderCache::default();
     let motion = PlaybackMotion::new(true);
     let mut hits = Vec::new();
     let mut gauges = snap.gauges.clone();
@@ -651,7 +744,7 @@ fn export_demo(
         let dc: ID2D1DeviceContext = target.cast()?;
         dc.BeginDraw();
         draw_bar(
-            &dc, POINT::default(), fonts, snap, "", 60., h, 1., false, &snap.config.bar.modules,
+            &dc, POINT::default(), fonts, &cache, snap, "", 60., h, 1., false, &snap.config.bar.modules,
             &mut WorkspaceTrailAnim::new(), None, &mut Vec::new(),
         )?;
         dc.EndDraw(None, None)?;
@@ -739,25 +832,26 @@ fn hidden_compositor_reveal() -> Result<()> {
             MonitorVisualTree::new(&gfx, hwnd, 1280, 900, 60, 22., M3DarkPalette::caelestia_default().surface, &spec)?;
         // Retarget the highlight before the first move has settled.
         let fonts = FontEngine::new()?;
-        let mut glaze = caelestia_core::glazewm::GlazeState::default();
+        let mut motionwm = caelestia_core::motionwm::MotionWmState::default();
         let mut trail = WorkspaceTrailAnim::new();
-        let monitor = glaze.monitors.entry("test".into()).or_default();
+        let monitor = motionwm.monitors.entry("test".into()).or_default();
         monitor.workspaces = vec![Default::default(); 3];
         monitor.workspaces[1].window_processes = vec!["chrome".into(), "pwsh".into()];
         monitor.workspaces[1].window_count = 2;
         for index in [0, 1, 1, 0, 2] {
-            glaze.monitors.get_mut("test").unwrap().active_workspace_idx = index;
+            motionwm.monitors.get_mut("test").unwrap().active_workspace_idx = index;
             let snap = RenderSnapshot {
                 palette: &M3DarkPalette::caelestia_default(), wall_luminance: 0.18,
-                config: &ShellConfig::default(), glaze: &glaze, audio: &Default::default(),
+                config: &ShellConfig::default(), motionwm: &motionwm, audio: &Default::default(),
                 media: &Default::default(), network: &Default::default(), bluetooth: &Default::default(),
                 battery: &Default::default(), lock_keys: &Default::default(), weather: &Default::default(),
                 gauges: &Default::default(), notifications: &[], tray_icons: &[],
-                active_icon: None, active_preview: None, brightness_pct: 0.5,
+                active_icon: None, active_preview: None, brightness_pct: 0.5, wifi_radio: None, keep_awake: false,
+                wifi: &Default::default(), bluetooth_devices: &[], lyrics: None, spectrum: &[],
             };
             trail.step(0.04);
             tree.draw_bar_with(&fonts, |dc, off, layers| {
-                draw_bar(dc, off, &fonts, &snap, "test", 60., 900., 1., false, &snap.config.bar.modules,
+                draw_bar(dc, off, &fonts, &RenderCache::default(), &snap, "test", 60., 900., 1., false, &snap.config.bar.modules,
                     &mut trail, Some(layers), &mut Vec::new())?;
                 assert_eq!(trail.start.to, 6. + 30. * index as f32);
                 assert_eq!(trail.end.to - trail.start.to, 28.);
@@ -811,9 +905,9 @@ fn hidden_compositor_reveal() -> Result<()> {
         }
         // Keep the same page surfaces through a reversal and a third tab.
         // Body controls are disabled until the final full paint.
-        let mut paints = [0; 4];
+        let mut paints = [0; TABS];
         let mut hits = Vec::new();
-        for tab in [1, 0, 2, 3, 1] {
+        for tab in [1, 0, 2, 3, 4, 1] {
             dashboard.select(tab);
             for _ in 0..8 {
                 dashboard.step(1. / 120.);
@@ -822,21 +916,21 @@ fn hidden_compositor_reveal() -> Result<()> {
                         assert!(!page.active());
                         paints[page.tab() as usize] += 1;
                         dc.Clear(None);
-                        for i in 0..5 {
+                        for i in 0..=TABS as u8 {
                             regions.push(PanelHitRegion {
                                 rect: open,
-                                action: if i < 4 { PanelClickAction::DashTab(i) } else { PanelClickAction::MediaNext },
+                                action: if i < TABS as u8 { PanelClickAction::DashTab(i) } else { PanelClickAction::MediaNext },
                             });
                         }
                         Ok(())
                     })?;
-                assert_eq!(hits.len(), 4);
+                assert_eq!(hits.len(), TABS);
                 assert!(tree.panel_visual.Clip().is_ok());
                 assert_eq!(tree.panel_visual.Size()?.X, dash_w);
                 gfx.commit()?;
             }
         }
-        assert_eq!(paints, [1; 4]);
+        assert_eq!(paints, [1; TABS]);
         tree.draw_panel_from(dashboard.size(), 0, |dc, _, _| {
             dc.Clear(None);
             Ok(())

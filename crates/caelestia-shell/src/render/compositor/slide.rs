@@ -1,5 +1,5 @@
 use super::{Capsule, GraphicsEngine, MonitorVisualTree};
-use crate::render::{dashboard::Dashboard, draw::PanelHitRegion};
+use crate::render::{dashboard::{Dashboard, TABS}, draw::{PanelClickAction, PanelHitRegion}};
 use caelestia_core::color::Rgba;
 use windows::Graphics::DirectX::{DirectXAlphaMode, DirectXPixelFormat};
 use windows::Graphics::SizeInt32;
@@ -25,7 +25,7 @@ pub(super) struct Slide {
     viewport: ContainerVisual,
     header: SpriteVisual,
     underline: Capsule,
-    pages: [Option<Page>; 4],
+    pages: [Option<Page>; TABS],
 }
 
 impl Slide {
@@ -94,7 +94,8 @@ impl Slide {
                 MonitorVisualTree::paint_surface(&surface, |dc, off| {
                     paint(dc, off, &dashboard.snapshot(i as u8), &mut regions)
                 })?;
-                regions.truncate(4);
+                // Only the header stays put while pages move, so only it takes clicks.
+                regions.retain(|hit| matches!(hit.action, PanelClickAction::DashTab(_)));
                 let brush = c.CreateSurfaceBrushWithSurface(&surface)?;
                 brush.SetStretch(CompositionStretch::None)?;
                 brush.SetHorizontalAlignmentRatio(0.)?;

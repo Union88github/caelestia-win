@@ -2,8 +2,7 @@
 use super::*;
 use caelestia_core::anim::{AnimCurve, TimedAnim, step_all};
 use windows::Win32::Graphics::Direct2D::{
-    Common::D2D1_GRADIENT_STOP, D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
-    D2D1_QUADRATIC_BEZIER_SEGMENT, ID2D1RenderTarget,
+    Common::D2D1_GRADIENT_STOP, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_QUADRATIC_BEZIER_SEGMENT,
 };
 
 pub struct PlaybackMotion {
@@ -68,6 +67,7 @@ fn triangle(dc: &ID2D1DeviceContext, ink: &ID2D1SolidColorBrush, x: f32, y: f32,
 
 pub(super) fn transport(
     dc: &ID2D1DeviceContext,
+    cache: &RenderCache,
     p: &M3DarkPalette,
     motion: &PlaybackMotion,
     center: Vector2,
@@ -123,8 +123,8 @@ pub(super) fn transport(
     let edge = brush(dc, p.primary.with_alpha(0.10 + 0.12 * hot))?;
     let rim = brush(dc, p.primary.with_alpha(0.20 + 0.28 * hot))?;
     let outer = radius + scale * (3.5 + hot * 1.7);
+    let ramp = cache.ramp(dc, &stops)?;
     unsafe {
-        let ramp = ID2D1RenderTarget::CreateGradientStopCollection(dc, &stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)?;
         let fill = dc.CreateLinearGradientBrush(
             &D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
                 startPoint: Vector2::new(x - radius, y - radius),
