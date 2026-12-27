@@ -3,7 +3,7 @@
 //! and `ABN_FULLSCREENAPP` detection.
 //!
 //! Reserving all 4 frame edges via Windows AppBars shrinks each monitor's `rcWork`
-//! to the exact inner Caelestia frame so GlazeWM automatically tiles all windows
+//! to the exact inner Caelestia frame so MotionWM automatically tiles all windows
 //! neatly inside the rounded shell border — and automatically restores full work
 //! area on exit.
 
@@ -227,7 +227,7 @@ fn edge_rect_xywh(r: RECT, edge: u32, t: i32) -> (i32, i32, i32, i32) {
 }
 
 /// Reserves all 4 edges of the Caelestia frame (left bar + top/right/bottom border)
-/// so GlazeWM automatically tiles every window inside the rounded shell border.
+/// so MotionWM automatically tiles every window inside the rounded shell border.
 pub struct FrameAppBars {
     bars: Vec<EdgeAppBar>,
 }

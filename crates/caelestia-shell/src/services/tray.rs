@@ -15,7 +15,7 @@ use std::thread;
 use std::time::Duration;
 
 use windows::core::{w, GUID};
-use windows::Win32::Foundation::{CloseHandle, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, SelectObject, SetBrushOrgEx,
     SetStretchBltMode, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HALFTONE,
@@ -25,6 +25,7 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Shell::{SHAllocShared, SHFreeShared, SHLockShared, SHUnlockShared};
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
     DrawIconEx, FindWindowExW, GetForegroundWindow, GetMessageW, GetWindowThreadProcessId,
@@ -40,6 +41,12 @@ use crate::event_bus::EventSender;
 use caelestia_core::state::{SharedBitmap, ShellEvent, TrayIconInfo};
 
 const SHELL_TRAY_SIGNATURE: u32 = 0x3475_3423;
+/// `SHEnableServiceObject` and `SHLoadInProc` send this to the taskbar. wParam
+/// is the sender's process ID and lParam a shell shared-memory block that was
+/// allocated straight into the receiving process, which here is this proxy.
+const TRAY_SERVICE_OBJECT: u32 = WM_USER + 0xEE;
+/// Marks the header the shell writes in front of every shared block.
+const SHARED_BLOCK_MAGIC: u32 = 0xBAFF_1AFF;
 const NIM_ADD: u32 = 0;
 const NIM_MODIFY: u32 = 1;
 const NIM_DELETE: u32 = 2;
@@ -419,35 +426,113 @@ unsafe extern "system" fn tray_wnd_proc(
 
         // Forward STRICTLY to Explorer's Shell_TrayWnd (never to another proxy!)
         let mut forward_res = 1usize;
-        let mut exp_raw = EXPLORER_HWND.load(Ordering::Relaxed);
-        if exp_raw == 0 || !unsafe { IsWindow(Some(HWND(exp_raw as *mut _))) }.as_bool() {
-            if let Some(exp) = find_explorer_tray(hwnd) {
-                exp_raw = exp.0 as isize;
-                EXPLORER_HWND.store(exp_raw, Ordering::Relaxed);
-            }
-        }
-        if exp_raw != 0 {
-            let exp_hwnd = HWND(exp_raw as *mut _);
-            if unsafe { IsWindow(Some(exp_hwnd)) }.as_bool() {
-                let mut res = 0usize;
-                let _ = unsafe {
-                    SendMessageTimeoutW(
-                        exp_hwnd,
-                        WM_COPYDATA,
-                        wparam,
-                        lparam,
-                        SMTO_ABORTIFHUNG,
-                        200,
-                        Some(&mut res),
-                    )
-                };
-                forward_res = res;
-            }
+        if let Some(exp_hwnd) = explorer_window(hwnd) {
+            let mut res = 0usize;
+            let _ = unsafe {
+                SendMessageTimeoutW(
+                    exp_hwnd,
+                    WM_COPYDATA,
+                    wparam,
+                    lparam,
+                    SMTO_ABORTIFHUNG,
+                    200,
+                    Some(&mut res),
+                )
+            };
+            forward_res = res;
         }
         return LRESULT(forward_res as isize);
     }
 
+    if msg == TRAY_SERVICE_OBJECT {
+        return forward_service_object(explorer_window(hwnd), wparam, lparam);
+    }
+
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+/// Explorer's own tray window, looked up again after Explorer restarts.
+fn explorer_window(proxy: HWND) -> Option<HWND> {
+    let mut raw = EXPLORER_HWND.load(Ordering::Relaxed);
+    if raw == 0 || !unsafe { IsWindow(Some(HWND(raw as *mut _))) }.as_bool() {
+        let found = find_explorer_tray(proxy)?;
+        raw = found.0 as isize;
+        EXPLORER_HWND.store(raw, Ordering::Relaxed);
+    }
+    Some(HWND(raw as *mut _))
+}
+
+/// Move a block addressed to the proxy into Explorer and pass the request on.
+/// Ignoring it leaves one section handle open in this process for every request,
+/// and Explorer never runs the request.
+fn forward_service_object(explorer: Option<HWND>, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    let block = HANDLE(lparam.0 as *mut c_void);
+    let data = unsafe { SHLockShared(block, wparam.0 as u32) };
+    if data.is_null() {
+        return LRESULT(0);
+    }
+    // [size][magic][source pid][destination pid] come before the data.
+    let header = unsafe { (data as *const u32).sub(4) };
+    let (size, magic) = unsafe { (header.read_unaligned(), header.add(1).read_unaligned()) };
+    let mut result = 0usize;
+    if magic == SHARED_BLOCK_MAGIC && size <= 4096 && let Some(explorer) = explorer {
+        let mut pid = 0;
+        unsafe { GetWindowThreadProcessId(explorer, Some(&mut pid)) };
+        if pid != 0 {
+            let copy = unsafe { SHAllocShared(Some(data), size, pid) };
+            if !copy.is_invalid() {
+                // Explorer frees its copy, just as it would for the sender.
+                unsafe {
+                    SendMessageTimeoutW(explorer, TRAY_SERVICE_OBJECT, wparam, LPARAM(copy.0 as isize),
+                        SMTO_ABORTIFHUNG, 200, Some(&mut result));
+                }
+            }
+        }
+    }
+    unsafe {
+        let _ = SHUnlockShared(data);
+        // Only close handles that really are shared blocks.
+        if magic == SHARED_BLOCK_MAGIC {
+            let _ = SHFreeShared(block, std::process::id());
+        }
+    }
+    LRESULT(result as isize)
+}
+
+#[test]
+fn service_object_requests_are_re_addressed_to_explorer() {
+    use windows::Win32::UI::WindowsAndMessaging::HWND_MESSAGE;
+    static RECEIVED: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+    unsafe extern "system" fn explorer(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+        if msg == TRAY_SERVICE_OBJECT {
+            let block = HANDLE(lparam.0 as *mut c_void);
+            unsafe {
+                let data = SHLockShared(block, wparam.0 as u32) as *const u32;
+                RECEIVED.lock().unwrap().extend_from_slice(std::slice::from_raw_parts(data, 5));
+                let _ = SHUnlockShared(data.cast());
+                let _ = SHFreeShared(block, wparam.0 as u32);
+            }
+            return LRESULT(1);
+        }
+        unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+    }
+    let target = unsafe {
+        RegisterClassW(&WNDCLASSW {
+            lpfnWndProc: Some(explorer),
+            lpszClassName: w!("CaelestiaTestExplorer"),
+            ..Default::default()
+        });
+        CreateWindowExW(Default::default(), w!("CaelestiaTestExplorer"), w!(""), WS_POPUP,
+            0, 0, 0, 0, Some(HWND_MESSAGE), None, None, None).unwrap()
+    };
+    // Cloud Cache Invalidator's class ID and the command Explorer receives with it.
+    let request: [u32; 5] = [0x5784_80AA, 0x4343_1B1C, 0xC062_BDAA, 0xB5DC_73A2, 3];
+    let pid = std::process::id();
+    let block = unsafe { SHAllocShared(Some(request.as_ptr().cast()), 20, pid) };
+    let result = forward_service_object(Some(target), WPARAM(pid as usize), LPARAM(block.0 as isize));
+    assert_eq!(result.0, 1);
+    assert_eq!(*RECEIVED.lock().unwrap(), request);
+    unsafe { let _ = DestroyWindow(target); }
 }
 
 // Never wait on window creation from the UI thread. A rebuild may cancel a

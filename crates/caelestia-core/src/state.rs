@@ -1,21 +1,38 @@
 //! Immutable state snapshots and bounded-channel event messages pushed from
 //! event-driven OS listeners into the single UI thread.
 
+use crate::devices::DeviceUpdate;
+use crate::lyrics::{Lyrics, TrackKey};
 use crate::color::M3DarkPalette;
 use crate::config::ShellConfig;
-use crate::glazewm::GlazeState;
+use crate::motionwm::MotionWmState;
 use std::sync::Arc;
 
 /// Immutable (width, height, BGRA pixels) shared by services and UI snapshots.
 pub type SharedBitmap = Arc<(u32, u32, Vec<u8>)>;
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct AudioState {
     pub volume: f32,      // 0.0..1.0
     pub muted: bool,
     pub mic_volume: f32,  // 0.0..1.0
     pub mic_muted: bool,
     pub device_name: String,
+    /// Playback devices that are plugged in, for the output picker.
+    pub outputs: Vec<AudioOutput>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AudioOutput {
+    /// Windows endpoint ID.
+    pub id: String,
+    /// What the device is, such as "Speakers".
+    pub name: String,
+    /// The hardware behind it, such as "Realtek(R) Audio".
+    pub detail: String,
+    /// Windows `EndpointFormFactor` value.
+    pub form: u32,
+    pub active: bool,
 }
 
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
@@ -27,6 +44,9 @@ pub struct MediaState {
     pub album: String,
     pub app_id: String,
     pub timeline: Option<MediaTimeline>,
+    /// The player accepts position changes.
+    #[serde(default)]
+    pub can_seek: bool,
     /// Downscaled BGRA8 album art thumbnail.
     #[serde(skip)]
     pub art_bgra: Option<SharedBitmap>,
@@ -120,7 +140,7 @@ impl MediaTimeline {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct NetworkState {
     pub connected: bool,
     pub is_ethernet: bool,
@@ -128,22 +148,25 @@ pub struct NetworkState {
     pub signal_pct: u8,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct BluetoothState {
     pub available: bool,
     pub powered: bool,
     pub connected_count: u32,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct BatteryState {
     pub present: bool,
     pub percent: u8,
     pub charging: bool,
     pub plugged_in: bool,
+    /// Windows power mode for the current power source: 0 efficiency, 1 balanced,
+    /// 2 performance. `None` when Windows does not report one.
+    pub mode: Option<u8>,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct LockKeysState {
     pub caps_lock: bool,
     pub num_lock: bool,
@@ -182,7 +205,7 @@ pub struct WindowIcon {
 }
 
 impl WindowIcon {
-    pub fn matches(&self, window: &crate::glazewm::GlazeWindow) -> bool {
+    pub fn matches(&self, window: &crate::motionwm::MotionWmWindow) -> bool {
         self.hwnd == window.handle && self.window_id == window.id
     }
 }
@@ -219,6 +242,8 @@ pub struct NotificationItem {
     pub title: String,
     pub body: String,
     pub time_label: String,
+    /// The sending app's icon, premultiplied BGRA.
+    pub icon: Option<SharedBitmap>,
 }
 
 #[derive(Clone, Debug)]
@@ -257,9 +282,12 @@ pub enum PopoutKind {
 
 #[derive(Clone, Debug)]
 pub enum ShellEvent {
+    /// Lyrics for a track, or `None` when there are none (`failed` is true on transient/parse error).
+    Lyrics { key: TrackKey, lyrics: Option<Lyrics>, failed: bool },
+    Devices(DeviceUpdate),
     PaletteUpdated { generation: u64, palette: M3DarkPalette, wall_luminance: f32 },
-    ConfigReloaded(Box<ShellConfig>),
-    GlazeUpdated(GlazeState),
+    ConfigReloaded { config: Box<ShellConfig>, save_revision: u64 },
+    MotionWmUpdated(MotionWmState),
     AudioUpdated { state: AudioState, show_osd: Option<OsdKind> },
     BrightnessUpdated { percent: f32, show_osd: bool },
     LockKeysUpdated { state: LockKeysState, show_osd: Option<OsdKind> },
@@ -267,6 +295,8 @@ pub enum ShellEvent {
     TimelineUpdated(Option<MediaTimeline>),
     NetworkUpdated(NetworkState),
     BluetoothUpdated(BluetoothState),
+    /// `None` when the PC has no Wi-Fi radio.
+    WifiRadioUpdated(Option<bool>),
     BatteryUpdated(BatteryState),
     WeatherUpdated(WeatherState),
     SysGaugesUpdated(SysGaugesState),

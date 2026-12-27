@@ -57,7 +57,7 @@ use caelestia_core::anim::{step_all, AnimCurve, TimedAnim, WorkspaceTrailAnim};
 use caelestia_core::color::M3DarkPalette;
 use caelestia_core::config::{AppearanceConfig, ShellConfig};
 use caelestia_core::geometry::{FrameGeometrySpec, PanelProtrusion, RectF};
-use caelestia_core::glazewm::GlazeState;
+use caelestia_core::motionwm::MotionWmState;
 use caelestia_core::state::{
     AudioState, BatteryState, BluetoothState, LockKeysState, MediaState, NetworkState,
     NotificationItem, OsdKind, PopoutKind, ShellEvent, SysGaugesState, TrayIconInfo, WeatherState,
@@ -74,15 +74,23 @@ use crate::platform::instance::{
 };
 use crate::platform::monitors::{enumerate_monitors, MonitorDesc};
 use crate::render::compositor::{is_device_lost_err, GraphicsEngine, MonitorVisualTree};
-use crate::render::dashboard::Dashboard;
+use crate::render::dashboard::{Dashboard, SETTINGS_TAB};
 use crate::render::draw::{
-    DashboardCache, PlaybackMotion, draw_bar, draw_dashboard_panel, draw_notifications_panel, draw_osd_panel, draw_popout_panel,
-    draw_session_panel, BarHitAction, HitRegion, PanelClickAction, PanelHitRegion, RenderSnapshot,
+    bluetooth_rows, notification_max_scroll, notification_panel_height, wifi_rows, SPECTRUM_BANDS,
+    RenderCache, PlaybackMotion, audio_bar_key, draw_bar, draw_dashboard_panel, draw_notifications_panel, draw_osd_panel, draw_popout_panel,
+    draw_session_panel, BarHitAction, HitRegion, PanelClickAction, PanelHitRegion, PopoutContent,
+    RenderSnapshot,
 };
 use crate::render::fonts::FontEngine;
+use caelestia_core::devices::{BluetoothDevice, DeviceUpdate, WifiList};
+use caelestia_core::lyrics::{Lyrics, TrackKey};
+use caelestia_core::settings::Setting;
 use crate::services::audio::{sample_output_peak, spawn_audio_service, AudioController};
-use crate::services::config_watch::{load_or_create_config, spawn_config_watcher};
-use crate::services::glazewm::{spawn_glazewm_service, GlazeController};
+use crate::services::config_watch::{config_file_path, load_or_create_config, save_fields, spawn_config_watcher};
+use crate::services::device_lists::{spawn_device_lists, DeviceListController};
+use crate::services::lyrics::{spawn_lyrics_service, LyricsController};
+use crate::services::spectrum::Spectrum;
+use crate::services::motionwm::{spawn_motionwm_service, MotionWmController};
 use crate::services::media::{spawn_media_service, MediaController};
 use crate::services::notifications::{spawn_notification_service, NotificationController};
 use crate::services::system::{
@@ -90,7 +98,7 @@ use crate::services::system::{
     open_windows_settings, perform_session_action, prime_cpu_tracker, read_battery_state,
     read_lock_keys, sample_sys_gauges, set_detected_gpu_name, set_power_profile,
     spawn_brightness_service, spawn_network_and_bluetooth_services, spawn_weather_service,
-    spawn_window_icons,
+    spawn_window_icons, set_keep_awake, RadioController, RadioSwitch,
 };
 use crate::services::tray::{dispatch_tray_click, explorer_tray_ready, spawn_tray_service, stop_tray_service};
 use crate::services::wallpaper::resolve_palette;
@@ -321,12 +329,12 @@ enum ActivePanelSlot {
 #[derive(Clone, Copy, Default)]
 struct FullscreenSources {
     shell: bool,
-    glaze: bool,
+    motionwm: bool,
 }
 
 impl FullscreenSources {
     fn active(self, hide_on_fullscreen: bool) -> bool {
-        hide_on_fullscreen && (self.shell || self.glaze)
+        hide_on_fullscreen && (self.shell || self.motionwm)
     }
 }
 
@@ -357,7 +365,7 @@ struct MonitorHost {
     disk_anim: TimedAnim,
     viz_phase: f32,
     audio_peak: f32,
-    dashboard_cache: DashboardCache,
+    render_cache: RenderCache,
     playback: PlaybackMotion,
     // Interactive panel states
     dash_open: bool,
@@ -369,9 +377,15 @@ struct MonitorHost {
     popout_opened_at: Instant,
     right_mode: RightPanelMode,
     active_toast: Option<NotificationItem>,
-    notification_count: usize,
+    /// Logical height of the notification center.
+    notification_height: f32,
+    /// Rows scrolled past in the notification center.
     first_notification: usize,
+    /// Apps whose notifications are all shown.
+    expanded_apps: Vec<String>,
     hover_fade: TimedAnim,
+    /// Knob position of the on/off switch in the open panel.
+    switch_anim: TimedAnim,
     hovered_bar_idx: Option<usize>,
     bar_feedback: Vec<TimedAnim>,
     hovered_tray_idx: Option<usize>,
@@ -579,7 +593,7 @@ impl MonitorHost {
             disk_anim: TimedAnim::new(0.0, AnimCurve::StandardDecel),
             viz_phase: 0.0,
             audio_peak: 0.0,
-            dashboard_cache: DashboardCache::default(),
+            render_cache: RenderCache::default(),
             playback: PlaybackMotion::new(false),
             dash_open: false,
             cal_month_offset: 0,
@@ -590,9 +604,11 @@ impl MonitorHost {
             popout_opened_at: Instant::now(),
             right_mode: RightPanelMode::None,
             active_toast: None,
-            notification_count: 0,
+            notification_height: 0.,
             first_notification: 0,
+            expanded_apps: Vec::new(),
             hover_fade: TimedAnim::new(0., AnimCurve::ExpressiveFastEffects),
+            switch_anim: TimedAnim::new(0., AnimCurve::Standard),
             hovered_bar_idx: None,
             bar_feedback: Vec::new(),
             hovered_tray_idx: None,
@@ -607,7 +623,7 @@ impl MonitorHost {
             panel_rect: None,
             panel_target_size: None,
             panel_input_target: None,
-            fullscreen_sources: FullscreenSources { shell: initial_fullscreen, glaze: false },
+            fullscreen_sources: FullscreenSources { shell: initial_fullscreen, motionwm: false },
             is_fullscreen: initial_fullscreen,
             visibility_dirty: initial_fullscreen,
             bar_dirty: true,
@@ -616,11 +632,15 @@ impl MonitorHost {
         })
     }
 
+    fn panels_closed(&self) -> bool {
+        !self.dash_open && self.popout_kind == PopoutKind::None && self.right_mode == RightPanelMode::None
+    }
+
     fn companion_wait_ms(&self) -> u32 {
         if self.dash_open && self.dash_anim.value >= 0.98 && !self.is_fullscreen
             && self.dashboard.tab() == 1 && !self.dashboard.active()
         {
-            self.dashboard_cache.companion_wait_ms()
+            self.render_cache.companion_wait_ms()
         } else {
             u32::MAX
         }
@@ -632,6 +652,7 @@ impl MonitorHost {
         }
         self.bar_feedback.iter().any(|a| a.active)
             || self.hover_fade.active
+            || self.switch_anim.active
             || self.playback.active()
             || self.dash_anim.active
             || self.dashboard.active()
@@ -660,22 +681,37 @@ impl MonitorHost {
         }
     }
 
-    fn popout_target_dims_px(&self, kind: PopoutKind, cfg: &ShellConfig, tray_count: usize) -> (f32, f32) {
+    fn popout_target_dims_px(&self, kind: PopoutKind, cfg: &ShellConfig, content: PopoutContent) -> (f32, f32) {
         let s = self.desc.scale();
         let h = self.desc.height() as f32;
         let inner_r = cfg.appearance.border_rounding_dp * s;
         let fillet_r = cfg.appearance.border_smoothing_dp * s;
-        let (pw, ph) = render::draw::popout_size(kind, tray_count, self.preview_aspect);
+        let content = PopoutContent { preview_aspect: self.preview_aspect, ..content };
+        let (pw, ph) = render::draw::popout_size(kind, content);
         let max_h = h - self.border_t_px * 2.0 - inner_r * 2.0 - fillet_r * 2.0 - 16.0 * s;
         let max_w = self.desc.width() as f32 - self.bar_w_px - self.border_t_px - inner_r * 2.;
         let fitted = s.min(max_h / ph.max(1.)).min(max_w / pw.max(1.));
         (pw * fitted, ph * fitted)
     }
 
-    fn notification_rows(&self) -> usize {
-        let available = (self.desc.height() as f32 - self.border_t_px * 2.) / self.desc.scale() - 106.;
-        let limit = ((available - 62.) / 96.).floor().clamp(1., 5.) as usize;
-        self.notification_count.min(limit)
+    fn right_panel_max_height_px(&self, cfg: &ShellConfig, top_anchor: bool) -> f32 {
+        let s = self.desc.scale();
+        let h = self.desc.height() as f32;
+        let inner_r = cfg.appearance.border_rounding_dp * s;
+        let fillet_r = cfg.appearance.border_smoothing_dp * s;
+        let margin = if top_anchor { inner_r + fillet_r + 12.0 * s } else { inner_r + 20. * s };
+        (h - self.border_t_px * 2.0 - 2.0 * margin).max(0.0)
+    }
+
+    /// Sizes the notification center for its contents and keeps the scroll in range.
+    fn layout_notifications(&mut self, items: &[NotificationItem], cfg: &ShellConfig) {
+        let available = self.right_panel_max_height_px(cfg, true) / self.desc.scale();
+        let max = available.min(NOTIFICATION_MAX_HEIGHT);
+        self.notification_height = notification_panel_height(items, &self.expanded_apps, max);
+        let last = notification_max_scroll(items, &self.expanded_apps, self.notification_height);
+        self.first_notification = self.first_notification.min(last);
+        self.clip_dirty = true;
+        self.panel_dirty = true;
     }
 
     fn clamped_popout_y(&self, center_y: f32, ph: f32, cfg: &ShellConfig) -> f32 {
@@ -689,7 +725,7 @@ impl MonitorHost {
     }
 
     /// Returns `(frame_spec, reveal_rect, final_target_rect, full_target_size, anim_opacity, slide_progress, slot, slide_from_right, slide_from_top)`.
-    fn compute_frame_spec(&self, cfg: &ShellConfig, tray_count: usize) -> (FrameGeometrySpec, Option<RectF>, Option<RectF>, Option<(f32, f32)>, f32, f32, ActivePanelSlot, bool, bool) {
+    fn compute_frame_spec(&self, cfg: &ShellConfig, content: PopoutContent) -> (FrameGeometrySpec, Option<RectF>, Option<RectF>, Option<(f32, f32)>, f32, f32, ActivePanelSlot, bool, bool) {
         let s = self.desc.scale();
         let w = self.desc.width() as f32;
         let h = self.desc.height() as f32;
@@ -732,7 +768,7 @@ impl MonitorHost {
         // Left-bar popout with liquid-glass Y/W/H morphing (`00:11–00:17`!)
         let pop_t = self.popout_anim.value.max(0.0);
         if pop_t > 0.005 && self.popout_kind != PopoutKind::None && active_panel_rect.is_none() {
-            let (target_w, target_h) = self.popout_target_dims_px(self.popout_kind, cfg, tray_count);
+            let (target_w, target_h) = self.popout_target_dims_px(self.popout_kind, cfg, content);
             let cur_w = self.popout_w_anim.value.max(40.0) * pop_t;
             let cur_h = self.popout_h_anim.value.max(40.0);
             let cur_y = self.popout_y_anim.value;
@@ -752,19 +788,14 @@ impl MonitorHost {
             let (rw_dp, rh_dp, top_anchor) = match self.right_mode {
                 RightPanelMode::Osd(OsdKind::Volume | OsdKind::Microphone | OsdKind::Brightness) => (68.0, 210.0, false),
                 RightPanelMode::Osd(_) => (212.0, 74.0, false),
-                RightPanelMode::Session => (204.0, 316.0, false),
-                RightPanelMode::Notifications => {
-                    let visible = self.notification_rows();
-                    let height = if self.notification_count == 0 { 224. } else { 62. + 96. * visible as f32 };
-                    (380., height, true)
-                }
+                RightPanelMode::Session => (204.0, 372.0, false),
+                RightPanelMode::Notifications => (380., self.notification_height, true),
                 RightPanelMode::Toast => (360.0, 116.0, true),
                 RightPanelMode::None => (0.0, 0.0, false),
             };
             let target_w = rw_dp * s;
             let rw = target_w * right_t;
-            let margin = if top_anchor { inner_r + fillet_r + 12.0 * s } else { inner_r + 20. * s };
-            let rh = (rh_dp * s).min(h - self.border_t_px * 2.0 - 2. * margin);
+            let rh = (rh_dp * s).min(self.right_panel_max_height_px(cfg, top_anchor));
             let ry = if top_anchor {
                 self.border_t_px + inner_r + fillet_r + 12.0 * s
             } else {
@@ -902,6 +933,8 @@ impl MonitorHost {
 
 const APPBAR_SETTLE: Duration = Duration::from_secs(1);
 const FULLSCREEN_SETTLE: Duration = Duration::from_millis(200);
+/// Long enough that reopening a panel straight away keeps the driver's buffers.
+const GPU_TRIM_DELAY: Duration = Duration::from_secs(3);
 
 #[derive(Clone, PartialEq)]
 struct MonitorTopologyKey {
@@ -940,6 +973,19 @@ fn monitor_work(fullscreen: bool, changed: bool, check_appbars: bool) -> Monitor
     }
 }
 
+/// How long after the last change on the Settings page before it is written.
+const SAVE_DELAY: Duration = Duration::from_millis(400);
+/// Tallest notification center, in logical pixels.
+const NOTIFICATION_MAX_HEIGHT: f32 = 640.;
+
+/// Recording identity used to deduplicate lyrics requests and retries.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LyricsRequestKey {
+    track: TrackKey,
+    album: String,
+    duration_secs: Option<u32>,
+}
+
 struct ShellApp {
     hinst: HINSTANCE,
     bus: EventBus,
@@ -949,7 +995,7 @@ struct ShellApp {
     palette: M3DarkPalette,
     wall_luminance: f32,
     palette_generation: u64,
-    glaze: GlazeState,
+    motionwm: MotionWmState,
     audio: AudioState,
     media: MediaState,
     network: NetworkState,
@@ -957,6 +1003,33 @@ struct ShellApp {
     battery: BatteryState,
     lock_keys: LockKeysState,
     weather: WeatherState,
+    /// `None` without a Wi-Fi radio.
+    wifi_radio: Option<bool>,
+    /// Optimistic radio toggles awaiting confirmation so device lists refresh on success.
+    pending_wifi_radio: Option<bool>,
+    pending_bluetooth_radio: Option<bool>,
+    keep_awake: bool,
+    wifi_networks: WifiList,
+    bluetooth_devices: Vec<BluetoothDevice>,
+    /// Lyrics of the track they were requested for, `None` when it has none.
+    lyrics: Option<(TrackKey, Option<Lyrics>)>,
+    /// Visualizer levels, empty while nothing is captured.
+    spectrum_bands: Vec<f32>,
+    spectrum: Spectrum,
+    /// The recording whose lyrics were last asked for.
+    lyrics_requested: Option<LyricsRequestKey>,
+    /// Set when the last lookup for `lyrics_requested` failed transiently, so
+    /// re-entering the Media page or re-enabling lyrics can retry it.
+    lyrics_failed: Option<LyricsRequestKey>,
+    lyrics_ctl: LyricsController,
+    devices_ctl: DeviceListController,
+    /// Settings changed on the Settings page and not yet written to the file.
+    unsaved: Vec<Setting>,
+    save_at: Option<Instant>,
+    save_retries: u8,
+    saved_config_rev: u64,
+    /// When to open the screen snipping tool, once our panel is out of the way.
+    screenshot_at: Option<Instant>,
     gauges: SysGaugesState,
     notifications: Vec<NotificationItem>,
     tray_icons: Vec<TrayIconInfo>,
@@ -965,11 +1038,12 @@ struct ShellApp {
     active_preview: Option<WindowPreview>,
     brightness_pct: f32,
     // Controllers
-    glaze_ctl: GlazeController,
+    motionwm_ctl: MotionWmController,
     audio_ctl: AudioController,
     media_ctl: MediaController,
     notif_ctl: NotificationController,
     brightness_ctl: BrightnessController,
+    radio_ctl: RadioController,
     // Per-monitor hosts
     hosts: Vec<MonitorHost>,
     _fullscreen_watcher: FullscreenWatcher,
@@ -982,6 +1056,7 @@ struct ShellApp {
     appbar_retry_delay: Duration,
     gauge_request: std::sync::mpsc::SyncSender<bool>,
     last_gauge_sample: Instant,
+    gpu_trim_at: Option<Instant>,
 }
 
 impl ShellApp {
@@ -1011,13 +1086,19 @@ impl ShellApp {
 
         // Start the tray proxy only after the initial AppBar registrations.
         spawn_config_watcher(sender.clone());
-        let glaze_ctl = spawn_glazewm_service(config.glazewm.ws_url.clone(), sender.clone());
+        let motionwm_ctl = spawn_motionwm_service(config.motionwm.ws_url.clone(), sender.clone());
         let audio_ctl = spawn_audio_service(sender.clone());
         let media_ctl = spawn_media_service(sender.clone());
         let notif_ctl = spawn_notification_service(sender.clone());
         let brightness_ctl = spawn_brightness_service(sender.clone());
-        spawn_network_and_bluetooth_services(sender.clone());
+        let radio_ctl = spawn_network_and_bluetooth_services(sender.clone());
         spawn_weather_service(config.weather.clone(), sender.clone());
+        let lyrics_tx = sender.clone();
+        let lyrics_ctl = spawn_lyrics_service(config.media.lyrics, move |key, lyrics, failed| {
+            lyrics_tx.send(ShellEvent::Lyrics { key, lyrics, failed });
+        });
+        let devices_tx = sender.clone();
+        let devices_ctl = spawn_device_lists(move |update| devices_tx.send(ShellEvent::Devices(update)));
 
         // One sleeping worker for all monitors. Coalesce requests during fast re-entry.
         let (gauge_request, requests) = std::sync::mpsc::sync_channel(1);
@@ -1045,7 +1126,7 @@ impl ShellApp {
             palette,
             wall_luminance,
             palette_generation,
-            glaze: GlazeState::default(),
+            motionwm: MotionWmState::default(),
             audio: AudioState::default(),
             media: MediaState::default(),
             network: NetworkState::default(),
@@ -1053,6 +1134,24 @@ impl ShellApp {
             battery: read_battery_state(),
             lock_keys: read_lock_keys(),
             weather: WeatherState::default(),
+            wifi_radio: None,
+            pending_wifi_radio: None,
+            pending_bluetooth_radio: None,
+            keep_awake: false,
+            wifi_networks: WifiList::default(),
+            bluetooth_devices: Vec::new(),
+            lyrics: None,
+            spectrum_bands: Vec::new(),
+            spectrum: Spectrum::new(),
+            lyrics_requested: None,
+            lyrics_failed: None,
+            lyrics_ctl,
+            devices_ctl,
+            unsaved: Vec::new(),
+            save_at: None,
+            save_retries: 0,
+            saved_config_rev: 0,
+            screenshot_at: None,
             gauges: sample_sys_gauges(),
             notifications: Vec::new(),
             tray_icons: Vec::new(),
@@ -1060,11 +1159,12 @@ impl ShellApp {
             icon_request: spawn_window_icons(sender.clone()),
             active_preview: None,
             brightness_pct: 0.75,
-            glaze_ctl,
+            motionwm_ctl,
             audio_ctl,
             media_ctl,
             notif_ctl,
             brightness_ctl,
+            radio_ctl,
             hosts: Vec::new(),
             _fullscreen_watcher: FullscreenWatcher::new(),
             pending_monitor_rebuild: false,
@@ -1075,6 +1175,7 @@ impl ShellApp {
             appbar_check: None,
             appbar_retry_delay: APPBAR_SETTLE,
             last_gauge_sample: Instant::now(),
+            gpu_trim_at: None,
         };
         app.rebuild_monitors()?;
         Ok(app)
@@ -1088,7 +1189,7 @@ impl ShellApp {
 
     fn any_fullscreen(&self) -> bool {
         // Even with hiding disabled, work-area changes can disrupt an exclusive game.
-        self.hosts.iter().any(|h| h.fullscreen_sources.shell || h.fullscreen_sources.glaze)
+        self.hosts.iter().any(|h| h.fullscreen_sources.shell || h.fullscreen_sources.motionwm)
     }
 
     fn probe_fullscreen(&mut self, monitors: &[MonitorDesc], display_changed: bool) -> bool {
@@ -1162,8 +1263,8 @@ impl ShellApp {
         let mons = self.enabled_monitors();
         let detected = detect_fullscreen_monitors(&mons);
         for (idx, (desc, shell)) in mons.into_iter().zip(detected).enumerate() {
-            let glaze = self.glaze.monitors.get(&desc.device_name).is_some_and(|m| m.has_fullscreen);
-            let sources = FullscreenSources { shell, glaze };
+            let motionwm = self.motionwm.monitors.get(&desc.device_name).is_some_and(|m| m.has_fullscreen);
+            let sources = FullscreenSources { shell, motionwm };
             let mut host = MonitorHost::create(
                 idx,
                 desc,
@@ -1234,7 +1335,7 @@ impl ShellApp {
                 // Explorer may have discarded the registration itself. Remove
                 // any surviving edges before issuing a fresh ABM_NEW for each.
                 h.appbar = None;
-                let gap = (self.config.glazewm.outer_gap_compensation_dp * h.desc.scale()).round() as i32;
+                let gap = (self.config.motionwm.outer_gap_compensation_dp * h.desc.scale()).round() as i32;
                 let left = (h.bar_w_px as i32 - gap).max(1);
                 let border = (h.border_t_px as i32 - gap).max(1);
                 match FrameAppBars::register(self.hinst, &h.desc, left, border) {
@@ -1303,6 +1404,7 @@ impl ShellApp {
             h.toast_close_at = None;
             h.dash_open = true;
             h.playback = PlaybackMotion::new(self.media.playing);
+            h.render_cache.prewarm_media();
             h.hovered_panel_idx = None;
             h.dash_grace_until = Some(Instant::now() + Duration::from_millis(1200));
             h.dash_anim.set_target(1.0, AnimCurve::ExpressiveDefaultSpatial.default_duration_s(), AnimCurve::ExpressiveDefaultSpatial);
@@ -1310,13 +1412,18 @@ impl ShellApp {
             h.clip_dirty = true;
             h.panel_dirty = true;
         }
+        if self.hosts.get(mon_idx).is_some_and(|h| h.dashboard.tab() == 1) {
+            self.retry_failed_lyrics();
+        }
+        self.sync_lyrics();
     }
 
     fn open_popout(&mut self, mon_idx: usize, kind: PopoutKind, center_y: f32) {
         if kind == PopoutKind::None || self.hosts.get(mon_idx).is_none_or(|h| h.is_fullscreen) {
             return;
         }
-        let tray_len = self.tray_icons.len();
+        let content = self.popout_content();
+        let switch = self.switch_target(kind, RightPanelMode::None);
         let cfg = &self.config;
         if let Some(h) = self.hosts.get_mut(mon_idx) {
             if h.right_anim.to > 0.5 && matches!(h.right_mode, RightPanelMode::Session | RightPanelMode::Notifications) {
@@ -1328,7 +1435,7 @@ impl ShellApp {
             }
             let was_open = h.popout_anim.value > 0.005 && h.popout_kind != PopoutKind::None;
             if kind == PopoutKind::ActiveWindow {
-                h.preview_aspect = self.glaze.focused_window.as_ref().map(|window| {
+                h.preview_aspect = self.motionwm.focused_window.as_ref().map(|window| {
                     let mut bounds = RECT::default();
                     let hwnd = HWND(window.handle as *mut _);
                     if unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowRect(hwnd, &mut bounds) }.is_ok()
@@ -1337,8 +1444,9 @@ impl ShellApp {
                     } else { 16. / 9. }
                 });
             }
-            let (tw, th) = h.popout_target_dims_px(kind, cfg, tray_len);
+            let (tw, th) = h.popout_target_dims_px(kind, cfg, content);
             let ty = h.clamped_popout_y(center_y, th, cfg);
+            h.switch_anim.snap(switch);
             h.dash_open = false;
             h.dash_anim.snap(0.0);
             h.right_anim.snap(0.0);
@@ -1373,7 +1481,7 @@ impl ShellApp {
             h.panel_dirty = true;
         }
         if kind == PopoutKind::ActiveWindow {
-            if let Some(hwnd) = self.glaze.focused_window.as_ref().map(|w| w.handle) {
+            if let Some(hwnd) = self.motionwm.focused_window.as_ref().map(|w| w.handle) {
                 let tx = self.bus.sender();
                 std::thread::Builder::new()
                     .name("win-preview".into())
@@ -1385,9 +1493,300 @@ impl ShellApp {
                     .ok();
             }
         }
+        match kind {
+            // The mode may have been changed in Windows Settings since the last read.
+            PopoutKind::Battery => self.handle_shell_event(ShellEvent::BatteryUpdated(read_battery_state())),
+            PopoutKind::Network if self.wifi_radio.is_some() => self.devices_ctl.refresh_wifi(),
+            PopoutKind::Bluetooth => self.devices_ctl.refresh_bluetooth(),
+            _ => {}
+        }
+    }
+
+    /// What decides the height of a popout right now.
+    fn popout_content(&self) -> PopoutContent {
+        PopoutContent {
+            tray_icons: self.tray_icons.len(),
+            preview_aspect: None,
+            audio_outputs: self.audio.outputs.len(),
+            wifi_switch: self.wifi_radio.is_some(),
+            wifi_rows: wifi_rows(&self.wifi_networks, self.wifi_radio),
+            bluetooth_rows: bluetooth_rows(&self.bluetooth_devices, self.bluetooth.powered),
+        }
+    }
+
+    /// Where the knob of a panel's switch belongs: 0 is off, 1 is on.
+    fn switch_target(&self, popout: PopoutKind, right: RightPanelMode) -> f32 {
+        let on = match (right, popout) {
+            (RightPanelMode::Session, _) => self.keep_awake,
+            (_, PopoutKind::Network) => self.wifi_radio == Some(true),
+            (_, PopoutKind::Bluetooth) => self.bluetooth.powered,
+            _ => false,
+        };
+        f32::from(u8::from(on))
+    }
+
+    /// Slides visible switches to the state they now represent.
+    fn move_switches(&mut self) {
+        let targets: Vec<f32> = self.hosts.iter()
+            .map(|h| self.switch_target(h.popout_kind, h.right_mode))
+            .collect();
+        for (h, target) in self.hosts.iter_mut().zip(targets) {
+            if h.right_mode == RightPanelMode::Session
+                || matches!(h.popout_kind, PopoutKind::Network | PopoutKind::Bluetooth)
+            {
+                h.switch_anim.set_target(target, 0.18, AnimCurve::Standard);
+                h.panel_dirty = true;
+            }
+            // Its quick toggles show the same states.
+            h.panel_dirty |= h.right_mode == RightPanelMode::Notifications;
+        }
+    }
+
+    fn popout_open(&self, kind: PopoutKind) -> bool {
+        self.hosts.iter().any(|h| h.popout_kind == kind && h.popout_anim.to > 0.5)
+    }
+
+    /// Applies a new config in place. Only layout changes rebuild the windows,
+    /// which closes the panels and makes the window manager tile again.
+    fn apply_config(&mut self, next: ShellConfig) {
+        if next == self.config {
+            return;
+        }
+        let old = std::mem::replace(&mut self.config, next);
+        let (before, after) = (&old.appearance, &self.config.appearance);
+        if before.theme != after.theme
+            || before.dynamic_wallpaper != after.dynamic_wallpaper
+            || before.pinned_seed != after.pinned_seed
+        {
+            self.palette_generation = self.palette_generation.wrapping_add(1);
+            if after.dynamic_wallpaper {
+                spawn_wallpaper_palette_resolve(after.clone(), self.bus.sender(), self.palette_generation);
+            } else {
+                (self.palette, self.wall_luminance) = resolve_palette(after);
+            }
+        }
+        if old.needs_rebuild(&self.config) {
+            self.sync_lyrics();
+            if let Err(err) = self.rebuild_monitors() {
+                self.retry_device_recovery(err);
+            }
+            return;
+        }
+        let tint = self.palette.surface.with_alpha(self.config.appearance.surface_opacity);
+        let blur = self.config.appearance.blur_sigma_dp;
+        let hide = self.config.interaction.hide_on_fullscreen;
+        for h in &mut self.hosts {
+            let _ = h.tree.set_tint(tint);
+            if blur != old.appearance.blur_sigma_dp {
+                if let Err(err) = h.tree.set_blur(&self.gfx, blur * h.desc.scale()) {
+                    eprintln!("Could not change the blur: {err}");
+                }
+                h.clip_dirty = true;
+            }
+            h.apply_fullscreen(hide);
+            h.bar_dirty = true;
+            h.panel_dirty = true;
+        }
+        if old.hotkeys != self.config.hotkeys {
+            if let Some(h) = self.hosts.first() {
+                hotkeys::unregister_all(h.visual_hwnd);
+                hotkeys::register_all(h.visual_hwnd, &self.config.hotkeys);
+            }
+        }
+        if !hide {
+            self.flush_after_fullscreen();
+        }
+        self.sync_lyrics();
+    }
+
+    /// Applies a change from the Settings page at once and saves it shortly after.
+    fn change_setting(&mut self, setting: Setting) {
+        let mut changes = vec![setting];
+        // Picking a fixed palette means no longer following the wallpaper.
+        if matches!(setting, Setting::Theme(_)) && self.config.appearance.dynamic_wallpaper {
+            changes.push(Setting::WallpaperColors(false));
+        }
+        let mut next = self.config.clone();
+        for change in &changes {
+            change.apply(&mut next);
+        }
+        if next == self.config {
+            return;
+        }
+        self.unsaved.extend(changes);
+        self.save_retries = 0;
+        self.save_at = Some(Instant::now() + SAVE_DELAY);
+        self.apply_config(next);
+    }
+
+    fn save_settings(&mut self) {
+        self.save_at = None;
+        if self.unsaved.is_empty() {
+            return;
+        }
+        let mut scratch = self.config.clone();
+        let mut fields = Vec::new();
+        for setting in &self.unsaved {
+            let field = setting.apply(&mut scratch);
+            if !fields.contains(&field) {
+                fields.push(field);
+            }
+        }
+        if fields.is_empty() {
+            self.unsaved.clear();
+            self.save_retries = 0;
+            return;
+        }
+        match save_fields(&self.config, &fields) {
+            Ok(rev) => {
+                self.unsaved.clear();
+                self.save_retries = 0;
+                self.saved_config_rev = rev;
+            }
+            Err(err) => {
+                eprintln!("Could not save the settings: {err}");
+                // Keep pending edits for later retries, external fixes, or shutdown.
+                if self.save_retries < 3 {
+                    let delay_ms = 1000u64 << self.save_retries;
+                    self.save_retries += 1;
+                    self.save_at = Some(Instant::now() + Duration::from_millis(delay_ms));
+                }
+            }
+        }
+    }
+
+    /// Clears a previously failed lyrics request so re-entering Media can retry it.
+    fn retry_failed_lyrics(&mut self) {
+        if self.lyrics_failed.is_some() && self.lyrics_requested == self.lyrics_failed {
+            self.lyrics_requested = None;
+            self.lyrics_failed = None;
+        }
+    }
+
+    /// Asks for the current track's lyrics, but only once the Media page shows.
+    fn sync_lyrics(&mut self) {
+        self.lyrics_ctl.set_enabled(self.config.media.lyrics);
+        if !self.config.media.lyrics {
+            self.lyrics_requested = None;
+            self.lyrics_failed = None;
+            self.lyrics = None;
+            return;
+        }
+        if !self.media.active
+            || self.media.title.is_empty()
+            || !self.hosts.iter().any(|h| h.dash_open && h.dashboard.tab() == 1)
+        {
+            return;
+        }
+        let duration = self.media.timeline.as_ref().map_or(0., |timeline| timeline.duration);
+        let key = TrackKey { title: self.media.title.clone(), artist: self.media.artist.clone() };
+        let req_key = LyricsRequestKey {
+            track: key.clone(),
+            album: self.media.album.clone(),
+            duration_secs: services::lyrics::normalize_duration_secs(duration),
+        };
+        if self.lyrics_requested.as_ref() == Some(&req_key) {
+            return;
+        }
+        self.lyrics_requested = Some(req_key);
+        self.lyrics_failed = None;
+        self.lyrics_ctl.request(key, self.media.album.clone(), duration);
+    }
+
+    /// Picks up the latest visualizer levels for this frame.
+    fn read_spectrum(&mut self) {
+        let mut bands = [0.; SPECTRUM_BANDS];
+        self.spectrum_bands.clear();
+        if self.spectrum.read(&mut bands) {
+            self.spectrum_bands.extend_from_slice(&bands);
+        }
+    }
+
+    /// Audio is only captured while the Media page shows something playing.
+    fn sync_spectrum(&self) {
+        let shown = self.hosts.iter().any(|h| h.dash_open && !h.is_fullscreen && h.dashboard.tab() == 1);
+        self.spectrum.set_active(shown && self.media.playing);
+    }
+
+    fn apply_device_update(&mut self, update: DeviceUpdate) {
+        match update {
+            DeviceUpdate::Wifi(list) => {
+                if self.wifi_networks != list {
+                    self.wifi_networks = list;
+                    self.refit_popout(PopoutKind::Network);
+                }
+            }
+            DeviceUpdate::Bluetooth(devices) => {
+                if self.bluetooth_devices != devices {
+                    self.bluetooth_devices = devices;
+                    self.refit_popout(PopoutKind::Bluetooth);
+                }
+            }
+            DeviceUpdate::ConnectFailed(message) => self.show_toast(NotificationItem {
+                id: u32::MAX,
+                app_name: "Caelestia".into(),
+                title: "Couldn't connect".into(),
+                body: message,
+                time_label: "now".into(),
+                icon: None,
+            }),
+        }
+    }
+
+    /// Shows a short message of our own where notification toasts appear.
+    fn show_toast(&mut self, item: NotificationItem) {
+        // On the monitor whose popup asked, closing that popup to make room.
+        let index = self.hosts.iter().position(|h| h.popout_anim.to > 0.5).unwrap_or(0);
+        let Some(h) = self.hosts.get_mut(index) else { return };
+        if h.is_fullscreen || matches!(h.right_mode, RightPanelMode::Notifications | RightPanelMode::Session) {
+            return;
+        }
+        h.popout_anim.set_target(0., 0.20, AnimCurve::Standard);
+        h.hover_close_at = None;
+        h.active_toast = Some(item);
+        self.open_right_panel(index, RightPanelMode::Toast);
+    }
+
+    /// Resizes an open popout whose content grew or shrank.
+    fn refit_popout(&mut self, kind: PopoutKind) {
+        let content = self.popout_content();
+        for h in &mut self.hosts {
+            if h.popout_kind != kind {
+                continue;
+            }
+            let (_, height) = h.popout_target_dims_px(kind, &self.config, content);
+            let top = h.clamped_popout_y(h.popout_center_y, height, &self.config);
+            h.popout_y_anim.set_target(top, 0.25, AnimCurve::Standard);
+            h.popout_h_anim.set_target(height, 0.25, AnimCurve::Standard);
+            h.panel_dirty = true;
+            h.clip_dirty = true;
+        }
+    }
+
+    fn apply_keep_awake(&mut self, on: bool) {
+        if !set_keep_awake(on) {
+            return;
+        }
+        self.keep_awake = on;
+        for h in &mut self.hosts {
+            h.bar_dirty = true;
+        }
+        self.move_switches();
+    }
+
+    /// Jumps within the current track, showing the new position at once.
+    fn seek_media(&mut self, fraction: f32) {
+        let Some(timeline) = &mut self.media.timeline else { return };
+        timeline.position = f64::from(fraction) * timeline.duration;
+        timeline.sampled_at = Instant::now();
+        self.media_ctl.seek(fraction);
+        for h in &mut self.hosts {
+            h.panel_dirty |= h.dash_open;
+        }
     }
 
     fn open_right_panel(&mut self, mon_idx: usize, mode: RightPanelMode) {
+        let switch = self.switch_target(PopoutKind::None, mode);
         if let Some(h) = self.hosts.get_mut(mon_idx) {
             if h.is_fullscreen {
                 return;
@@ -1404,8 +1803,12 @@ impl ShellApp {
             h.popout_anim.snap(0.0);
             h.popout_kind = PopoutKind::None;
             h.right_mode = mode;
-            h.notification_count = self.notifications.len();
+            h.switch_anim.snap(switch);
+            h.expanded_apps.clear();
             h.first_notification = 0;
+            if mode == RightPanelMode::Notifications {
+                h.layout_notifications(&self.notifications, &self.config);
+            }
             h.hovered_panel_idx = None;
             h.hover_close_at = None;
             h.right_anim.set_target(1.0, 0.38, AnimCurve::ExpressiveDefaultSpatial);
@@ -1424,6 +1827,21 @@ impl ShellApp {
 
     fn handle_shell_event(&mut self, ev: ShellEvent) {
         match ev {
+            ShellEvent::Lyrics { key, lyrics, failed } => {
+                if self.lyrics_requested.as_ref().is_some_and(|r| r.track == key) {
+                    if failed {
+                        self.lyrics_failed = self.lyrics_requested.clone();
+                        self.lyrics = Some((key, None));
+                    } else {
+                        self.lyrics_failed = None;
+                        self.lyrics = Some((key, lyrics));
+                    }
+                    for h in &mut self.hosts {
+                        h.panel_dirty |= h.dash_open && h.dashboard.tab() == 1;
+                    }
+                }
+            }
+            ShellEvent::Devices(update) => self.apply_device_update(update),
             ShellEvent::PaletteUpdated { generation, palette, wall_luminance } => {
                 if generation != self.palette_generation {
                     return;
@@ -1437,29 +1855,26 @@ impl ShellApp {
                     h.panel_dirty = true;
                 }
             }
-            ShellEvent::ConfigReloaded(new_cfg) => {
-                self.config = *new_cfg;
-                self.palette_generation = self.palette_generation.wrapping_add(1);
-                if self.config.appearance.dynamic_wallpaper {
-                    spawn_wallpaper_palette_resolve(
-                        self.config.appearance.clone(),
-                        self.bus.sender(),
-                        self.palette_generation,
-                    );
-                } else {
-                    let (pal, lum) = resolve_palette(&self.config.appearance);
-                    self.palette = pal;
-                    self.wall_luminance = lum;
+            ShellEvent::ConfigReloaded { config: new_cfg, save_revision } => {
+                if save_revision < self.saved_config_rev {
+                    return;
                 }
-                if let Err(err) = self.rebuild_monitors() {
-                    self.retry_device_recovery(err);
+                let mut next = *new_cfg;
+                // Changes not yet written would otherwise be undone here.
+                for setting in &self.unsaved {
+                    setting.apply(&mut next);
                 }
+                if !self.unsaved.is_empty() {
+                    self.save_retries = 0;
+                    self.save_at = Some(Instant::now() + SAVE_DELAY);
+                }
+                self.apply_config(next);
             }
-            ShellEvent::GlazeUpdated(st) => {
+            ShellEvent::MotionWmUpdated(st) => {
                 let was_fullscreen = self.any_fullscreen();
-                let focus_changed = self.glaze.focused_window != st.focused_window;
+                let focus_changed = self.motionwm.focused_window != st.focused_window;
                 if let Some(window) = &st.focused_window {
-                    let same_window = self.glaze.focused_window.as_ref()
+                    let same_window = self.motionwm.focused_window.as_ref()
                         .is_some_and(|old| old.handle == window.handle && old.id == window.id);
                     if !same_window && window.handle != 0 && !self.window_icons.iter().any(|i| i.matches(window)) {
                         let _ = self.icon_request.send((window.id.clone(), window.handle));
@@ -1467,23 +1882,35 @@ impl ShellApp {
                 }
                 for h in &mut self.hosts {
                     let monitor = st.monitors.get(&h.desc.device_name);
-                    h.fullscreen_sources.glaze = monitor.is_some_and(|mg| mg.has_fullscreen);
+                    h.fullscreen_sources.motionwm = monitor.is_some_and(|mg| mg.has_fullscreen);
                     h.apply_fullscreen(self.config.interaction.hide_on_fullscreen);
-                    h.bar_dirty |= focus_changed || self.glaze.monitors.get(&h.desc.device_name) != monitor;
+                    h.bar_dirty |= focus_changed || self.motionwm.monitors.get(&h.desc.device_name) != monitor;
                     h.panel_dirty |= focus_changed && h.popout_kind == PopoutKind::ActiveWindow;
                 }
-                self.glaze = st;
+                self.motionwm = st;
                 if was_fullscreen {
                     self.flush_after_fullscreen();
                 }
             }
             ShellEvent::AudioUpdated { state, show_osd } => {
+                // Scrolling the volume sends a stream of updates, and the bar
+                // only changes when its glyph does.
+                let bar_changed = audio_bar_key(&self.audio) != audio_bar_key(&state);
+                let changed = self.audio != state;
+                let resized = self.audio.outputs.len() != state.outputs.len();
                 self.audio = state;
                 for h in &mut self.hosts {
-                    h.bar_dirty = true;
-                    if h.popout_kind == PopoutKind::Audio || (h.dash_open && h.dashboard.tab() == 1) {
+                    h.bar_dirty |= bar_changed;
+                    if changed
+                        && (h.popout_kind == PopoutKind::Audio
+                            || h.right_mode == RightPanelMode::Notifications
+                            || (h.dash_open && h.dashboard.tab() == 1))
+                    {
                         h.panel_dirty = true;
                     }
+                }
+                if resized {
+                    self.refit_popout(PopoutKind::Audio);
                 }
                 if let Some(osd) = show_osd {
                     self.open_right_panel(0, RightPanelMode::Osd(osd));
@@ -1496,9 +1923,10 @@ impl ShellApp {
                 }
             }
             ShellEvent::LockKeysUpdated { state, show_osd } => {
+                let changed = self.lock_keys != state;
                 self.lock_keys = state;
                 for h in &mut self.hosts {
-                    h.bar_dirty = true;
+                    h.bar_dirty |= changed;
                 }
                 if let Some(osd) = show_osd {
                     self.open_right_panel(0, RightPanelMode::Osd(osd));
@@ -1513,6 +1941,11 @@ impl ShellApp {
                 }
             }
             ShellEvent::MediaUpdated(m) => {
+                if (&self.media.title, &self.media.artist) != (&m.title, &m.artist) {
+                    for h in &mut self.hosts {
+                        h.dashboard.lyrics_scroll = 0;
+                    }
+                }
                 let art_changed = match (&self.media.art_bgra, &m.art_bgra) {
                     (Some(old), Some(new)) => !std::sync::Arc::ptr_eq(old, new),
                     (None, None) => false,
@@ -1521,15 +1954,22 @@ impl ShellApp {
                 self.media = m;
                 for h in &mut self.hosts {
                     if art_changed {
-                        h.dashboard_cache.clear_album();
+                        h.render_cache.clear_album();
                     }
                     if h.dash_open {
                         h.playback.set_playing(self.media.playing);
                         h.panel_dirty = true;
                     }
                 }
+                self.sync_lyrics();
             }
+            // Wi-Fi reports every scan and power events arrive in bursts. Most
+            // repeat the current state, so they should not repaint anything.
             ShellEvent::NetworkUpdated(n) => {
+                if self.network == n {
+                    return;
+                }
+                let moved = self.network.connected != n.connected || self.network.ssid != n.ssid;
                 self.network = n;
                 for h in &mut self.hosts {
                     h.bar_dirty = true;
@@ -1537,17 +1977,44 @@ impl ShellApp {
                         h.panel_dirty = true;
                     }
                 }
+                // Signal changes alone must not rescan, which would report more changes.
+                if moved && self.popout_open(PopoutKind::Network) {
+                    self.devices_ctl.refresh_wifi();
+                }
             }
             ShellEvent::BluetoothUpdated(b) => {
+                let confirmed = self.pending_bluetooth_radio == Some(b.powered);
+                if self.bluetooth == b && !confirmed {
+                    return;
+                }
+                self.pending_bluetooth_radio = None;
                 self.bluetooth = b;
                 for h in &mut self.hosts {
                     h.bar_dirty = true;
-                    if h.popout_kind == PopoutKind::Bluetooth {
-                        h.panel_dirty = true;
-                    }
+                }
+                self.move_switches();
+                self.refit_popout(PopoutKind::Bluetooth);
+                if self.popout_open(PopoutKind::Bluetooth) {
+                    self.devices_ctl.refresh_bluetooth();
+                }
+            }
+            ShellEvent::WifiRadioUpdated(on) => {
+                let confirmed = self.pending_wifi_radio.is_some() && self.pending_wifi_radio == on;
+                if self.wifi_radio == on && !confirmed {
+                    return;
+                }
+                self.pending_wifi_radio = None;
+                self.wifi_radio = on;
+                self.refit_popout(PopoutKind::Network);
+                self.move_switches();
+                if on.is_some() && self.popout_open(PopoutKind::Network) {
+                    self.devices_ctl.refresh_wifi();
                 }
             }
             ShellEvent::BatteryUpdated(b) => {
+                if self.battery == b {
+                    return;
+                }
                 self.battery = b;
                 for h in &mut self.hosts {
                     h.bar_dirty = true;
@@ -1585,10 +2052,7 @@ impl ShellApp {
                 self.notifications = items;
                 for h in &mut self.hosts {
                     if h.right_mode == RightPanelMode::Notifications {
-                        h.notification_count = self.notifications.len();
-                        h.first_notification = h.first_notification.min(h.notification_count - h.notification_rows());
-                        h.clip_dirty = true;
-                        h.panel_dirty = true;
+                        h.layout_notifications(&self.notifications, &self.config);
                     }
                 }
                 if let Some(toast) = newest_toast {
@@ -1608,20 +2072,15 @@ impl ShellApp {
                     h.bar_dirty |= bar_changed;
                     if h.popout_kind == PopoutKind::TrayOverflow {
                         h.panel_dirty = true;
-                        if !count_changed {
-                            continue;
-                        }
-                        let (_, height) = h.popout_target_dims_px(h.popout_kind, &self.config, self.tray_icons.len());
-                        let top = h.clamped_popout_y(h.popout_center_y, height, &self.config);
-                        h.popout_y_anim.set_target(top, 0.25, AnimCurve::Standard);
-                        h.popout_h_anim.set_target(height, 0.25, AnimCurve::Standard);
-                        h.clip_dirty = true;
                     }
+                }
+                if count_changed {
+                    self.refit_popout(PopoutKind::TrayOverflow);
                 }
             }
             ShellEvent::WindowIconReady(icon) => {
                 // Ignore late results after a focus switch. Windows can recycle HWNDs.
-                let Some(window) = self.glaze.focused_window.as_ref().filter(|w| icon.matches(w)) else {
+                let Some(window) = self.motionwm.focused_window.as_ref().filter(|w| icon.matches(w)) else {
                     return;
                 };
                 self.window_icons.retain(|i| !i.matches(window));
@@ -1794,6 +2253,7 @@ impl ShellApp {
             }
             UiMsg::PanelMouseMove { mon_idx, x, y, left_down } => {
                 let mut drag_vol: Option<(bool, f32)> = None;
+                let mut drag_setting: Option<Setting> = None;
                 if let Some(h) = self.hosts.get_mut(mon_idx) {
                     h.pointer_in_panel = true;
                     h.dash_grace_until = None;
@@ -1802,7 +2262,7 @@ impl ShellApp {
                         unsafe { if let Ok(icon) = LoadCursorW(None, IDC_ARROW) { SetCursor(Some(icon)); } }
                         return;
                     };
-                    let new_hov_idx = h.panel_hits.iter().position(|hr| hr.rect.contains(x, y));
+                    let new_hov_idx = h.panel_hits.iter().position(|hr| hr.contains(x, y));
                     if h.dash_open {
                         let on_play = new_hov_idx.is_some_and(|i| matches!(h.panel_hits[i].action, PanelClickAction::MediaPlayPause));
                         h.playback.pointer(on_play, left_down);
@@ -1834,11 +2294,12 @@ impl ShellApp {
                     }
                     if left_down {
                         for hr in &h.panel_hits {
-                            if hr.rect.contains(x, y) {
+                            if hr.contains(x, y) {
                                 let frac = ((x - hr.rect.x) / hr.rect.w.max(1.0)).clamp(0.0, 1.0);
                                 match hr.action {
                                     PanelClickAction::AudioSetVolume => drag_vol = Some((false, frac)),
                                     PanelClickAction::MicSetVolume => drag_vol = Some((true, frac)),
+                                    PanelClickAction::SettingSlider(slider) => drag_setting = Some(slider.at(frac)),
                                     _ => {}
                                 }
                             }
@@ -1851,6 +2312,9 @@ impl ShellApp {
                     } else {
                         self.audio_ctl.set_volume(frac);
                     }
+                }
+                if let Some(setting) = drag_setting {
+                    self.change_setting(setting);
                 }
             }
             UiMsg::PanelMouseLeave { mon_idx } => {
@@ -1880,7 +2344,7 @@ impl ShellApp {
                 if let Some(hr) = hit {
                     match hr.action {
                         BarHitAction::Logo => self.trigger_action("dashboard"),
-                        BarHitAction::Workspace(ws) => self.glaze_ctl.focus_workspace(&ws),
+                        BarHitAction::Workspace(ws) => self.motionwm_ctl.focus_workspace(&ws),
                         BarHitAction::ActiveWindow => {
                             if cur_pop_open && cur_pop_kind == PopoutKind::ActiveWindow {
                                 if pop_age_ms > 450 {
@@ -1925,6 +2389,7 @@ impl ShellApp {
                                 }
                             }
                         }
+                        BarHitAction::KeepAwake => self.apply_keep_awake(false),
                         BarHitAction::Power => self.trigger_action("session"),
                     }
                 } else {
@@ -1933,13 +2398,24 @@ impl ShellApp {
                 }
             }
             UiMsg::PanelWheel { mon_idx, delta } => {
-                if let Some(h) = self.hosts.get_mut(mon_idx) {
-                    if h.right_mode == RightPanelMode::Notifications && delta != 0 {
-                        let max = h.notification_count - h.notification_rows();
-                        h.first_notification = h.first_notification.saturating_add_signed(-(delta.signum() as isize)).min(max);
-                        h.hovered_panel_idx = None;
-                        h.panel_dirty = true;
-                    }
+                let Some(h) = self.hosts.get_mut(mon_idx) else { return };
+                if delta == 0 {
+                    return;
+                }
+                // Wheel up moves toward the start of a list.
+                let step = -(delta.signum() as isize);
+                if h.right_mode == RightPanelMode::Notifications {
+                    let last = notification_max_scroll(&self.notifications, &h.expanded_apps, h.notification_height);
+                    h.first_notification = h.first_notification.saturating_add_signed(step).min(last);
+                    h.hovered_panel_idx = None;
+                    h.panel_dirty = true;
+                } else if h.dash_open && h.dashboard.tab() == 1 && h.dashboard.lyrics_open {
+                    let lines = self.lyrics.as_ref()
+                        .and_then(|(_, lyrics)| lyrics.as_ref())
+                        .map_or(0, |lyrics| lyrics.lines.len());
+                    let scroll = h.dashboard.lyrics_scroll.saturating_add_signed(step);
+                    h.dashboard.lyrics_scroll = scroll.min(lines.saturating_sub(1));
+                    h.panel_dirty = true;
                 }
             }
             UiMsg::BarWheel { mon_idx, y, delta } => {
@@ -1954,9 +2430,9 @@ impl ShellApp {
                 });
                 if on_ws {
                     if delta > 0 {
-                        self.glaze_ctl.focus_prev_workspace();
+                        self.motionwm_ctl.focus_prev_workspace();
                     } else {
-                        self.glaze_ctl.focus_next_workspace();
+                        self.motionwm_ctl.focus_next_workspace();
                     }
                 } else if local_y < mon_h * 0.5 {
                     self.audio_ctl.delta_volume(if delta > 0 { 0.05 } else { -0.05 });
@@ -1979,8 +2455,9 @@ impl ShellApp {
                     y: mon_rect.top + panel_origin.y.floor() as i32 + y as i32,
                 };
                 let Some((x, y)) = h.panel_point(x, y) else { return };
-                let hit = h.panel_hits.iter().find(|hr| hr.rect.contains(x, y)).cloned();
-                if let Some(hr) = hit {
+                let hit = h.panel_hits.iter().position(|hr| hr.contains(x, y))
+                    .map(|i| (i, h.panel_hits[i].clone()));
+                if let Some((hit_index, hr)) = hit {
                     match hr.action {
                         PanelClickAction::AudioToggleMute => self.audio_ctl.toggle_mute(),
                         PanelClickAction::AudioSetVolume => {
@@ -2012,11 +2489,20 @@ impl ShellApp {
                             }
                         }
                         PanelClickAction::DashTab(tab) => {
+                            let mut entered_media = false;
                             if let Some(hm) = self.hosts.get_mut(mon_idx) {
                                 hm.hovered_panel_idx = None;
-                                hm.dashboard.select(tab);
+                                // The avatar closes Settings again.
+                                let closing = tab == SETTINGS_TAB && hm.dashboard.tab() == SETTINGS_TAB;
+                                let target = if closing { hm.dashboard.previous_tab() } else { tab };
+                                entered_media = target == 1 && hm.dashboard.tab() != 1;
+                                hm.dashboard.select(target);
                                 hm.panel_dirty = true;
                             }
+                            if entered_media {
+                                self.retry_failed_lyrics();
+                            }
+                            self.sync_lyrics();
                         }
                         PanelClickAction::CalendarPrev => {
                             if let Some(hm) = self.hosts.get_mut(mon_idx) {
@@ -2041,7 +2527,115 @@ impl ShellApp {
                             open_windows_settings(uri);
                         }
                         PanelClickAction::PowerProfile(mode) => {
-                            set_power_profile(mode);
+                            set_power_profile(mode, self.battery.plugged_in);
+                            self.handle_shell_event(ShellEvent::BatteryUpdated(read_battery_state()));
+                        }
+                        PanelClickAction::MediaSeek | PanelClickAction::MediaSeekArc { .. } => {
+                            if let Some(fraction) = hr.seek_fraction(x, y) {
+                                self.seek_media(fraction);
+                            }
+                        }
+                        PanelClickAction::AudioOutput(id) => self.audio_ctl.set_output(id),
+                        PanelClickAction::WifiSwitch => {
+                            // Show the choice now; the radio reports back when done.
+                            let on = self.wifi_radio != Some(true);
+                            self.wifi_radio = Some(on);
+                            self.pending_wifi_radio = Some(on);
+                            self.radio_ctl.set(RadioSwitch::WiFi, on);
+                            self.move_switches();
+                            self.refit_popout(PopoutKind::Network);
+                        }
+                        PanelClickAction::BluetoothSwitch => {
+                            let on = !self.bluetooth.powered;
+                            self.bluetooth.powered = on;
+                            self.pending_bluetooth_radio = Some(on);
+                            self.radio_ctl.set(RadioSwitch::Bluetooth, on);
+                            for h in &mut self.hosts {
+                                h.bar_dirty = true;
+                            }
+                            self.move_switches();
+                            self.refit_popout(PopoutKind::Bluetooth);
+                        }
+                        PanelClickAction::KeepAwake => {
+                            let on = !self.keep_awake;
+                            self.apply_keep_awake(on);
+                        }
+                        PanelClickAction::Setting(setting) => {
+                            if let Some(h) = self.hosts.get_mut(mon_idx) {
+                                // Slides the knob of the switch that was clicked.
+                                h.switch_anim.snap(0.);
+                                h.switch_anim.set_target(1., 0.18, AnimCurve::Standard);
+                                h.dashboard.switch_flip = Some((hit_index, 0.));
+                                h.panel_dirty = true;
+                            }
+                            self.change_setting(setting);
+                        }
+                        PanelClickAction::SettingSlider(slider) => {
+                            let frac = ((x - hr.rect.x) / hr.rect.w.max(1.0)).clamp(0.0, 1.0);
+                            self.change_setting(slider.at(frac));
+                        }
+                        PanelClickAction::EditConfig => {
+                            self.close_all_panels(mon_idx);
+                            // The editor should show the latest choices.
+                            self.save_settings();
+                            let _ = std::process::Command::new("notepad.exe").arg(config_file_path()).spawn();
+                        }
+                        PanelClickAction::SettingsPage => {
+                            if let Some(h) = self.hosts.get_mut(mon_idx).filter(|h| h.dash_open) {
+                                // From the avatar on the overview: slide there.
+                                h.hovered_panel_idx = None;
+                                h.dashboard.select(SETTINGS_TAB);
+                                h.panel_dirty = true;
+                            } else if self.hosts.get(mon_idx).is_some_and(|h| !h.is_fullscreen) {
+                                self.close_all_panels(mon_idx);
+                                if let Some(h) = self.hosts.get_mut(mon_idx) {
+                                    // Select Settings before opening so Media-only side effects do not run.
+                                    h.dashboard.jump(SETTINGS_TAB);
+                                }
+                                self.open_dashboard(mon_idx);
+                                if let Some(h) = self.hosts.get_mut(mon_idx) {
+                                    // Time to move the pointer from the side to the dashboard.
+                                    h.dash_grace_until = Some(Instant::now() + Duration::from_millis(2500));
+                                    h.panel_dirty = true;
+                                }
+                            }
+                        }
+                        PanelClickAction::Screenshot => {
+                            self.close_all_panels(mon_idx);
+                            // Let the panel slide away so it is not in the picture.
+                            self.screenshot_at = Some(Instant::now() + Duration::from_millis(320));
+                        }
+                        PanelClickAction::NotifExpand(app) => {
+                            if let Some(h) = self.hosts.get_mut(mon_idx) {
+                                match h.expanded_apps.iter().position(|open| *open == app) {
+                                    Some(i) => {
+                                        h.expanded_apps.remove(i);
+                                    }
+                                    None => h.expanded_apps.push(app),
+                                }
+                                h.layout_notifications(&self.notifications, &self.config);
+                            }
+                        }
+                        PanelClickAction::NotifDismissGroup(app) => {
+                            for item in self.notifications.iter().filter(|item| item.app_name == app) {
+                                self.notif_ctl.dismiss(item.id);
+                            }
+                        }
+                        PanelClickAction::WifiConnect(ssid) => self.devices_ctl.connect_wifi(ssid),
+                        PanelClickAction::BluetoothDevice(id) => self.devices_ctl.toggle_bluetooth(id),
+                        PanelClickAction::LyricsToggle => {
+                            if let Some(h) = self.hosts.get_mut(mon_idx) {
+                                h.dashboard.lyrics_open = !h.dashboard.lyrics_open;
+                                h.dashboard.lyrics_scroll = 0;
+                                h.hovered_panel_idx = None;
+                                h.panel_dirty = true;
+                            }
+                        }
+                        PanelClickAction::LyricSeek(time) => {
+                            let duration = self.media.timeline.as_ref().map_or(0., |t| t.duration);
+                            if duration > 0. {
+                                self.seek_media((f64::from(time) / duration).clamp(0., 1.) as f32);
+                            }
                         }
                     }
                 }
@@ -2059,6 +2653,20 @@ impl ShellApp {
         }
         if self.appbar_check.is_some_and(|deadline| now >= deadline) {
             self.ensure_appbars();
+        }
+        // Give the driver its temporary buffers back once every panel is closed.
+        if self.gpu_trim_at.is_some_and(|deadline| now >= deadline) {
+            self.gpu_trim_at = None;
+            if self.hosts.iter().all(MonitorHost::panels_closed) {
+                self.gfx.trim_gpu();
+            }
+        }
+        if self.save_at.is_some_and(|deadline| now >= deadline) {
+            self.save_settings();
+        }
+        if self.screenshot_at.is_some_and(|deadline| now >= deadline) {
+            self.screenshot_at = None;
+            open_windows_settings("ms-screenclip:");
         }
         let mut need_gauge_refresh = false;
         let close_delay = Duration::from_millis(self.config.interaction.hover_close_delay_ms);
@@ -2158,11 +2766,12 @@ impl ShellApp {
     }
 
     fn render_dirty(&mut self, dt: f32) -> Result<bool> {
+        self.read_spectrum();
         let snap = RenderSnapshot {
             palette: &self.palette,
             wall_luminance: self.wall_luminance,
             config: &self.config,
-            glaze: &self.glaze,
+            motionwm: &self.motionwm,
             audio: &self.audio,
             media: &self.media,
             network: &self.network,
@@ -2173,14 +2782,30 @@ impl ShellApp {
             gauges: &self.gauges,
             notifications: &self.notifications,
             tray_icons: &self.tray_icons,
-            active_icon: self.glaze.focused_window.as_ref()
+            active_icon: self.motionwm.focused_window.as_ref()
                 .and_then(|w| self.window_icons.iter().find(|i| i.matches(w)))
                 .map(|i| &i.bgra),
             active_preview: self.active_preview.as_ref(),
             brightness_pct: self.brightness_pct,
+            wifi_radio: self.wifi_radio,
+            keep_awake: self.keep_awake,
+            wifi: &self.wifi_networks,
+            bluetooth_devices: &self.bluetooth_devices,
+            // Never the lyrics of the track before this one.
+            lyrics: self.lyrics.as_ref()
+                .filter(|(key, _)| {
+                    self.config.media.lyrics
+                        && self.media.active
+                        && key.title == self.media.title
+                        && key.artist == self.media.artist
+                })
+                .and_then(|(_, lyrics)| lyrics.as_ref()),
+            spectrum: &self.spectrum_bands,
         };
 
         let any_animating = Self::render_hosts(&mut self.hosts, &self.gfx, &self.fonts, &snap, dt)?;
+        // After rendering, which is what notices a dashboard has closed.
+        self.sync_spectrum();
         if self.active_preview.is_some() && !self.hosts.iter().any(|h| h.popout_kind == PopoutKind::ActiveWindow) {
             self.active_preview = None;
         }
@@ -2211,6 +2836,11 @@ impl ShellApp {
                 }
                 let playback_changed = h.playback.step(dt) && h.dash_open;
                 h.panel_dirty |= h.dashboard.step(dt);
+                h.panel_dirty |= h.switch_anim.step(dt);
+                if let Some((index, _)) = h.dashboard.switch_flip {
+                    h.dashboard.switch_flip = (h.dash_open && h.switch_anim.active)
+                        .then_some((index, h.switch_anim.value));
+                }
                 if h.hover_fade.step(dt) {
                     tray_motion = h.popout_kind == PopoutKind::TrayOverflow;
                     h.panel_dirty |= !tray_motion;
@@ -2282,9 +2912,10 @@ impl ShellApp {
                 h.ws_sample = now;
                 let ws_trail = &mut h.ws_trail;
                 let bar_hits = &mut h.bar_hits;
+                let cache = &h.render_cache;
                 h.tree.draw_bar_with(fonts, |dc, off, layers| {
                     draw_bar(
-                        dc, off, fonts, snap, dev_name, bar_w, mon_h, scale, compact, mods,
+                        dc, off, fonts, cache, snap, dev_name, bar_w, mon_h, scale, compact, mods,
                         ws_trail, Some(layers), bar_hits,
                     )
                 })?;
@@ -2296,8 +2927,16 @@ impl ShellApp {
             }
 
             if h.clip_dirty || h.panel_dirty || opacity_changed || tray_motion {
+                let content = PopoutContent {
+                    tray_icons: snap.tray_icons.len(),
+                    preview_aspect: h.preview_aspect,
+                    audio_outputs: snap.audio.outputs.len(),
+                    wifi_switch: snap.wifi_radio.is_some(),
+                    wifi_rows: wifi_rows(snap.wifi, snap.wifi_radio),
+                    bluetooth_rows: bluetooth_rows(snap.bluetooth_devices, snap.bluetooth.powered),
+                };
                 let (spec, panel_rect, final_target_rect, target_sz, anim_opacity, slide_prog, slot, from_right, from_top) =
-                    h.compute_frame_spec(snap.config, snap.tray_icons.len());
+                    h.compute_frame_spec(snap.config, content);
                 if h.clip_dirty {
                     h.tree.update_clip(gfx, &spec)?;
                     h.clip_dirty = false;
@@ -2337,30 +2976,31 @@ impl ShellApp {
                             let s_ram = h.ram_anim.value;
                             let s_disk = h.disk_anim.value;
                             let toast_ref = h.active_toast.as_ref();
+                            let switch = h.switch_anim.value;
                             let panel_hits = &mut h.panel_hits;
                             panel_hits.clear();
                             if slot == ActivePanelSlot::Dashboard && h.dashboard.active() {
                                 h.tree.slide_dashboard(gfx, &h.dashboard, snap.palette.primary, panel_hits, |dc, off, page, hits| {
-                                    draw_dashboard_panel(dc, off, 0, fonts, snap, page, &h.dashboard_cache, &h.playback,
+                                    draw_dashboard_panel(dc, off, 0, fonts, snap, page, &h.render_cache, &h.playback,
                                         cal_off, viz, peak, s_cpu, s_ram, s_disk, None, hits)
                                 })?;
                             } else {
                                 h.tree.draw_panel_from((tw, th), update_left, |dc, off, left| match slot {
                                     ActivePanelSlot::Dashboard => draw_dashboard_panel(
-                                        dc, off, left, fonts, snap, &h.dashboard, &h.dashboard_cache, &h.playback,
+                                        dc, off, left, fonts, snap, &h.dashboard, &h.render_cache, &h.playback,
                                         cal_off, viz, peak, s_cpu, s_ram, s_disk, hov_panel, panel_hits,
                                     ),
                                     ActivePanelSlot::Right => match right_mode {
                                         RightPanelMode::Osd(k) => draw_osd_panel(dc, off, fonts, snap, k, tw, th, scale),
-                                        RightPanelMode::Session => draw_session_panel(dc, off, fonts, snap, tw, th, scale, hover, panel_hits),
-                                        RightPanelMode::Notifications => draw_notifications_panel(dc, off, fonts, snap, None, h.first_notification, tw, th, scale, hover, panel_hits),
-                                        RightPanelMode::Toast => draw_notifications_panel(dc, off, fonts, snap, toast_ref, 0, tw, th, scale, hover, panel_hits),
+                                        RightPanelMode::Session => draw_session_panel(dc, off, fonts, snap, tw, th, scale, switch, hover, panel_hits),
+                                        RightPanelMode::Notifications => draw_notifications_panel(dc, off, fonts, snap, None, &h.expanded_apps, h.first_notification, tw, th, scale, hover, panel_hits),
+                                        RightPanelMode::Toast => draw_notifications_panel(dc, off, fonts, snap, toast_ref, &[], 0, tw, th, scale, hover, panel_hits),
                                         RightPanelMode::None => Ok(()),
                                     },
                                     ActivePanelSlot::Popout => draw_popout_panel(
-                                        dc, off, fonts, snap, pop_kind, tw, th,
-                                        tw / render::draw::popout_size(pop_kind, snap.tray_icons.len(), h.preview_aspect).0,
-                                        hov_tray, hover, panel_hits,
+                                        dc, off, fonts, &h.render_cache, snap, pop_kind, tw, th,
+                                        tw / render::draw::popout_size(pop_kind, content).0,
+                                        hov_tray, switch, hover, panel_hits,
                                     ),
                                     ActivePanelSlot::None => Ok(()),
                                 })?;
@@ -2395,8 +3035,11 @@ impl ShellApp {
 
     fn next_wait_ms(&self, now: Instant) -> u32 {
         let mut wait = ms_until_next_clock_tick(self.config.bar.clock_show_seconds);
-        for deadline in [self.appbar_check, self.fullscreen_recheck_at, self.device_recovery_retry_at]
-            .into_iter().flatten()
+        let deadlines = [
+            self.appbar_check, self.fullscreen_recheck_at, self.device_recovery_retry_at, self.gpu_trim_at,
+            self.save_at, self.screenshot_at,
+        ];
+        for deadline in deadlines.into_iter().flatten()
         {
             wait = wait.min((deadline.saturating_duration_since(now).as_millis() as u32).max(1));
         }
@@ -2522,7 +3165,11 @@ impl ShellApp {
                 // Locked to monitor VSync ONLY while an animation or spring is active!
                 wait_for_frame();
                 was_animating = true;
+                self.gpu_trim_at = None;
             } else {
+                if was_animating {
+                    self.gpu_trim_at = Some(Instant::now() + GPU_TRIM_DELAY);
+                }
                 was_animating = false;
                 // The commit pump above can dispatch new pointer messages. They
                 // are already in our queue, so a kernel wait would miss them.
@@ -2544,6 +3191,8 @@ impl ShellApp {
             }
         }
 
+        // A change made moments before quitting.
+        self.save_settings();
         self.destroy_hosts();
         Ok(())
     }
@@ -2564,7 +3213,7 @@ impl ShellApp {
 
         log("=== CAELESTIA-WIN OBJECTIVE VERIFICATION SUITE ===".into());
 
-        // Let services settle for 2.5s (GlazeWM WS, Tray proxy, SMTC, WinRT Notifs, Core Audio, Weather)
+        // Let services settle for 2.5s (MotionWM WS, Tray proxy, SMTC, WinRT Notifs, Core Audio, Weather)
         let settle_end = Instant::now() + Duration::from_millis(2500);
         let mut last_render_err: Option<String> = None;
         while Instant::now() < settle_end {
@@ -2577,8 +3226,8 @@ impl ShellApp {
         }
         let (cd_cnt, map_cnt) = crate::services::tray::tray_debug_counts();
         log(format!(
-            "SERVICES: glaze_connected={} monitors={} tray_icons={} (copydata={} map={}) notifs={} media_active={} weather_loaded={} render_err={:?}",
-            self.glaze.connected,
+            "SERVICES: motionwm_connected={} monitors={} tray_icons={} (copydata={} map={}) notifs={} media_active={} weather_loaded={} render_err={:?}",
+            self.motionwm.connected,
             self.hosts.len(),
             self.tray_icons.len(),
             cd_cnt,
@@ -3231,11 +3880,11 @@ mod fullscreen_tests {
         assert!(!sources.active(true));
         sources.shell = true;
         assert!(sources.active(true));
-        sources.glaze = true;
+        sources.motionwm = true;
         sources.shell = false;
         assert!(sources.active(true));
         sources.shell = true;
-        sources.glaze = false;
+        sources.motionwm = false;
         assert!(sources.active(true));
         assert!(!sources.active(false));
         sources.shell = false;

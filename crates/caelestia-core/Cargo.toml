@@ -10,3 +10,4 @@ description = "Layout, motion, configuration and color utilities for Caelestia W
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "0.8"
+toml_edit = "0.22"

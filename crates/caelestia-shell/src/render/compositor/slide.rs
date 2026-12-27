@@ -1,5 +1,5 @@
 use super::{Capsule, GraphicsEngine, MonitorVisualTree};
-use crate::render::{dashboard::Dashboard, draw::PanelHitRegion};
+use crate::render::{dashboard::{Dashboard, TABS}, draw::PanelHitRegion};
 use caelestia_core::color::Rgba;
 use windows::Graphics::DirectX::{DirectXAlphaMode, DirectXPixelFormat};
 use windows::Graphics::SizeInt32;
@@ -25,7 +25,7 @@ pub(super) struct Slide {
     viewport: ContainerVisual,
     header: SpriteVisual,
     underline: Capsule,
-    pages: [Option<Page>; 4],
+    pages: [Option<Page>; TABS],
 }
 
 impl Slide {
@@ -94,7 +94,8 @@ impl Slide {
                 MonitorVisualTree::paint_surface(&surface, |dc, off| {
                     paint(dc, off, &dashboard.snapshot(i as u8), &mut regions)
                 })?;
-                regions.truncate(4);
+                // Only the header stays put while pages move, so only it takes clicks.
+                regions.retain(|hit| is_header_hit(hit, split));
                 let brush = c.CreateSurfaceBrushWithSurface(&surface)?;
                 brush.SetStretch(CompositionStretch::None)?;
                 brush.SetHorizontalAlignmentRatio(0.)?;
@@ -129,5 +130,43 @@ impl Slide {
         let r = dashboard.underline();
         self.underline.visual.SetSize(Vector2::new(w, split))?;
         self.underline.reveal(r)
+    }
+}
+
+fn is_header_hit(hit: &PanelHitRegion, split: f32) -> bool {
+    hit.rect.y >= 0.0 && hit.rect.bottom() <= split
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::render::dashboard::SETTINGS_TAB;
+    use crate::render::draw::PanelClickAction;
+    use caelestia_core::geometry::RectF;
+
+    #[test]
+    fn slide_filter_keeps_only_header_tabs_and_avatar() {
+        let split = 59.0;
+        let header_tab = PanelHitRegion {
+            rect: RectF::new(500.0, 0.0, 90.0, 58.0),
+            action: PanelClickAction::DashTab(1),
+        };
+        let header_avatar = PanelHitRegion {
+            rect: RectF::new(21.0, 0.0, 120.0, 58.0),
+            action: PanelClickAction::DashTab(SETTINGS_TAB),
+        };
+        let overview_weather_tile = PanelHitRegion {
+            rect: RectF::new(14.0, 73.0, 260.0, 140.0),
+            action: PanelClickAction::DashTab(3),
+        };
+        let overview_media_tile = PanelHitRegion {
+            rect: RectF::new(620.0, 73.0, 200.0, 320.0),
+            action: PanelClickAction::DashTab(1),
+        };
+
+        assert!(is_header_hit(&header_tab, split));
+        assert!(is_header_hit(&header_avatar, split));
+        assert!(!is_header_hit(&overview_weather_tile, split));
+        assert!(!is_header_hit(&overview_media_tile, split));
     }
 }

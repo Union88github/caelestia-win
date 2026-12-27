@@ -22,7 +22,7 @@ fn ridge(ui: &Panel, points: &[(f32, f32)], color: Rgba) -> Result<()> {
     Ok(())
 }
 
-fn landscape(ui: &Panel, weather: &WeatherState) -> Result<()> {
+fn landscape(ui: &Panel, weather: &WeatherState, cache: &RenderCache) -> Result<()> {
     let w = ui.width();
     let h = ui.height();
     let p = ui.p;
@@ -38,9 +38,7 @@ fn landscape(ui: &Panel, weather: &WeatherState) -> Result<()> {
         D2D1_GRADIENT_STOP { position: 1., color: col(glow) },
     ];
     let b = ui.bounds;
-    let stops = unsafe {
-        ID2D1RenderTarget::CreateGradientStopCollection(ui.dc, &stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)?
-    };
+    let stops = cache.ramp(ui.dc, &stops)?;
     let gradient = unsafe {
         ui.dc.CreateLinearGradientBrush(
             &D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
@@ -137,7 +135,7 @@ fn landscape(ui: &Panel, weather: &WeatherState) -> Result<()> {
     ui.text(r(pad, 69., w * 0.58, 22.), &weather.description, 12., white, DWRITE_TEXT_ALIGNMENT_LEADING, false)
 }
 
-fn scene(ui: &Panel, snap: &RenderSnapshot<'_>) -> Result<()> {
+fn scene(ui: &Panel, snap: &RenderSnapshot<'_>, cache: &RenderCache) -> Result<()> {
     let mask = unsafe { ui.dc.GetFactory()?.CreateRoundedRectangleGeometry(&rrect(ui.bounds, 20. * ui.scale))? };
     let mut params = D2D1_LAYER_PARAMETERS1 {
         contentBounds: rect_d2d(ui.bounds),
@@ -149,7 +147,7 @@ fn scene(ui: &Panel, snap: &RenderSnapshot<'_>) -> Result<()> {
         layerOptions: D2D1_LAYER_OPTIONS1_NONE,
     };
     unsafe { ui.dc.PushLayer(&params, None) };
-    let result = landscape(ui, snap.weather);
+    let result = landscape(ui, snap.weather, cache);
     unsafe {
         ui.dc.PopLayer();
         std::mem::ManuallyDrop::drop(&mut params.geometricMask);
@@ -163,13 +161,14 @@ pub(in crate::render::draw) fn draw_weather_tile(
     snap: &RenderSnapshot<'_>,
     bounds: RectF,
     scale: f32,
+    cache: &RenderCache,
 ) -> Result<()> {
     let ui = Panel::new(dc, fonts, snap.palette, bounds, scale);
     if snap.weather.loaded {
-        return scene(&ui, snap);
+        return scene(&ui, snap, cache);
     }
     let (w, h) = (ui.width(), ui.height());
-    ui.fill(r(0., 0., w, h), 20., ui.p.surface_container)?;
+    ui.fill(r(0., 0., w, h), 20., layered(snap).surface_container)?;
     let status = if !snap.config.weather.enabled {
         "Weather is off"
     } else if snap.weather.unavailable {
@@ -181,7 +180,7 @@ pub(in crate::render::draw) fn draw_weather_tile(
     ui.text(r(0., h / 2. + 8., w, 21.), status, 14., ui.p.on_surface_variant, DWRITE_TEXT_ALIGNMENT_CENTER, false)
 }
 
-fn current(ui: &Panel, data: &WeatherState, cache: &DashboardCache) -> Result<()> {
+fn current(ui: &Panel, data: &WeatherState, cache: &RenderCache) -> Result<()> {
     let (w, h) = (ui.width(), ui.height());
     let dc = ui.dc;
     if cache.mountains.get().is_none() {
@@ -271,14 +270,14 @@ pub(in crate::render::draw) fn draw_weather(
     snap: &RenderSnapshot<'_>,
     bounds: RectF,
     scale: f32,
-    cache: &DashboardCache,
+    cache: &RenderCache,
 ) -> Result<()> {
     let p = snap.palette;
     let data = snap.weather;
     let ui = Panel::new(dc, fonts, p, bounds, scale);
     let (w, h) = (ui.width(), ui.height());
     if !data.loaded {
-        return draw_weather_tile(dc, fonts, snap, ui.px(r(14., 14., w - 28., h - 28.)), scale);
+        return draw_weather_tile(dc, fonts, snap, ui.px(r(14., 14., w - 28., h - 28.)), scale, cache);
     }
     let left = (w * 0.446 * scale).round() / scale;
     let hero_h = (h * 0.65 * scale).round() / scale;
@@ -376,7 +375,7 @@ pub(in crate::render::draw) fn draw_weather(
         let track = r(start, y + row * 0.5 - 2.25, span, 4.5);
         ui.fill(track, 2.25, p.surface_container_highest)?;
         let bar = ui.px(r(track.x + offset, track.y, length, track.h));
-        let colors = gradient(dc, Vector2::new(bar.x, bar.y), Vector2::new(bar.right(), bar.y), p.primary, p.tertiary)?;
+        let colors = gradient(dc, cache, Vector2::new(bar.x, bar.y), Vector2::new(bar.right(), bar.y), p.primary, p.tertiary)?;
         unsafe { dc.FillRoundedRectangle(&rrect(bar, bar.h * 0.5), &colors) };
     }
     Ok(())

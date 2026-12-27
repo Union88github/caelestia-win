@@ -1,7 +1,7 @@
 //! Event-driven system services:
 //! - Battery / AC (`GetSystemPowerStatus` refreshed on `WM_POWERBROADCAST`)
 //! - Wi-Fi (`WlanRegisterNotification` callback — zero polling!)
-//! - Bluetooth (WinRT `Radio` state-changed event — zero polling!)
+//! - Wi-Fi and Bluetooth radios (WinRT `Radio` state-changed events and switches)
 //! - Lock keys (`GetKeyState` helper triggered on keyboard/shell events)
 //! - Brightness (Windows power notifications and DDC/CI monitor adjustment)
 //! - On-demand System Gauges (CPU/RAM/Disk/Uptime — sampled ONLY while dashboard is open!)
@@ -14,8 +14,8 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use windows::core::{HSTRING, Owned};
-use windows::Devices::Radios::{Radio, RadioKind, RadioState};
+use windows::core::{s, w, Owned, GUID, HSTRING, PCSTR, PCWSTR};
+use windows::Devices::Radios::{Radio, RadioAccessStatus, RadioKind, RadioState};
 use windows::Foundation::TypedEventHandler;
 use windows::Win32::Devices::Display::{
     DestroyPhysicalMonitors, GetMonitorBrightness, GetNumberOfPhysicalMonitorsFromHMONITOR,
@@ -35,20 +35,24 @@ use windows::Win32::NetworkManagement::WiFi::{
     WLAN_CONNECTION_ATTRIBUTES, WLAN_INTERFACE_INFO_LIST, WLAN_NOTIFICATION_SOURCE_ACM,
 };
 use windows::Win32::Storage::Xps::PRINT_WINDOW_FLAGS;
+use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::Win32::Networking::WinHttp::{
     WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable,
-    WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-    WINHTTP_FLAG_SECURE,
+    WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetTimeouts,
+    WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE,
 };
 use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
-use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
+use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED};
 use windows::Win32::System::Performance::{
     PdhAddEnglishCounterW, PdhCollectQueryData, PdhGetFormattedCounterValue, PdhOpenQueryW,
     PDH_FMT_COUNTERVALUE, PDH_FMT_DOUBLE, PDH_HCOUNTER, PDH_HQUERY,
 };
 use windows::Win32::System::Power::{
     GetSystemPowerStatus, HPOWERNOTIFY, POWERBROADCAST_SETTING, RegisterPowerSettingNotification,
-    SYSTEM_POWER_STATUS,
+    SYSTEM_POWER_STATUS, SetThreadExecutionState, ES_CONTINUOUS, ES_DISPLAY_REQUIRED,
+    ES_SYSTEM_REQUIRED, EXECUTION_STATE,
 };
 use windows::Win32::System::Shutdown::{
     ExitWindowsEx, LockWorkStation, EWX_FORCEIFHUNG, EWX_LOGOFF, EWX_POWEROFF, EWX_REBOOT,
@@ -84,6 +88,7 @@ pub fn read_battery_state() -> BatteryState {
         percent: if no_battery { 100 } else { sps.BatteryLifePercent.min(100) },
         charging: (sps.BatteryFlag & 8) != 0,
         plugged_in: sps.ACLineStatus == 1,
+        mode: read_power_mode(sps.ACLineStatus == 1),
     }
 }
 
@@ -165,7 +170,7 @@ pub fn query_network_state() -> NetworkState {
     }
 }
 
-pub fn spawn_network_and_bluetooth_services(sender: EventSender) {
+pub fn spawn_network_and_bluetooth_services(sender: EventSender) -> RadioController {
     let _ = WLAN_SENDER.set(sender.clone());
     // Wi-Fi notification listener (stays alive with handle open; zero polling!)
     let tx_wifi = sender.clone();
@@ -195,60 +200,108 @@ pub fn spawn_network_and_bluetooth_services(sender: EventSender) {
         })
         .ok();
 
-    // Bluetooth WinRT Radio listener (zero polling!)
-    let tx_bt = sender;
+    let (tx, rx) = std::sync::mpsc::channel();
     thread::Builder::new()
-        .name("winrt-bt".into())
-        .spawn(move || {
-            unsafe {
-                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-            }
-            let Ok(op) = Radio::GetRadiosAsync() else {
-                tx_bt.send(ShellEvent::BluetoothUpdated(BluetoothState::default()));
-                return;
-            };
-            let Ok(radios) = op.get() else {
-                tx_bt.send(ShellEvent::BluetoothUpdated(BluetoothState::default()));
-                return;
-            };
-            let mut bt_radio: Option<Radio> = None;
-            for r in radios {
-                if r.Kind().ok() == Some(RadioKind::Bluetooth) {
-                    bt_radio = Some(r);
-                    break;
-                }
-            }
-            if let Some(radio) = bt_radio {
-                let powered = radio.State().ok() == Some(RadioState::On);
-                tx_bt.send(ShellEvent::BluetoothUpdated(BluetoothState {
-                    available: true,
-                    powered,
-                    connected_count: 0,
-                }));
-                let tx_cb = tx_bt.clone();
-                let _ = radio.StateChanged(&TypedEventHandler::<Radio, windows::core::IInspectable>::new(
-                    move |sender_r, _| {
-                        let on = sender_r
-                            .as_ref()
-                            .and_then(|r| r.State().ok())
-                            .map(|s| s == RadioState::On)
-                            .unwrap_or(false);
-                        tx_cb.send(ShellEvent::BluetoothUpdated(BluetoothState {
-                            available: true,
-                            powered: on,
-                            connected_count: 0,
-                        }));
-                        Ok(())
-                    },
-                ));
-                loop {
-                    thread::park();
-                }
-            } else {
-                tx_bt.send(ShellEvent::BluetoothUpdated(BluetoothState::default()));
-            }
-        })
+        .name("winrt-radios".into())
+        .spawn(move || radio_thread(sender, rx))
         .ok();
+    RadioController { tx }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RadioSwitch {
+    WiFi,
+    Bluetooth,
+}
+
+impl RadioSwitch {
+    fn settings_page(self) -> &'static str {
+        match self {
+            Self::WiFi => "ms-settings:network-wifi",
+            Self::Bluetooth => "ms-settings:bluetooth",
+        }
+    }
+}
+
+/// Turns Wi-Fi and Bluetooth on or off.
+pub struct RadioController {
+    tx: std::sync::mpsc::Sender<(RadioSwitch, bool)>,
+}
+
+impl RadioController {
+    pub fn set(&self, switch: RadioSwitch, on: bool) {
+        let _ = self.tx.send((switch, on));
+    }
+}
+
+fn radio_event(switch: RadioSwitch, radio: Option<&Radio>) -> ShellEvent {
+    let on = radio.map(|radio| radio.State().ok() == Some(RadioState::On));
+    match switch {
+        RadioSwitch::WiFi => ShellEvent::WifiRadioUpdated(on),
+        RadioSwitch::Bluetooth => ShellEvent::BluetoothUpdated(BluetoothState {
+            available: on.is_some(),
+            powered: on == Some(true),
+            connected_count: 0,
+        }),
+    }
+}
+
+fn set_radio(radio: &Radio, on: bool) -> bool {
+    let allowed = |status: windows::core::Result<RadioAccessStatus>| status.is_ok_and(|s| s == RadioAccessStatus::Allowed);
+    let state = if on { RadioState::On } else { RadioState::Off };
+    allowed(Radio::RequestAccessAsync().and_then(|op| op.get()))
+        && allowed(radio.SetStateAsync(state).and_then(|op| op.get()))
+}
+
+/// Watches both radios and carries out switch requests. Zero polling.
+fn radio_thread(sender: EventSender, requests: std::sync::mpsc::Receiver<(RadioSwitch, bool)>) {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+    }
+    let radios: Vec<Radio> = Radio::GetRadiosAsync()
+        .and_then(|op| op.get())
+        .map(|list| list.into_iter().collect())
+        .unwrap_or_default();
+    let find = |kind| radios.iter().find(|r| r.Kind().ok() == Some(kind)).cloned();
+    let (wifi, bluetooth) = (find(RadioKind::WiFi), find(RadioKind::Bluetooth));
+
+    for (switch, radio) in [(RadioSwitch::WiFi, &wifi), (RadioSwitch::Bluetooth, &bluetooth)] {
+        sender.send(radio_event(switch, radio.as_ref()));
+        if let Some(radio) = radio {
+            let tx = sender.clone();
+            let _ = radio.StateChanged(&TypedEventHandler::<Radio, windows::core::IInspectable>::new(
+                move |changed, _| {
+                    tx.send(radio_event(switch, changed.as_ref()));
+                    Ok(())
+                },
+            ));
+        }
+    }
+
+    // Keeps the subscriptions alive and sleeps until a switch is flipped.
+    while let Ok((switch, on)) = requests.recv() {
+        let radio = match switch {
+            RadioSwitch::WiFi => &wifi,
+            RadioSwitch::Bluetooth => &bluetooth,
+        };
+        let Some(radio) = radio else { continue };
+        if !set_radio(radio, on) {
+            // Windows refused, for example by a privacy setting. Its own page still works.
+            open_windows_settings(switch.settings_page());
+        }
+        sender.send(radio_event(switch, Some(radio)));
+    }
+}
+
+/// Stops the PC and screen from sleeping. Windows ties this to the calling
+/// thread, so call it from the UI thread, which lives as long as the app.
+pub fn set_keep_awake(on: bool) -> bool {
+    let flags = if on {
+        ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED
+    } else {
+        ES_CONTINUOUS
+    };
+    unsafe { SetThreadExecutionState(flags) != EXECUTION_STATE(0) }
 }
 
 // ============================================================================
@@ -781,7 +834,7 @@ pub fn sample_sys_gauges() -> SysGaugesState {
     }
 }
 
-/// Keep executable I/O and WM_GETICON timeouts off the UI and GlazeWM threads.
+/// Keep executable I/O and WM_GETICON timeouts off the UI and MotionWM threads.
 pub fn spawn_window_icons(sender: EventSender) -> std::sync::mpsc::Sender<(String, u64)> {
     let (tx, requests) = std::sync::mpsc::channel::<(String, u64)>();
     std::thread::Builder::new()
@@ -998,20 +1051,75 @@ pub fn perform_session_action(action: &str) {
 }
 
 pub fn open_windows_settings(uri: &str) {
-    let _ = std::process::Command::new("cmd")
-        .args(["/C", "start", "", uri])
-        .spawn();
+    let uri = HSTRING::from(uri);
+    // ShellExecute, unlike `cmd /C start`, flashes no console window, which
+    // would otherwise also show up in a screenshot. Activation can take a
+    // while, so it happens off the UI thread.
+    std::thread::spawn(move || unsafe {
+        let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        ShellExecuteW(None, w!("open"), &uri, PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
+        if com.is_ok() {
+            CoUninitialize();
+        }
+    });
 }
 
-/// Switches Windows power scheme (`0` = Power Saver, `1` = Balanced, `2` = High Performance).
-pub fn set_power_profile(mode: u8) {
-    let guid = match mode {
-        0 => "a1841308-3541-4fab-bc81-f71556f20b4a",
-        2 => "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c",
-        _ => "381b4222-f694-41f0-9685-ff5bb260df2e",
-    };
+/// The "Power mode" choices in Windows Settings, in the order of the battery
+/// popout: efficiency, balanced, performance.
+const POWER_MODES: [GUID; 3] = [
+    GUID::from_u128(0x961cc777_2547_4f9d_8174_7d86181b8a7a),
+    GUID::from_u128(0),
+    GUID::from_u128(0xded574b5_45a0_4f42_8737_46345c09c238),
+];
+
+/// `PowerGet/SetUserConfigured{AC,DC}PowerMode`.
+type PowerModeApi = unsafe extern "system" fn(*mut GUID) -> u32;
+
+/// Looked up at run time so Windows builds without these functions still start.
+fn power_mode_api(name: PCSTR) -> Option<PowerModeApi> {
+    unsafe {
+        let dll = LoadLibraryW(w!("powrprof.dll")).ok()?;
+        GetProcAddress(dll, name)
+            .map(|proc| std::mem::transmute::<unsafe extern "system" fn() -> isize, PowerModeApi>(proc))
+    }
+}
+
+/// The mode chosen for the current power source.
+fn read_power_mode(plugged_in: bool) -> Option<u8> {
+    let get = power_mode_api(if plugged_in {
+        s!("PowerGetUserConfiguredACPowerMode")
+    } else {
+        s!("PowerGetUserConfiguredDCPowerMode")
+    })?;
+    let mut mode = GUID::zeroed();
+    if unsafe { get(&mut mode) } != 0 {
+        return None;
+    }
+    POWER_MODES.iter().position(|known| *known == mode).map(|i| i as u8)
+}
+
+/// Sets the power mode for the current power source
+/// (`0` = efficiency, `1` = balanced, `2` = performance).
+pub fn set_power_profile(mode: u8, plugged_in: bool) {
+    let index = usize::from(mode).min(2);
+    let set = power_mode_api(if plugged_in {
+        s!("PowerSetUserConfiguredACPowerMode")
+    } else {
+        s!("PowerSetUserConfiguredDCPowerMode")
+    });
+    if let Some(set) = set {
+        let mut guid = POWER_MODES[index];
+        unsafe { set(&mut guid) };
+        return;
+    }
+    // Without power modes, fall back to the classic plans where they exist.
+    let plan = [
+        "a1841308-3541-4fab-bc81-f71556f20b4a",
+        "381b4222-f694-41f0-9685-ff5bb260df2e",
+        "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c",
+    ][index];
     let _ = std::process::Command::new("powercfg")
-        .args(["/setactive", guid])
+        .args(["/setactive", plan])
         .spawn();
 }
 
@@ -1157,7 +1265,7 @@ pub fn wmo_icon(code: u16) -> &'static str {
     }
 }
 
-fn winhttp_get(host: &str, path: &str, https: bool) -> Option<String> {
+pub(crate) fn winhttp_get(host: &str, path: &str, https: bool) -> Option<String> {
     unsafe {
         let ua = HSTRING::from("caelestia-win/0.1");
         let h_sess = WinHttpOpen(
@@ -1170,6 +1278,7 @@ fn winhttp_get(host: &str, path: &str, https: bool) -> Option<String> {
         if h_sess.is_null() {
             return None;
         }
+        let _ = WinHttpSetTimeouts(h_sess, 5_000, 5_000, 5_000, 10_000);
         let host_h = HSTRING::from(host);
         let port = if https { 443 } else { 80 };
         let h_conn = WinHttpConnect(h_sess, &host_h, port, 0);
@@ -1212,7 +1321,7 @@ fn winhttp_get(host: &str, path: &str, https: bool) -> Option<String> {
                     break;
                 }
                 out.extend_from_slice(&chunk[..read as usize]);
-                if out.len() > 256 * 1024 {
+                if out.len() > 1024 * 1024 {
                     break;
                 }
             }

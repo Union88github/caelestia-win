@@ -31,6 +31,8 @@ pub enum MediaCommand {
     PlayPause,
     Next,
     Prev,
+    /// Jump to this fraction of the track.
+    Seek(f32),
 }
 
 fn smtc_thread(tx: Sender<MediaCommand>, rx: Receiver<MediaCommand>) {
@@ -90,105 +92,142 @@ fn smtc_thread(tx: Sender<MediaCommand>, rx: Receiver<MediaCommand>) {
     let mut rate = 0.;
     let mut last_art_key = String::new();
     let mut cached_art: Option<SharedBitmap> = None;
+    let mut sent_art: Option<SharedBitmap> = None;
 
     loop {
         let cmd = match rx.recv_timeout(std::time::Duration::from_secs(5)) {
             Ok(cmd) => cmd,
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                worker::publish(Update::Alive);
+                worker::publish(Update::Alive, &mut sent_art);
                 continue;
             }
             Err(_) => return,
         };
-        match cmd {
-            MediaCommand::RebindSession => {
-                if let Some((previous, [media, playback, timeline])) = current_session.take() {
-                    if let Some(id) = media {
-                        let _ = previous.RemoveMediaPropertiesChanged(id);
+        // A track change raises several events at once. One read of the session
+        // answers all of them, and it covers the timeline too.
+        let (mut refresh, mut timeline) = (false, false);
+        for cmd in std::iter::once(cmd).chain(rx.try_iter()) {
+            match cmd {
+                MediaCommand::RebindSession => {
+                    if let Some((previous, [media, playback, timeline])) = current_session.take() {
+                        if let Some(id) = media {
+                            let _ = previous.RemoveMediaPropertiesChanged(id);
+                        }
+                        if let Some(id) = playback {
+                            let _ = previous.RemovePlaybackInfoChanged(id);
+                        }
+                        if let Some(id) = timeline {
+                            let _ = previous.RemoveTimelinePropertiesChanged(id);
+                        }
                     }
-                    if let Some(id) = playback {
-                        let _ = previous.RemovePlaybackInfoChanged(id);
-                    }
-                    if let Some(id) = timeline {
-                        let _ = previous.RemoveTimelinePropertiesChanged(id);
+                    rate = 0.;
+                    current_session = attach(&manager, &tx);
+                    refresh = true;
+                }
+                MediaCommand::PlayPause => {
+                    if let Some((ref s, _)) = current_session {
+                        if let Ok(op) = s.TryTogglePlayPauseAsync() {
+                            let _ = op.get();
+                        }
                     }
                 }
-                rate = 0.;
-                current_session = attach(&manager, &tx);
-                let _ = tx.send(MediaCommand::Refresh);
-            }
-            MediaCommand::PlayPause => {
-                if let Some((ref s, _)) = current_session {
-                    if let Ok(op) = s.TryTogglePlayPauseAsync() {
-                        let _ = op.get();
+                MediaCommand::Next => {
+                    if let Some((ref s, _)) = current_session {
+                        if let Ok(op) = s.TrySkipNextAsync() {
+                            let _ = op.get();
+                        }
                     }
                 }
-            }
-            MediaCommand::Next => {
-                if let Some((ref s, _)) = current_session {
-                    if let Ok(op) = s.TrySkipNextAsync() {
-                        let _ = op.get();
+                MediaCommand::Prev => {
+                    if let Some((ref s, _)) = current_session {
+                        if let Ok(op) = s.TrySkipPreviousAsync() {
+                            let _ = op.get();
+                        }
                     }
                 }
-            }
-            MediaCommand::Prev => {
-                if let Some((ref s, _)) = current_session {
-                    if let Ok(op) = s.TrySkipPreviousAsync() {
-                        let _ = op.get();
+                MediaCommand::Seek(fraction) => {
+                    // The player announces the new position itself. Reading it
+                    // back now could return the old one and jump the bar back,
+                    // unless the player rejects the seek or no session exists.
+                    let accepted = current_session
+                        .as_ref()
+                        .and_then(|(s, _)| seek(s, fraction))
+                        .is_some();
+                    if !accepted {
+                        timeline = true;
                     }
                 }
+                MediaCommand::Timeline => timeline = true,
+                MediaCommand::Refresh => refresh = true,
             }
-            MediaCommand::Timeline => {
-                worker::publish(Update::Timeline(current_session.as_ref().and_then(|(s, _)| read_timeline(s, rate))));
-            }
-            MediaCommand::Refresh => {
-                let state = if let Some((ref s, _)) = current_session {
-                    let app_id = s.SourceAppUserModelId().map(|h| h.to_string()).unwrap_or_default();
-                    let playback = s.GetPlaybackInfo();
-                    let playing = playback.as_ref().ok()
-                        .and_then(|pi| pi.PlaybackStatus().ok())
-                        .map(|st| st == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing)
-                        .unwrap_or(false);
-                    rate = if playing {
-                        playback.and_then(|pi| pi.PlaybackRate()).and_then(|v| v.Value()).unwrap_or(1.)
-                    } else {
-                        0.
-                    };
-                    if let Ok(prop_op) = s.TryGetMediaPropertiesAsync() {
-                        if let Ok(props) = prop_op.get() {
-                            let title = props.Title().map(|h| h.to_string()).unwrap_or_default();
-                            let artist = props.Artist().map(|h| h.to_string()).unwrap_or_default();
-                            let album = props.AlbumTitle().map(|h| h.to_string()).unwrap_or_default();
-                            let key = format!("{app_id}|{title}|{artist}|{album}");
-                            if key != last_art_key {
-                                last_art_key = key;
-                                cached_art = props.Thumbnail().ok().and_then(|thumb| decode_thumbnail(&thumb)).map(SharedBitmap::new);
-                            }
-                            MediaState {
-                                active: !title.is_empty() || !artist.is_empty(),
-                                playing,
-                                title,
-                                artist,
-                                album,
-                                app_id,
-                                timeline: read_timeline(s, rate),
-                                art_bgra: cached_art.clone(),
-                            }
-                        } else {
-                            MediaState::default()
+        }
+        if refresh {
+            let state = if let Some((ref s, _)) = current_session {
+                let app_id = s.SourceAppUserModelId().map(|h| h.to_string()).unwrap_or_default();
+                let playback = s.GetPlaybackInfo();
+                let can_seek = playback.as_ref().ok()
+                    .and_then(|pi| pi.Controls().ok())
+                    .and_then(|controls| controls.IsPlaybackPositionEnabled().ok())
+                    .unwrap_or(false);
+                let playing = playback.as_ref().ok()
+                    .and_then(|pi| pi.PlaybackStatus().ok())
+                    .map(|st| st == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing)
+                    .unwrap_or(false);
+                rate = if playing {
+                    playback.and_then(|pi| pi.PlaybackRate()).and_then(|v| v.Value()).unwrap_or(1.)
+                } else {
+                    0.
+                };
+                if let Ok(prop_op) = s.TryGetMediaPropertiesAsync() {
+                    if let Ok(props) = prop_op.get() {
+                        let title = props.Title().map(|h| h.to_string()).unwrap_or_default();
+                        let artist = props.Artist().map(|h| h.to_string()).unwrap_or_default();
+                        let album = props.AlbumTitle().map(|h| h.to_string()).unwrap_or_default();
+                        let key = format!("{app_id}|{title}|{artist}|{album}");
+                        if key != last_art_key {
+                            last_art_key = key;
+                            cached_art = props.Thumbnail().ok().and_then(|thumb| decode_thumbnail(&thumb)).map(SharedBitmap::new);
+                        }
+                        MediaState {
+                            active: !title.is_empty() || !artist.is_empty(),
+                            playing,
+                            title,
+                            artist,
+                            album,
+                            app_id,
+                            timeline: read_timeline(s, rate),
+                            can_seek,
+                            art_bgra: cached_art.clone(),
                         }
                     } else {
                         MediaState::default()
                     }
                 } else {
-                    last_art_key.clear();
-                    cached_art = None;
                     MediaState::default()
-                };
-                worker::publish(Update::Media(state));
-            }
+                }
+            } else {
+                last_art_key.clear();
+                cached_art = None;
+                MediaState::default()
+            };
+            worker::publish(Update::Media(state), &mut sent_art);
+        } else if timeline {
+            let timeline = current_session.as_ref().and_then(|(s, _)| read_timeline(s, rate));
+            worker::publish(Update::Timeline(timeline), &mut sent_art);
         }
     }
+}
+
+fn seek(session: &GlobalSystemMediaTransportControlsSession, fraction: f32) -> Option<()> {
+    let timeline = session.GetTimelineProperties().ok()?;
+    let start = timeline.StartTime().ok()?.Duration;
+    let length = timeline.EndTime().ok()?.Duration.checked_sub(start)?;
+    if length <= 0 {
+        return None;
+    }
+    let target = start.saturating_add((length as f64 * f64::from(fraction.clamp(0., 1.))) as i64);
+    let accepted = session.TryChangePlaybackPositionAsync(target).ok()?.get().ok()?;
+    accepted.then_some(())
 }
 
 fn read_timeline(session: &GlobalSystemMediaTransportControlsSession, rate: f64) -> Option<MediaTimeline> {

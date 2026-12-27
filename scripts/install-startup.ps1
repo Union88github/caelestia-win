@@ -52,7 +52,9 @@ try {
     $action = New-ScheduledTaskAction -Execute $exe -WorkingDirectory $workingDir
     $trigger = New-ScheduledTaskTrigger -AtLogOn -User $account.Name
     $principal = New-ScheduledTaskPrincipal -UserId $account.Name -LogonType Interactive -RunLevel Limited
-    $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew
+    # Tasks default to priority 7, which runs below normal. A desktop shell then
+    # stutters whenever the PC is busy; 4 is normal priority.
+    $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew -Priority 4
     $null = Register-ScheduledTask -TaskName $taskName -TaskPath '\' -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Description 'Start Caelestia Win when this user signs in.' -Force
 } catch {
     # Some Windows policies disallow creating tasks as a standard user.

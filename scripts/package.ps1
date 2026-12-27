@@ -11,7 +11,7 @@ try {
     $bin = New-Item -ItemType Directory -Path (Join-Path $stage.FullName 'caelestia-win')
     $scripts = New-Item -ItemType Directory -Path (Join-Path $bin.FullName 'scripts')
     Copy-Item -LiteralPath $exe.FullName -Destination (Join-Path $bin.FullName 'caelestia-shell.exe')
-    Copy-Item -LiteralPath 'scripts\install-startup.ps1','scripts\glazewm-snippet.yaml' -Destination $scripts.FullName
+    Copy-Item -LiteralPath 'scripts\install-startup.ps1' -Destination $scripts.FullName
     Copy-Item -LiteralPath 'LICENSE','THIRD_PARTY.md' -Destination $bin.FullName
     Copy-Item -LiteralPath 'licenses' -Destination $bin.FullName -Recurse
     $packages = cargo metadata --locked --format-version 1 --filter-platform x86_64-pc-windows-msvc

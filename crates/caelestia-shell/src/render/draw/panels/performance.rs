@@ -7,9 +7,10 @@ pub(in crate::render::draw) fn draw_performance(
     snap: &RenderSnapshot<'_>,
     bounds: RectF,
     scale: f32,
-    stroke: &ID2D1StrokeStyle,
+    cache: &RenderCache,
     usage: [f32; 3],
 ) -> Result<()> {
+    let stroke = cache.round_stroke(dc)?;
     let p = snap.palette;
     let ui = Panel::new(dc, fonts, p, bounds, scale);
     let (w, h) = (ui.width(), ui.height());
@@ -87,7 +88,7 @@ pub(in crate::render::draw) fn draw_performance(
             false,
         )?;
     }
-    network(&ui, section(hardware_end, network_end, "Network")?, g)?;
+    network(&ui, cache, section(hardware_end, network_end, "Network")?, g)?;
     if snap.battery.present {
         battery(&ui, section(network_end, w, "Battery")?, snap.battery)?;
     }
@@ -174,7 +175,7 @@ fn battery(ui: &Panel, b: RectF, batt: &BatteryState) -> Result<()> {
     Ok(())
 }
 
-fn network(ui: &Panel, b: RectF, g: &SysGaugesState) -> Result<()> {
+fn network(ui: &Panel, cache: &RenderCache, b: RectF, g: &SysGaugesState) -> Result<()> {
     let p = ui.p;
     let first = b.w * 0.54;
     for (offset, width, icon, label, value, accent) in [
@@ -216,11 +217,11 @@ fn network(ui: &Panel, b: RectF, g: &SysGaugesState) -> Result<()> {
         }
     }
     let peak = g.net_down_hist.iter().chain(&g.net_up_hist).copied().fold(1024., f32::max);
-    series(ui, ui.px(plot), &g.net_down_hist, peak, p.tertiary)?;
-    series(ui, ui.px(plot), &g.net_up_hist, peak, p.primary)
+    series(ui, cache, ui.px(plot), &g.net_down_hist, peak, p.tertiary)?;
+    series(ui, cache, ui.px(plot), &g.net_up_hist, peak, p.primary)
 }
 
-fn series(ui: &Panel, plot: RectF, values: &[f32], peak: f32, color: Rgba) -> Result<()> {
+fn series(ui: &Panel, cache: &RenderCache, plot: RectF, values: &[f32], peak: f32, color: Rgba) -> Result<()> {
     if values.len() < 2 {
         return Ok(());
     }
@@ -238,6 +239,7 @@ fn series(ui: &Panel, plot: RectF, values: &[f32], peak: f32, color: Rgba) -> Re
     let ink = brush(dc, color)?;
     let fill = gradient(
         dc,
+        cache,
         Vector2::new(plot.x, plot.y),
         Vector2::new(plot.x, plot.bottom()),
         color.with_alpha(0.36),

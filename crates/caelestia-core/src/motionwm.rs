@@ -1,10 +1,11 @@
-//! Pure GlazeWM 3.10.1 WebSocket JSON state reducer.
+//! Pure state reducer for MotionWM's bar server, which speaks the GlazeWM 3
+//! WebSocket JSON protocol (so GlazeWM itself also works).
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct GlazeWindow {
+pub struct MotionWmWindow {
     pub id: String,
     pub handle: u64,
     pub title: String,
@@ -15,7 +16,7 @@ pub struct GlazeWindow {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct GlazeWorkspace {
+pub struct MotionWmWorkspace {
     pub id: String,
     pub name: String,
     pub display_name: String,
@@ -27,25 +28,25 @@ pub struct GlazeWorkspace {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct GlazeMonitorState {
+pub struct MotionWmMonitorState {
     pub device_name: String,
     pub has_focus: bool,
-    pub workspaces: Vec<GlazeWorkspace>,
+    pub workspaces: Vec<MotionWmWorkspace>,
     pub active_workspace_name: String,
     pub active_workspace_idx: usize,
     pub has_fullscreen: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct GlazeState {
+pub struct MotionWmState {
     pub connected: bool,
-    pub monitors: HashMap<String, GlazeMonitorState>,
-    pub focused_window: Option<GlazeWindow>,
+    pub monitors: HashMap<String, MotionWmMonitorState>,
+    pub focused_window: Option<MotionWmWindow>,
     pub tiling_direction: String,
 }
 
-impl GlazeState {
-    /// Reduces a GlazeWM 3.10.1 `query monitors` response JSON into `GlazeState`.
+impl MotionWmState {
+    /// Reduces a `query monitors` response JSON into `MotionWmState`.
     pub fn apply_monitors_query(&mut self, json: &str) -> bool {
         let Ok(v) = serde_json::from_str::<serde_json::Value>(json) else {
             return false;
@@ -55,7 +56,7 @@ impl GlazeState {
         };
 
         let mut next_monitors = HashMap::new();
-        let mut focused_win: Option<GlazeWindow> = None;
+        let mut focused_win: Option<MotionWmWindow> = None;
 
         for m in monitors {
             let dev = m["deviceName"].as_str().unwrap_or("").to_string();
@@ -101,7 +102,7 @@ impl GlazeState {
                         active_ws_name = name.clone();
                         active_ws_idx = idx;
                     }
-                    workspaces.push(GlazeWorkspace {
+                    workspaces.push(MotionWmWorkspace {
                         id,
                         name,
                         display_name,
@@ -125,7 +126,7 @@ impl GlazeState {
 
             next_monitors.insert(
                 dev.clone(),
-                GlazeMonitorState {
+                MotionWmMonitorState {
                     device_name: dev,
                     has_focus: mon_focus,
                     workspaces,
@@ -159,7 +160,7 @@ impl GlazeState {
     }
 }
 
-fn collect_windows(node: &serde_json::Value, out: &mut Vec<GlazeWindow>) {
+fn collect_windows(node: &serde_json::Value, out: &mut Vec<MotionWmWindow>) {
     if let Some(children) = node["children"].as_array() {
         for ch in children {
             match ch["type"].as_str() {
@@ -171,9 +172,9 @@ fn collect_windows(node: &serde_json::Value, out: &mut Vec<GlazeWindow>) {
     }
 }
 
-fn parse_window(w: &serde_json::Value) -> GlazeWindow {
+fn parse_window(w: &serde_json::Value) -> MotionWmWindow {
     let state_type = w["state"]["type"].as_str().unwrap_or("");
-    GlazeWindow {
+    MotionWmWindow {
         id: w["id"].as_str().unwrap_or("").to_string(),
         handle: w["handle"].as_u64().unwrap_or(0),
         title: w["title"].as_str().unwrap_or("").to_string(),
@@ -217,7 +218,7 @@ mod tests {
 
     #[test]
     fn hidden_fullscreen_window_does_not_hide_the_active_workspace() {
-        let mut state = GlazeState::default();
+        let mut state = MotionWmState::default();
         for (visibility, expected) in [(Some(false), false), (Some(true), true), (None, true)] {
             let mut window = serde_json::json!({"type":"window", "state":{"type":"fullscreen"}});
             if let Some(visible) = visibility {
@@ -240,7 +241,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_real_glazewm_3_10_monitors_payload() {
+    fn parses_a_monitors_payload() {
         let sample = r#"{
           "messageType": "client_response",
           "data": {
@@ -284,7 +285,7 @@ mod tests {
             ]
           }
         }"#;
-        let mut st = GlazeState::default();
+        let mut st = MotionWmState::default();
         assert!(st.apply_monitors_query(sample));
         assert!(st.connected);
         let d1 = &st.monitors["\\\\.\\DISPLAY1"];
