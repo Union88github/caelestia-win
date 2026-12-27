@@ -147,9 +147,14 @@ fn smtc_thread(tx: Sender<MediaCommand>, rx: Receiver<MediaCommand>) {
                 }
                 MediaCommand::Seek(fraction) => {
                     // The player announces the new position itself. Reading it
-                    // back now could return the old one and jump the bar back.
-                    if let Some((ref s, _)) = current_session {
-                        seek(s, fraction);
+                    // back now could return the old one and jump the bar back,
+                    // unless the player rejects the seek or no session exists.
+                    let accepted = current_session
+                        .as_ref()
+                        .and_then(|(s, _)| seek(s, fraction))
+                        .is_some();
+                    if !accepted {
+                        timeline = true;
                     }
                 }
                 MediaCommand::Timeline => timeline = true,
@@ -221,8 +226,8 @@ fn seek(session: &GlobalSystemMediaTransportControlsSession, fraction: f32) -> O
         return None;
     }
     let target = start.saturating_add((length as f64 * f64::from(fraction.clamp(0., 1.))) as i64);
-    session.TryChangePlaybackPositionAsync(target).ok()?.get().ok()?;
-    Some(())
+    let accepted = session.TryChangePlaybackPositionAsync(target).ok()?.get().ok()?;
+    accepted.then_some(())
 }
 
 fn read_timeline(session: &GlobalSystemMediaTransportControlsSession, rate: f64) -> Option<MediaTimeline> {

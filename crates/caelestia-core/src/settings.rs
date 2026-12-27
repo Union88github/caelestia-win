@@ -222,18 +222,134 @@ fn toml_value(value: &Value) -> Option<toml_edit::Value> {
     })
 }
 
-/// Keeps the trailing comment and the one-per-line layout of the old value.
+/// Keeps the trailing comment, element comments, and one-per-line layout of the old value.
 fn keep_style(old: &toml_edit::Value, new: &mut toml_edit::Value) {
     if let (Some(old), Some(new)) = (old.as_array(), new.as_array_mut()) {
-        if old.to_string().contains('\n') {
-            for item in new.iter_mut() {
-                item.decor_mut().set_prefix("\n    ");
-            }
-            new.set_trailing_comma(true);
-            new.set_trailing("\n");
-        }
+        keep_array_style(old, new);
     }
     *new.decor_mut() = old.decor().clone();
+}
+
+fn same_scalar(a: &toml_edit::Value, b: &toml_edit::Value) -> bool {
+    match (a, b) {
+        (toml_edit::Value::String(a), toml_edit::Value::String(b)) => a.value() == b.value(),
+        (toml_edit::Value::Integer(a), toml_edit::Value::Integer(b)) => a.value() == b.value(),
+        (toml_edit::Value::Float(a), toml_edit::Value::Float(b)) => a.value().to_bits() == b.value().to_bits(),
+        (toml_edit::Value::Boolean(a), toml_edit::Value::Boolean(b)) => a.value() == b.value(),
+        _ => false,
+    }
+}
+
+/// Splits an inter-element prefix into the end-of-line comment belonging to the
+/// preceding item (before the first newline) and the leading whitespace/comments
+/// belonging to the current item (from the first newline onward).
+fn split_eol_and_leading(text: &str) -> (&str, &str) {
+    match text.find('\n') {
+        Some(idx) => (&text[..idx], &text[idx..]),
+        None => ("", text),
+    }
+}
+
+fn keep_array_style(old: &toml_edit::Array, new: &mut toml_edit::Array) {
+    let multiline = old.to_string().contains('\n');
+    let old_items: Vec<&toml_edit::Value> = old.iter().collect();
+    let old_trailing = old.trailing().as_str().unwrap_or("");
+    let (last_eol, closing_trailer) = if multiline {
+        let (eol, rest) = split_eol_and_leading(old_trailing);
+        (if old.trailing_comma() { eol } else { "" }, if rest.is_empty() { "\n" } else { rest })
+    } else {
+        ("", old_trailing)
+    };
+
+    // Extract each old element's own leading prefix, pre-comma suffix, and post-comma EOL text.
+    let mut old_parts: Vec<(&str, &str, &str)> = Vec::with_capacity(old_items.len());
+    for i in 0..old_items.len() {
+        let raw_prefix = old_items[i].decor().prefix().and_then(|r| r.as_str()).unwrap_or("");
+        let leading = if i == 0 || !multiline {
+            raw_prefix
+        } else {
+            split_eol_and_leading(raw_prefix).1
+        };
+        let suffix = old_items[i].decor().suffix().and_then(|r| r.as_str()).unwrap_or("");
+        let post_comma_eol = if !multiline {
+            ""
+        } else if i + 1 < old_items.len() {
+            let next_raw = old_items[i + 1].decor().prefix().and_then(|r| r.as_str()).unwrap_or("");
+            split_eol_and_leading(next_raw).0
+        } else {
+            last_eol
+        };
+        old_parts.push((leading, suffix, post_comma_eol));
+    }
+
+    // Default indentation for newly inserted items in a multiline array.
+    let default_indent = if multiline {
+        old_parts
+            .iter()
+            .filter_map(|(lead, _, _)| lead.rfind('\n').map(|pos| &lead[pos..]))
+            .find(|s| s.len() > 1)
+            .unwrap_or("\n    ")
+    } else {
+        " "
+    };
+
+    let mut used = vec![false; old_items.len()];
+    let mut matched: Vec<Option<usize>> = Vec::with_capacity(new.len());
+    for item in new.iter() {
+        let found = old_items
+            .iter()
+            .enumerate()
+            .find(|(idx, old_item)| !used[*idx] && same_scalar(old_item, item))
+            .map(|(idx, _)| idx);
+        if let Some(idx) = found {
+            used[idx] = true;
+        }
+        matched.push(found);
+    }
+
+    let mut prev_eol = "";
+    for (pos, (item, old_idx)) in new.iter_mut().zip(matched).enumerate() {
+        match old_idx {
+            Some(idx) => {
+                let (leading, suffix, post_eol) = old_parts[idx];
+                let own_leading = if !multiline && pos == 0 {
+                    leading.trim_start_matches(' ')
+                } else if !multiline && pos > 0 && leading.is_empty() {
+                    " "
+                } else if multiline && leading.is_empty() {
+                    default_indent
+                } else {
+                    leading
+                };
+                item.decor_mut().set_prefix(format!("{prev_eol}{own_leading}"));
+                item.decor_mut().set_suffix(suffix);
+                prev_eol = post_eol;
+            }
+            None => {
+                let own_leading = if multiline {
+                    default_indent
+                } else if pos == 0 {
+                    ""
+                } else {
+                    " "
+                };
+                item.decor_mut().set_prefix(format!("{prev_eol}{own_leading}"));
+                item.decor_mut().set_suffix("");
+                prev_eol = "";
+            }
+        }
+    }
+
+    if new.is_empty() {
+        new.set_trailing_comma(false);
+        new.set_trailing("");
+    } else if multiline {
+        new.set_trailing_comma(true);
+        new.set_trailing(format!("{prev_eol}{closing_trailer}"));
+    } else {
+        new.set_trailing_comma(old.trailing_comma());
+        new.set_trailing(closing_trailer);
+    }
 }
 
 #[cfg(test)]
@@ -271,6 +387,59 @@ mod tests {
         assert!(out.contains("[media]\nlyrics = false\n"), "{out}");
         let parsed = ShellConfig::parse_str(&out).unwrap();
         assert_eq!(parsed, cfg);
+    }
+
+    #[test]
+    fn writing_preserves_array_element_comments_without_leaking_to_new_items() {
+        let text = "\
+[bar]
+modules = [
+    \"logo\", # keep left
+    # main time display
+    \"clock\", # time
+]
+";
+        let mut cfg = ShellConfig::parse_str(text).unwrap();
+        let fields = [Setting::Module("tray", true).apply(&mut cfg)];
+        let out = write_fields(text, false, &cfg, &fields).unwrap();
+        assert_eq!(
+            out,
+            "\
+[bar]
+modules = [
+    \"logo\", # keep left
+    \"tray\",
+    # main time display
+    \"clock\", # time
+]
+"
+        );
+        assert_eq!(ShellConfig::parse_str(&out).unwrap(), cfg);
+
+        // Removing logo drops its comment while keeping clock's leading and trailing comments.
+        let fields = [Setting::Module("logo", false).apply(&mut cfg)];
+        let out2 = write_fields(&out, false, &cfg, &fields).unwrap();
+        assert_eq!(
+            out2,
+            "\
+[bar]
+modules = [
+    \"tray\",
+    # main time display
+    \"clock\", # time
+]
+"
+        );
+        assert_eq!(ShellConfig::parse_str(&out2).unwrap(), cfg);
+
+        // Pre-comma comments (element suffix) also stay attached only to their own element.
+        let inline_text = "[bar]\nmodules = [\n    \"logo\" # inline\n    ,\n    \"clock\",\n]\n";
+        let mut cfg3 = ShellConfig::parse_str(inline_text).unwrap();
+        let fields3 = [Setting::Module("tray", true).apply(&mut cfg3)];
+        let out3 = write_fields(inline_text, false, &cfg3, &fields3).unwrap();
+        assert!(out3.contains("\"logo\" # inline"), "{out3}");
+        assert!(!out3.contains("\"tray\" # inline"), "{out3}");
+        assert_eq!(ShellConfig::parse_str(&out3).unwrap(), cfg3);
     }
 
     #[test]

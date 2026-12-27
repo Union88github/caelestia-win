@@ -282,11 +282,11 @@ pub enum PopoutKind {
 
 #[derive(Clone, Debug)]
 pub enum ShellEvent {
-    /// Lyrics for a track, or `None` when there are none.
-    Lyrics { key: TrackKey, lyrics: Option<Lyrics> },
+    /// Lyrics for a track, or `None` when there are none (`failed` is true on transient/parse error).
+    Lyrics { key: TrackKey, lyrics: Option<Lyrics>, failed: bool },
     Devices(DeviceUpdate),
     PaletteUpdated { generation: u64, palette: M3DarkPalette, wall_luminance: f32 },
-    ConfigReloaded(Box<ShellConfig>),
+    ConfigReloaded { config: Box<ShellConfig>, save_revision: u64 },
     MotionWmUpdated(MotionWmState),
     AudioUpdated { state: AudioState, show_osd: Option<OsdKind> },
     BrightnessUpdated { percent: f32, show_osd: bool },

@@ -3,15 +3,39 @@
 
 use std::collections::VecDeque;
 use std::fmt::Write as _;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread;
 
-use caelestia_core::lyrics::{Lyrics, best_match};
+use caelestia_core::lyrics::{Lyrics, parse_best_match};
 pub use caelestia_core::lyrics::TrackKey;
 
 const LRCLIB_HOST: &str = "lrclib.net";
 const CACHE_CAPACITY: usize = 64;
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct CacheKey {
+    title: String,
+    artist: String,
+    album: String,
+    duration_secs: Option<u32>,
+}
+
+impl CacheKey {
+    fn from_request(req: &LyricsRequest) -> Self {
+        Self {
+            title: req.key.title.trim().to_string(),
+            artist: req.key.artist.trim().to_string(),
+            album: req.album.trim().to_string(),
+            duration_secs: normalize_duration_secs(req.duration),
+        }
+    }
+}
+
+pub fn normalize_duration_secs(duration: f64) -> Option<u32> {
+    (duration.is_finite() && duration > 0.0)
+        .then(|| duration.round().min(u32::MAX as f64) as u32)
+}
 
 struct LyricsRequest {
     seq: u64,
@@ -24,12 +48,25 @@ struct LyricsRequest {
 pub struct LyricsController {
     tx: mpsc::Sender<LyricsRequest>,
     latest_seq: Arc<AtomicU64>,
+    enabled: Arc<AtomicBool>,
 }
 
 impl LyricsController {
+    /// Enables or disables lyrics lookups. Disabling cancels queued and in-flight
+    /// follow-up requests so no further network calls start after opt-out.
+    pub fn set_enabled(&self, enabled: bool) {
+        let was_enabled = self.enabled.swap(enabled, Ordering::AcqRel);
+        if was_enabled && !enabled {
+            self.latest_seq.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
     /// Latest request wins (skip stale queued ones). Cache results in memory,
     /// including "nothing found" (small bounded cache). Never writes to disk.
     pub fn request(&self, key: TrackKey, album: String, duration: f64) {
+        if !self.enabled.load(Ordering::Acquire) {
+            return;
+        }
         let seq = self.latest_seq.fetch_add(1, Ordering::AcqRel) + 1;
         let _ = self.tx.send(LyricsRequest {
             seq,
@@ -40,25 +77,34 @@ impl LyricsController {
     }
 }
 
-/// `deliver` runs on the worker thread with the result for a requested track.
+/// `deliver` runs on the worker thread with `(key, lyrics, failed)` for a requested track.
 pub fn spawn_lyrics_service(
-    deliver: impl Fn(TrackKey, Option<Lyrics>) + Send + 'static,
+    enabled: bool,
+    deliver: impl Fn(TrackKey, Option<Lyrics>, bool) + Send + 'static,
 ) -> LyricsController {
     spawn_lyrics_worker(
         CACHE_CAPACITY,
+        enabled,
         |path| super::system::winhttp_get(LRCLIB_HOST, path, true),
         deliver,
     )
 }
 
-fn spawn_lyrics_worker<F, D>(cache_capacity: usize, fetcher: F, deliver: D) -> LyricsController
+fn spawn_lyrics_worker<F, D>(
+    cache_capacity: usize,
+    enabled: bool,
+    fetcher: F,
+    deliver: D,
+) -> LyricsController
 where
     F: Fn(&str) -> Option<String> + Send + 'static,
-    D: Fn(TrackKey, Option<Lyrics>) + Send + 'static,
+    D: Fn(TrackKey, Option<Lyrics>, bool) + Send + 'static,
 {
     let (tx, rx) = mpsc::channel::<LyricsRequest>();
     let latest_seq = Arc::new(AtomicU64::new(0));
+    let enabled_flag = Arc::new(AtomicBool::new(enabled));
     let worker_seq = latest_seq.clone();
+    let worker_enabled = enabled_flag.clone();
 
     let _ = thread::Builder::new().name("lrclib-lyrics".into()).spawn(move || {
         let mut cache = LruCache::new(cache_capacity);
@@ -68,31 +114,35 @@ where
                     req = newer;
                 }
             }
-            if req.seq != worker_seq.load(Ordering::Acquire) {
+            let is_current = || {
+                req.seq == worker_seq.load(Ordering::Acquire)
+                    && worker_enabled.load(Ordering::Acquire)
+            };
+            if !is_current() {
                 continue;
             }
             if req.key.title.trim().is_empty() {
-                deliver(req.key, None);
+                deliver(req.key, None, false);
                 continue;
             }
-            if let Some(cached) = cache.get(&req.key) {
-                if req.seq == worker_seq.load(Ordering::Acquire) {
-                    deliver(req.key, cached);
+            let cache_key = CacheKey::from_request(&req);
+            if let Some(cached) = cache.get(&cache_key) {
+                if is_current() {
+                    deliver(req.key, cached, false);
                 }
                 continue;
             }
 
-            let is_current = || req.seq == worker_seq.load(Ordering::Acquire);
             match fetch_with_retry(&req, &fetcher, is_current) {
                 FetchOutcome::Resolved(lyrics) => {
-                    cache.insert(req.key.clone(), lyrics.clone());
-                    if req.seq == worker_seq.load(Ordering::Acquire) {
-                        deliver(req.key, lyrics);
+                    cache.insert(cache_key, lyrics.clone());
+                    if is_current() {
+                        deliver(req.key, lyrics, false);
                     }
                 }
-                FetchOutcome::NetworkError => {
-                    if req.seq == worker_seq.load(Ordering::Acquire) {
-                        deliver(req.key, None);
+                FetchOutcome::Failed => {
+                    if is_current() {
+                        deliver(req.key, None, true);
                     }
                 }
                 FetchOutcome::Superseded => {}
@@ -100,12 +150,12 @@ where
         }
     });
 
-    LyricsController { tx, latest_seq }
+    LyricsController { tx, latest_seq, enabled: enabled_flag }
 }
 
 enum FetchOutcome {
     Resolved(Option<Lyrics>),
-    NetworkError,
+    Failed,
     Superseded,
 }
 
@@ -114,17 +164,22 @@ fn fetch_with_retry(
     fetcher: &impl Fn(&str) -> Option<String>,
     is_current: impl Fn() -> bool,
 ) -> FetchOutcome {
+    if !is_current() {
+        return FetchOutcome::Superseded;
+    }
     let title = req.key.title.trim();
     let artist = req.key.artist.trim();
     let album = req.album.trim();
 
     let first_path = build_search_path(title, artist, album);
     let Some(body) = fetcher(&first_path) else {
-        return FetchOutcome::NetworkError;
+        return FetchOutcome::Failed;
     };
-    if let Some(lyrics) = best_match(&body, req.duration) {
-        return FetchOutcome::Resolved(Some(lyrics));
-    }
+    let first_valid = match parse_best_match(&body, req.duration) {
+        Ok(Some(lyrics)) => return FetchOutcome::Resolved(Some(lyrics)),
+        Ok(None) => true,
+        Err(_) => false,
+    };
 
     if !is_current() {
         return FetchOutcome::Superseded;
@@ -136,17 +191,28 @@ fn fetch_with_retry(
         retry_path = build_query_path(&clean_title, &clean_artist);
     }
     if retry_path == first_path {
-        return FetchOutcome::Resolved(None);
+        return if first_valid {
+            FetchOutcome::Resolved(None)
+        } else {
+            FetchOutcome::Failed
+        };
     }
 
+    if !is_current() {
+        return FetchOutcome::Superseded;
+    }
     let Some(retry_body) = fetcher(&retry_path) else {
-        return FetchOutcome::NetworkError;
+        return FetchOutcome::Failed;
     };
-    FetchOutcome::Resolved(best_match(&retry_body, req.duration))
+    match parse_best_match(&retry_body, req.duration) {
+        Ok(Some(lyrics)) => FetchOutcome::Resolved(Some(lyrics)),
+        Ok(None) if first_valid => FetchOutcome::Resolved(None),
+        Ok(None) | Err(_) => FetchOutcome::Failed,
+    }
 }
 
 struct LruCache {
-    entries: VecDeque<(TrackKey, Option<Lyrics>)>,
+    entries: VecDeque<(CacheKey, Option<Lyrics>)>,
     capacity: usize,
 }
 
@@ -158,7 +224,7 @@ impl LruCache {
         }
     }
 
-    fn get(&mut self, key: &TrackKey) -> Option<Option<Lyrics>> {
+    fn get(&mut self, key: &CacheKey) -> Option<Option<Lyrics>> {
         let pos = self.entries.iter().position(|(k, _)| k == key)?;
         let entry = self.entries.remove(pos)?;
         let val = entry.1.clone();
@@ -166,7 +232,7 @@ impl LruCache {
         Some(val)
     }
 
-    fn insert(&mut self, key: TrackKey, value: Option<Lyrics>) {
+    fn insert(&mut self, key: CacheKey, value: Option<Lyrics>) {
         if let Some(pos) = self.entries.iter().position(|(k, _)| k == &key) {
             self.entries.remove(pos);
         } else if self.entries.len() >= self.capacity {
@@ -576,6 +642,7 @@ mod tests {
         let gate_f = gate.clone();
         let ctl = spawn_lyrics_worker(
             2,
+            true,
             move |path| {
                 calls_f.lock().unwrap().push(path.to_string());
                 if path.contains("Slow") {
@@ -588,8 +655,8 @@ mod tests {
                 }
                 Some(r#"[{"duration":120,"syncedLyrics":"[00:02.00]Fast"}]"#.into())
             },
-            move |key, lyrics| {
-                let _ = done_tx.send((key, lyrics));
+            move |key, lyrics, failed| {
+                let _ = done_tx.send((key, lyrics, failed));
             },
         );
 
@@ -600,9 +667,10 @@ mod tests {
         ctl.request(TrackKey { title: "Latest".into(), artist: "C".into() }, String::new(), 120.0);
         gate.wait();
 
-        let (key, lyrics) = done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let (key, lyrics, failed) = done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
         assert_eq!(key.title, "Latest");
         assert!(lyrics.is_some());
+        assert!(!failed);
         assert!(done_rx.try_recv().is_err());
 
         // Skipped must never have been fetched.
@@ -614,20 +682,23 @@ mod tests {
         // Requesting Latest again hits the cache without a new HTTP call.
         let before = calls.lock().unwrap().len();
         ctl.request(TrackKey { title: "Latest".into(), artist: "C".into() }, String::new(), 120.0);
-        let (key2, lyrics2) = done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let (key2, lyrics2, failed2) = done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
         assert_eq!(key2.title, "Latest");
         assert!(lyrics2.is_some());
+        assert!(!failed2);
         assert_eq!(calls.lock().unwrap().len(), before);
 
         // "Nothing found" is cached too (with a single retry at most).
         ctl.request(TrackKey { title: "Missing".into(), artist: "".into() }, String::new(), 100.0);
-        let (key3, lyrics3) = done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let (key3, lyrics3, failed3) = done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
         assert_eq!(key3.title, "Missing");
         assert!(lyrics3.is_none());
+        assert!(!failed3);
         let after_miss = calls.lock().unwrap().len();
         ctl.request(TrackKey { title: "Missing".into(), artist: "".into() }, String::new(), 100.0);
-        let (_, lyrics4) = done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let (_, lyrics4, failed4) = done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
         assert!(lyrics4.is_none());
+        assert!(!failed4);
         assert_eq!(calls.lock().unwrap().len(), after_miss);
     }
 
@@ -639,6 +710,7 @@ mod tests {
 
         let ctl = spawn_lyrics_worker(
             8,
+            true,
             move |path| {
                 calls_f.lock().unwrap().push(path.to_string());
                 if path == "/api/search?track_name=Clean%20Title&artist_name=Real%20Artist" {
@@ -647,8 +719,8 @@ mod tests {
                     Some("[]".into())
                 }
             },
-            move |key, lyrics| {
-                let _ = done_tx.send((key, lyrics));
+            move |key, lyrics, failed| {
+                let _ = done_tx.send((key, lyrics, failed));
             },
         );
 
@@ -661,7 +733,8 @@ mod tests {
             180.0,
         );
 
-        let (_, lyrics) = done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let (_, lyrics, failed) = done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(!failed);
         let lyrics = lyrics.expect("retry should succeed");
         assert!(lyrics.synced);
         assert_eq!(lyrics.lines[0].text, "Found on retry");
@@ -669,11 +742,114 @@ mod tests {
     }
 
     #[test]
+    fn disabling_lyrics_cancels_queued_work_and_fallback_retry() {
+        let calls = Arc::new(Mutex::new(Vec::<String>::new()));
+        let gate = Arc::new(Barrier::new(2));
+        let (done_tx, done_rx) = mpsc::channel();
+        let calls_f = calls.clone();
+        let gate_f = gate.clone();
+
+        let ctl = spawn_lyrics_worker(
+            8,
+            true,
+            move |path| {
+                calls_f.lock().unwrap().push(path.to_string());
+                if path.contains("First") {
+                    gate_f.wait();
+                    gate_f.wait();
+                    // Empty response would normally trigger a fallback retry without album.
+                    return Some("[]".into());
+                }
+                Some(r#"[{"duration":180,"syncedLyrics":"[00:01.00]Should not run"}]"#.into())
+            },
+            move |key, lyrics, failed| {
+                let _ = done_tx.send((key, lyrics, failed));
+            },
+        );
+
+        ctl.request(
+            TrackKey { title: "First".into(), artist: "Artist".into() },
+            "Album".into(),
+            180.0,
+        );
+        gate.wait();
+        // Queue another track, then disable lyrics before the first call finishes.
+        ctl.request(
+            TrackKey { title: "Second".into(), artist: "Artist".into() },
+            String::new(),
+            180.0,
+        );
+        ctl.set_enabled(false);
+        gate.wait();
+
+        // Give the worker a moment to drain; neither fallback nor Second may run or deliver.
+        assert!(done_rx.recv_timeout(Duration::from_millis(120)).is_err());
+        let log = calls.lock().unwrap().clone();
+        assert_eq!(log.len(), 1, "unexpected extra requests after opt-out: {log:?}");
+    }
+
+    #[test]
+    fn cache_key_includes_album_and_duration_and_does_not_cache_parse_errors() {
+        let calls = Arc::new(Mutex::new(Vec::<String>::new()));
+        let fail_parse = Arc::new(AtomicBool::new(true));
+        let (done_tx, done_rx) = mpsc::channel();
+        let calls_f = calls.clone();
+        let fail_f = fail_parse.clone();
+
+        let ctl = spawn_lyrics_worker(
+            8,
+            true,
+            move |path| {
+                calls_f.lock().unwrap().push(path.to_string());
+                if path.contains("Flaky") {
+                    if fail_f.load(Ordering::Acquire) {
+                        return Some("<html>502 Bad Gateway</html>".into());
+                    }
+                    return Some(r#"[{"duration":180,"syncedLyrics":"[00:01.00]Recovered"}]"#.into());
+                }
+                if path.contains("Live%20Album") {
+                    Some(r#"[{"duration":260,"syncedLyrics":"[00:01.00]Live version"}]"#.into())
+                } else {
+                    Some(r#"[{"duration":200,"syncedLyrics":"[00:01.00]Studio version"}]"#.into())
+                }
+            },
+            move |key, lyrics, failed| {
+                let _ = done_tx.send((key, lyrics, failed));
+            },
+        );
+
+        // Same title and artist, different album and duration -> must not collide in cache.
+        let track = TrackKey { title: "Echo".into(), artist: "Band".into() };
+        ctl.request(track.clone(), "Studio Album".into(), 200.0);
+        let (_, l1, f1) = done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(!f1);
+        assert_eq!(l1.unwrap().lines[0].text, "Studio version");
+
+        ctl.request(track.clone(), "Live Album".into(), 260.0);
+        let (_, l2, f2) = done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(!f2);
+        assert_eq!(l2.unwrap().lines[0].text, "Live version");
+
+        // Parse failure must report `failed = true` and must NOT be cached as a miss.
+        let flaky = TrackKey { title: "Flaky".into(), artist: "".into() };
+        ctl.request(flaky.clone(), String::new(), 180.0);
+        let (_, l3, f3) = done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(f3);
+        assert!(l3.is_none());
+
+        fail_parse.store(false, Ordering::Release);
+        ctl.request(flaky, String::new(), 180.0);
+        let (_, l4, f4) = done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(!f4);
+        assert_eq!(l4.unwrap().lines[0].text, "Recovered");
+    }
+
+    #[test]
     fn lru_cache_evicts_least_recently_used_entry() {
         let mut cache = LruCache::new(2);
-        let k1 = TrackKey { title: "1".into(), artist: "A".into() };
-        let k2 = TrackKey { title: "2".into(), artist: "A".into() };
-        let k3 = TrackKey { title: "3".into(), artist: "A".into() };
+        let k1 = CacheKey { title: "1".into(), artist: "A".into(), album: String::new(), duration_secs: None };
+        let k2 = CacheKey { title: "2".into(), artist: "A".into(), album: String::new(), duration_secs: None };
+        let k3 = CacheKey { title: "3".into(), artist: "A".into(), album: String::new(), duration_secs: None };
 
         cache.insert(k1.clone(), None);
         cache.insert(k2.clone(), None);
@@ -688,8 +864,8 @@ mod tests {
     #[ignore = "hits live lrclib.net API"]
     fn live_lrclib_famous_song_returns_synced_lyrics() {
         let (tx, rx) = mpsc::channel();
-        let ctl = spawn_lyrics_service(move |key, lyrics| {
-            let _ = tx.send((key, lyrics));
+        let ctl = spawn_lyrics_service(true, move |key, lyrics, failed| {
+            let _ = tx.send((key, lyrics, failed));
         });
         ctl.request(
             TrackKey {
@@ -699,7 +875,8 @@ mod tests {
             "A Night at the Opera".into(),
             354.0,
         );
-        let (key, lyrics) = rx.recv_timeout(Duration::from_secs(15)).expect("worker response");
+        let (key, lyrics, failed) = rx.recv_timeout(Duration::from_secs(15)).expect("worker response");
+        assert!(!failed);
         assert_eq!(key.title, "Bohemian Rhapsody");
         let lyrics = lyrics.expect("expected lyrics from LRCLIB");
         assert!(lyrics.synced, "expected synced lyrics");

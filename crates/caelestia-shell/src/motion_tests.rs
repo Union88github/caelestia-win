@@ -289,7 +289,7 @@ fn visible_motion() -> Result<()> {
                     h.dash_anim.set_target(0., 0.22, AnimCurve::Standard);
                 }
                 "session" | "osd" | "toast" | "notifications" if step == 0 => {
-                    h.layout_notifications(&notices);
+                    h.layout_notifications(&notices, &config);
                     h.right_mode = match scene {
                         "osd" => RightPanelMode::Osd(OsdKind::Volume),
                         "notifications" => RightPanelMode::Notifications,

@@ -344,18 +344,21 @@ fn audio_thread(sender: EventSender, cmd_tx: Sender<AudioCommand>, rx: Receiver<
     let mut mic_ep = bind(eCapture, &mic_cb);
 
     let read_initial = |r: &Option<IAudioEndpointVolume>, m: &Option<IAudioEndpointVolume>| {
-        let mut g = shared.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(ep) = r {
-            g.volume = unsafe { ep.GetMasterVolumeLevelScalar().unwrap_or(0.5) };
-            g.muted = unsafe { ep.GetMute().map(|b| b.as_bool()).unwrap_or(false) };
-            g.device_name = "Speakers".into();
-        }
-        if let Some(ep) = m {
-            g.mic_volume = unsafe { ep.GetMasterVolumeLevelScalar().unwrap_or(0.8) };
-            g.mic_muted = unsafe { ep.GetMute().map(|b| b.as_bool()).unwrap_or(false) };
-        }
-        g.outputs = list_outputs(&enumerator);
-        sender.send(ShellEvent::AudioUpdated { state: g.clone(), show_osd: None });
+        let state = {
+            let mut g = shared.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(ep) = r {
+                g.volume = unsafe { ep.GetMasterVolumeLevelScalar().unwrap_or(0.5) };
+                g.muted = unsafe { ep.GetMute().map(|b| b.as_bool()).unwrap_or(false) };
+                g.device_name = "Speakers".into();
+            }
+            if let Some(ep) = m {
+                g.mic_volume = unsafe { ep.GetMasterVolumeLevelScalar().unwrap_or(0.8) };
+                g.mic_muted = unsafe { ep.GetMute().map(|b| b.as_bool()).unwrap_or(false) };
+            }
+            g.outputs = list_outputs(&enumerator);
+            g.clone()
+        };
+        sender.send_blocking(ShellEvent::AudioUpdated { state, show_osd: None });
     };
 
     read_initial(&render_ep, &mic_ep);
@@ -400,10 +403,17 @@ fn audio_thread(sender: EventSender, cmd_tx: Sender<AudioCommand>, rx: Receiver<
             }
             AudioCommand::RefreshOutputs => {
                 let outputs = list_outputs(&enumerator);
-                let mut g = shared.lock().unwrap_or_else(|e| e.into_inner());
-                if g.outputs != outputs {
-                    g.outputs = outputs;
-                    sender.send(ShellEvent::AudioUpdated { state: g.clone(), show_osd: None });
+                let next = {
+                    let mut g = shared.lock().unwrap_or_else(|e| e.into_inner());
+                    if g.outputs != outputs {
+                        g.outputs = outputs;
+                        Some(g.clone())
+                    } else {
+                        None
+                    }
+                };
+                if let Some(state) = next {
+                    sender.send_blocking(ShellEvent::AudioUpdated { state, show_osd: None });
                 }
             }
             AudioCommand::RebindDevices => {

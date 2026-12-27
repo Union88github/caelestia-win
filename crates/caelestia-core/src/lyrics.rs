@@ -166,8 +166,9 @@ struct SearchEntry {
 
 /// Best match from LRCLIB `/api/search` JSON for a track `duration` seconds long (0 if unknown):
 /// prefer synced over plain, close duration; skip instrumentals.
-pub fn best_match(json: &str, duration: f64) -> Option<Lyrics> {
-    let entries: Vec<SearchEntry> = serde_json::from_str(json).ok()?;
+/// Returns `Err` when `json` is not a valid search array response.
+pub fn parse_best_match(json: &str, duration: f64) -> Result<Option<Lyrics>, serde_json::Error> {
+    let entries: Vec<SearchEntry> = serde_json::from_str(json)?;
     let target = (duration.is_finite() && duration > 0.0).then_some(duration);
 
     let mut best: Option<(bool, f64, Vec<LyricLine>)> = None;
@@ -213,7 +214,13 @@ pub fn best_match(json: &str, duration: f64) -> Option<Lyrics> {
         }
     }
 
-    best.map(|(synced, _, lines)| Lyrics { lines, synced })
+    Ok(best.map(|(synced, _, lines)| Lyrics { lines, synced }))
+}
+
+/// Best match from LRCLIB `/api/search` JSON for a track `duration` seconds long (0 if unknown):
+/// prefer synced over plain, close duration; skip instrumentals.
+pub fn best_match(json: &str, duration: f64) -> Option<Lyrics> {
+    parse_best_match(json, duration).ok().flatten()
 }
 
 #[cfg(test)]
@@ -349,5 +356,8 @@ mod tests {
             best_match(r#"[{"duration":180,"instrumental":true,"syncedLyrics":"[00:01.00]Hi"}]"#, 180.0),
             None
         );
+        assert_eq!(parse_best_match("[]", 180.0).unwrap(), None);
+        assert!(parse_best_match(r#"{"statusCode":400,"message":"bad"}"#, 180.0).is_err());
+        assert!(parse_best_match("<html>502 Bad Gateway</html>", 180.0).is_err());
     }
 }

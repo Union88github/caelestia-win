@@ -3,7 +3,7 @@
 //! Runs on a single COM MTA worker thread that stays completely blocked (0% CPU)
 //! until the UI requests a refresh or action:
 //! - Wi-Fi: Native WlanAPI (`WlanGetAvailableNetworkList`, `WlanScan` with ACM
-//!   completion callback, `WlanGetProfileList`, `WlanConnect` by saved profile).
+//!   completion callback, `WlanConnect` by saved profile).
 //! - Bluetooth: Win32 Device Query (`DevGetObjects` over paired Classic + LE
 //!   Association Endpoints, battery from `{104EA319-6EE2-4701-BD47-8DDBF425BBE5} 2`,
 //!   and Bluetooth audio toggle via `KSPROPSETID_BtAudio` on the Core Audio
@@ -13,8 +13,10 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use windows::core::{Interface, GUID, PCWSTR, PWSTR};
 use windows::Win32::Devices::DeviceQuery::{
@@ -43,11 +45,11 @@ use windows::Win32::NetworkManagement::WiFi::{
     dot11_BSS_type_any, wlan_connection_mode_profile,
     wlan_notification_acm_connection_complete, wlan_notification_acm_scan_complete,
     wlan_notification_acm_scan_fail, WlanCloseHandle, WlanConnect, WlanEnumInterfaces,
-    WlanFreeMemory, WlanGetAvailableNetworkList, WlanGetProfileList, WlanOpenHandle,
+    WlanFreeMemory, WlanGetAvailableNetworkList, WlanOpenHandle,
     WlanRegisterNotification, WlanScan, L2_NOTIFICATION_DATA, WLAN_AVAILABLE_NETWORK_CONNECTED,
-    WLAN_AVAILABLE_NETWORK_HAS_PROFILE, WLAN_AVAILABLE_NETWORK_LIST,
+    WLAN_AVAILABLE_NETWORK_LIST,
     WLAN_CONNECTION_NOTIFICATION_DATA, WLAN_CONNECTION_PARAMETERS, WLAN_INTERFACE_INFO_LIST,
-    WLAN_NOTIFICATION_SOURCE_ACM, WLAN_NOTIFICATION_SOURCE_NONE, WLAN_PROFILE_INFO_LIST,
+    WLAN_NOTIFICATION_SOURCE_ACM, WLAN_NOTIFICATION_SOURCE_NONE,
 };
 use windows::Win32::System::Com::StructuredStorage::PropVariantToGUID;
 use windows::Win32::System::Com::{
@@ -107,6 +109,50 @@ enum Command {
     ToggleBluetooth(String),
 }
 
+const BT_TOGGLE_TIMEOUT: Duration = Duration::from_secs(6);
+const BT_TOGGLE_INITIAL_POLL: Duration = Duration::from_millis(250);
+const BT_TOGGLE_POLL_INTERVAL: Duration = Duration::from_millis(300);
+
+struct BtToggleTarget {
+    name: String,
+    target_connected: bool,
+}
+
+struct PendingBtToggle {
+    id: String,
+    name: String,
+    target_connected: bool,
+    deadline: Instant,
+    next_poll: Instant,
+    last_devices: Option<Vec<BluetoothDevice>>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum BtPollStatus {
+    Completed,
+    TimedOut,
+    Pending,
+}
+
+fn evaluate_bt_poll(
+    devices: &[BluetoothDevice],
+    id: &str,
+    target_connected: bool,
+    timed_out: bool,
+) -> BtPollStatus {
+    let reached = match devices.iter().find(|d| d.id == id) {
+        Some(dev) => dev.connected == target_connected,
+        None => !target_connected,
+    };
+    if reached {
+        BtPollStatus::Completed
+    } else if timed_out {
+        BtPollStatus::TimedOut
+    } else {
+        BtPollStatus::Pending
+    }
+}
+
 fn worker_loop(
     rx: mpsc::Receiver<Command>,
     worker_tx: mpsc::Sender<Command>,
@@ -114,8 +160,57 @@ fn worker_loop(
 ) {
     let com_ok = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
     let mut wlan = WlanSession::new(worker_tx);
+    let mut pending_bt: Option<PendingBtToggle> = None;
 
-    while let Ok(cmd) = rx.recv() {
+    loop {
+        let next_cmd = if let Some(ref pending) = pending_bt {
+            let wait = pending.next_poll.saturating_duration_since(Instant::now());
+            match rx.recv_timeout(wait) {
+                Ok(cmd) => Some(cmd),
+                Err(RecvTimeoutError::Timeout) => None,
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        } else {
+            match rx.recv() {
+                Ok(cmd) => Some(cmd),
+                Err(_) => break,
+            }
+        };
+
+        let Some(cmd) = next_cmd else {
+            if let Some(mut pending) = pending_bt.take() {
+                let devices = query_bluetooth_devices();
+                let now = Instant::now();
+                match evaluate_bt_poll(
+                    &devices,
+                    &pending.id,
+                    pending.target_connected,
+                    now >= pending.deadline,
+                ) {
+                    BtPollStatus::Completed => {
+                        deliver(DeviceUpdate::Bluetooth(devices));
+                    }
+                    BtPollStatus::TimedOut => {
+                        let verb = if pending.target_connected { "connect to" } else { "disconnect" };
+                        deliver(DeviceUpdate::Bluetooth(devices));
+                        deliver(DeviceUpdate::ConnectFailed(format!(
+                            "Failed to {verb} \"{}\"",
+                            pending.name
+                        )));
+                    }
+                    BtPollStatus::Pending => {
+                        if pending.last_devices.as_ref() != Some(&devices) {
+                            deliver(DeviceUpdate::Bluetooth(devices.clone()));
+                            pending.last_devices = Some(devices);
+                        }
+                        pending.next_poll = (now + BT_TOGGLE_POLL_INTERVAL).min(pending.deadline);
+                        pending_bt = Some(pending);
+                    }
+                }
+            }
+            continue;
+        };
+
         match cmd {
             Command::RefreshWifi => {
                 let list = wlan.query_networks();
@@ -149,14 +244,39 @@ fn worker_loop(
                 }
             }
             Command::RefreshBluetooth => {
-                deliver(DeviceUpdate::Bluetooth(query_bluetooth_devices()));
+                let devices = query_bluetooth_devices();
+                if let Some(ref pending) = pending_bt {
+                    if evaluate_bt_poll(&devices, &pending.id, pending.target_connected, false)
+                        == BtPollStatus::Completed
+                    {
+                        pending_bt = None;
+                    }
+                }
+                deliver(DeviceUpdate::Bluetooth(devices));
             }
             Command::ToggleBluetooth(id) => {
                 match toggle_bluetooth_audio(&id) {
-                    Ok(()) => {
-                        deliver(DeviceUpdate::Bluetooth(query_bluetooth_devices()));
+                    Ok(target) => {
+                        let devices = query_bluetooth_devices();
+                        let reached = evaluate_bt_poll(&devices, &id, target.target_connected, false)
+                            == BtPollStatus::Completed;
+                        deliver(DeviceUpdate::Bluetooth(devices.clone()));
+                        if reached {
+                            pending_bt = None;
+                        } else {
+                            let now = Instant::now();
+                            pending_bt = Some(PendingBtToggle {
+                                id,
+                                name: target.name,
+                                target_connected: target.target_connected,
+                                deadline: now + BT_TOGGLE_TIMEOUT,
+                                next_poll: now + BT_TOGGLE_INITIAL_POLL,
+                                last_devices: Some(devices),
+                            });
+                        }
                     }
                     Err(msg) => {
+                        pending_bt = None;
                         deliver(DeviceUpdate::ConnectFailed(msg));
                         deliver(DeviceUpdate::Bluetooth(query_bluetooth_devices()));
                     }
@@ -175,10 +295,25 @@ fn worker_loop(
 // Wi-Fi (WlanAPI)
 // ============================================================================
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PendingWifiConnect {
+    interface_guid: GUID,
+    profile_name: String,
+    ssid: String,
+}
+
+fn matches_pending_connect(
+    pending: &PendingWifiConnect,
+    interface_guid: GUID,
+    profile_name: &str,
+) -> bool {
+    pending.interface_guid == interface_guid && pending.profile_name == profile_name
+}
+
 struct WlanCallbackState {
     tx: mpsc::Sender<Command>,
     awaiting_scan: AtomicBool,
-    pending_connect: Mutex<Option<String>>,
+    pending_connect: Mutex<Option<PendingWifiConnect>>,
 }
 
 struct WlanSession {
@@ -305,13 +440,6 @@ impl WlanSession {
         let mut saw_access_denied = false;
 
         for guid in guids {
-            let saved_profiles = query_interface_profiles(h, &guid);
-            for prof in &saved_profiles {
-                new_profiles
-                    .entry(prof.clone())
-                    .or_insert_with(|| (guid, prof.clone()));
-            }
-
             unsafe {
                 let mut net_list_ptr: *mut WLAN_AVAILABLE_NETWORK_LIST = std::ptr::null_mut();
                 let err = WlanGetAvailableNetworkList(h, &guid, 0, None, &mut net_list_ptr);
@@ -335,12 +463,10 @@ impl WlanSession {
                         continue;
                     };
                     let profile_name = utf16_nul_to_string(&net.strProfileName);
-                    let has_profile_flag =
-                        (net.dwFlags & WLAN_AVAILABLE_NETWORK_HAS_PROFILE) != 0;
-                    let known = has_profile_flag
-                        || !profile_name.is_empty()
-                        || saved_profiles.contains(&ssid);
-                    if !profile_name.is_empty() {
+                    // Only treat a network as saved when Windows reports an actual
+                    // profile associated with this SSID (never by matching profile names).
+                    let known = !profile_name.is_empty();
+                    if known {
                         new_profiles.insert(ssid.clone(), (guid, profile_name));
                     }
                     raw_entries.push(WifiNetwork {
@@ -429,7 +555,11 @@ impl WlanSession {
         };
 
         if let Ok(mut guard) = self.cb_state.pending_connect.lock() {
-            *guard = Some(ssid.to_string());
+            *guard = Some(PendingWifiConnect {
+                interface_guid: guid,
+                profile_name: profile_name.clone(),
+                ssid: ssid.to_string(),
+            });
         }
         let err = unsafe { WlanConnect(h, &guid, &params, None) };
         if err != 0 {
@@ -470,42 +600,29 @@ unsafe extern "system" fn wlan_acm_callback(data: *mut L2_NOTIFICATION_DATA, ctx
             let _ = state.tx.send(Command::WifiScanCompleted);
         }
     } else if code == wlan_notification_acm_connection_complete.0 {
-        let pending = state
-            .pending_connect
-            .lock()
-            .ok()
-            .and_then(|mut g| g.take());
-        if let Some(ssid) = pending {
-            let reason_code = if !notif.pData.is_null()
-                && notif.dwDataSize as usize >= size_of::<WLAN_CONNECTION_NOTIFICATION_DATA>()
+        if notif.pData.is_null()
+            || (notif.dwDataSize as usize) < size_of::<WLAN_CONNECTION_NOTIFICATION_DATA>()
+        {
+            return;
+        }
+        let conn = unsafe { &*(notif.pData as *const WLAN_CONNECTION_NOTIFICATION_DATA) };
+        let notif_profile = utf16_nul_to_string(&conn.strProfileName);
+        let pending = state.pending_connect.lock().ok().and_then(|mut g| {
+            if g.as_ref()
+                .is_some_and(|p| matches_pending_connect(p, notif.InterfaceGuid, &notif_profile))
             {
-                let conn = unsafe { &*(notif.pData as *const WLAN_CONNECTION_NOTIFICATION_DATA) };
-                conn.wlanReasonCode
+                g.take()
             } else {
-                0
-            };
-            let _ = state.tx.send(Command::WifiConnectCompleted { ssid, reason_code });
-        }
-    }
-}
-
-fn query_interface_profiles(handle: HANDLE, iface_guid: &GUID) -> HashSet<String> {
-    let mut names = HashSet::new();
-    unsafe {
-        let mut list_ptr: *mut WLAN_PROFILE_INFO_LIST = std::ptr::null_mut();
-        if WlanGetProfileList(handle, iface_guid, None, &mut list_ptr) == 0 && !list_ptr.is_null() {
-            let count = (*list_ptr).dwNumberOfItems as usize;
-            let items = std::slice::from_raw_parts((*list_ptr).ProfileInfo.as_ptr(), count);
-            for prof in items {
-                let name = utf16_nul_to_string(&prof.strProfileName);
-                if !name.is_empty() {
-                    names.insert(name);
-                }
+                None
             }
-            WlanFreeMemory(list_ptr.cast());
+        });
+        if let Some(pending) = pending {
+            let _ = state.tx.send(Command::WifiConnectCompleted {
+                ssid: pending.ssid,
+                reason_code: conn.wlanReasonCode,
+            });
         }
     }
-    names
 }
 
 fn decode_ssid(bytes: &[u8; 32], len: usize) -> Option<String> {
@@ -1089,7 +1206,7 @@ fn find_bt_audio_ks_controls(container_id: GUID) -> Vec<IKsControl> {
     controls
 }
 
-fn toggle_bluetooth_audio(id: &str) -> Result<(), String> {
+fn toggle_bluetooth_audio(id: &str) -> Result<BtToggleTarget, String> {
     let entries = query_bluetooth_entries();
     let mut container_id: Option<GUID> = None;
     let mut connected = false;
@@ -1157,7 +1274,10 @@ fn toggle_bluetooth_audio(id: &str) -> Result<(), String> {
     }
 
     if succeeded > 0 {
-        Ok(())
+        Ok(BtToggleTarget {
+            name,
+            target_connected: !connected,
+        })
     } else {
         let verb = if connected { "disconnect" } else { "connect" };
         Err(format!("Failed to {verb} \"{name}\""))
@@ -1480,6 +1600,44 @@ mod tests {
             classify_device_kind(false, &[], None, false, None),
             DeviceKind::Other
         );
+    }
+
+    #[test]
+    fn pending_wifi_connect_requires_matching_interface_and_profile() {
+        let iface_a = GUID::from_u128(0x11111111_1111_1111_1111_111111111111);
+        let iface_b = GUID::from_u128(0x22222222_2222_2222_2222_222222222222);
+        let pending = PendingWifiConnect {
+            interface_guid: iface_a,
+            profile_name: "OfficeProfile".into(),
+            ssid: "Office".into(),
+        };
+        assert!(matches_pending_connect(&pending, iface_a, "OfficeProfile"));
+        assert!(!matches_pending_connect(&pending, iface_b, "OfficeProfile"));
+        assert!(!matches_pending_connect(&pending, iface_a, "OtherProfile"));
+        assert!(!matches_pending_connect(&pending, iface_b, "OtherProfile"));
+    }
+
+    #[test]
+    fn bluetooth_toggle_completion_poll_detects_state_and_timeout() {
+        let disconnected = vec![BluetoothDevice {
+            id: "dev-1".into(),
+            name: "Headset".into(),
+            connected: false,
+            battery: None,
+            kind: DeviceKind::Audio,
+        }];
+        let connected = vec![BluetoothDevice {
+            id: "dev-1".into(),
+            name: "Headset".into(),
+            connected: true,
+            battery: Some(90),
+            kind: DeviceKind::Audio,
+        }];
+
+        assert_eq!(evaluate_bt_poll(&disconnected, "dev-1", true, false), BtPollStatus::Pending);
+        assert_eq!(evaluate_bt_poll(&connected, "dev-1", true, false), BtPollStatus::Completed);
+        assert_eq!(evaluate_bt_poll(&disconnected, "dev-1", true, true), BtPollStatus::TimedOut);
+        assert_eq!(evaluate_bt_poll(&[], "dev-1", false, false), BtPollStatus::Completed);
     }
 
     /// Live smoke test: reads Wi-Fi and Bluetooth state and prints ONLY counts.

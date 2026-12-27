@@ -694,9 +694,18 @@ impl MonitorHost {
         (pw * fitted, ph * fitted)
     }
 
+    fn right_panel_max_height_px(&self, cfg: &ShellConfig, top_anchor: bool) -> f32 {
+        let s = self.desc.scale();
+        let h = self.desc.height() as f32;
+        let inner_r = cfg.appearance.border_rounding_dp * s;
+        let fillet_r = cfg.appearance.border_smoothing_dp * s;
+        let margin = if top_anchor { inner_r + fillet_r + 12.0 * s } else { inner_r + 20. * s };
+        (h - self.border_t_px * 2.0 - 2.0 * margin).max(0.0)
+    }
+
     /// Sizes the notification center for its contents and keeps the scroll in range.
-    fn layout_notifications(&mut self, items: &[NotificationItem]) {
-        let available = (self.desc.height() as f32 - self.border_t_px * 2.) / self.desc.scale() - 106.;
+    fn layout_notifications(&mut self, items: &[NotificationItem], cfg: &ShellConfig) {
+        let available = self.right_panel_max_height_px(cfg, true) / self.desc.scale();
         let max = available.min(NOTIFICATION_MAX_HEIGHT);
         self.notification_height = notification_panel_height(items, &self.expanded_apps, max);
         let last = notification_max_scroll(items, &self.expanded_apps, self.notification_height);
@@ -786,8 +795,7 @@ impl MonitorHost {
             };
             let target_w = rw_dp * s;
             let rw = target_w * right_t;
-            let margin = if top_anchor { inner_r + fillet_r + 12.0 * s } else { inner_r + 20. * s };
-            let rh = (rh_dp * s).min(h - self.border_t_px * 2.0 - 2. * margin);
+            let rh = (rh_dp * s).min(self.right_panel_max_height_px(cfg, top_anchor));
             let ry = if top_anchor {
                 self.border_t_px + inner_r + fillet_r + 12.0 * s
             } else {
@@ -970,6 +978,14 @@ const SAVE_DELAY: Duration = Duration::from_millis(400);
 /// Tallest notification center, in logical pixels.
 const NOTIFICATION_MAX_HEIGHT: f32 = 640.;
 
+/// Recording identity used to deduplicate lyrics requests and retries.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LyricsRequestKey {
+    track: TrackKey,
+    album: String,
+    duration_secs: Option<u32>,
+}
+
 struct ShellApp {
     hinst: HINSTANCE,
     bus: EventBus,
@@ -989,6 +1005,9 @@ struct ShellApp {
     weather: WeatherState,
     /// `None` without a Wi-Fi radio.
     wifi_radio: Option<bool>,
+    /// Optimistic radio toggles awaiting confirmation so device lists refresh on success.
+    pending_wifi_radio: Option<bool>,
+    pending_bluetooth_radio: Option<bool>,
     keep_awake: bool,
     wifi_networks: WifiList,
     bluetooth_devices: Vec<BluetoothDevice>,
@@ -997,13 +1016,18 @@ struct ShellApp {
     /// Visualizer levels, empty while nothing is captured.
     spectrum_bands: Vec<f32>,
     spectrum: Spectrum,
-    /// The track whose lyrics were last asked for.
-    lyrics_requested: Option<TrackKey>,
+    /// The recording whose lyrics were last asked for.
+    lyrics_requested: Option<LyricsRequestKey>,
+    /// Set when the last lookup for `lyrics_requested` failed transiently, so
+    /// re-entering the Media page or re-enabling lyrics can retry it.
+    lyrics_failed: Option<LyricsRequestKey>,
     lyrics_ctl: LyricsController,
     devices_ctl: DeviceListController,
     /// Settings changed on the Settings page and not yet written to the file.
     unsaved: Vec<Setting>,
     save_at: Option<Instant>,
+    save_retries: u8,
+    saved_config_rev: u64,
     /// When to open the screen snipping tool, once our panel is out of the way.
     screenshot_at: Option<Instant>,
     gauges: SysGaugesState,
@@ -1070,7 +1094,9 @@ impl ShellApp {
         let radio_ctl = spawn_network_and_bluetooth_services(sender.clone());
         spawn_weather_service(config.weather.clone(), sender.clone());
         let lyrics_tx = sender.clone();
-        let lyrics_ctl = spawn_lyrics_service(move |key, lyrics| lyrics_tx.send(ShellEvent::Lyrics { key, lyrics }));
+        let lyrics_ctl = spawn_lyrics_service(config.media.lyrics, move |key, lyrics, failed| {
+            lyrics_tx.send(ShellEvent::Lyrics { key, lyrics, failed });
+        });
         let devices_tx = sender.clone();
         let devices_ctl = spawn_device_lists(move |update| devices_tx.send(ShellEvent::Devices(update)));
 
@@ -1109,6 +1135,8 @@ impl ShellApp {
             lock_keys: read_lock_keys(),
             weather: WeatherState::default(),
             wifi_radio: None,
+            pending_wifi_radio: None,
+            pending_bluetooth_radio: None,
             keep_awake: false,
             wifi_networks: WifiList::default(),
             bluetooth_devices: Vec::new(),
@@ -1116,10 +1144,13 @@ impl ShellApp {
             spectrum_bands: Vec::new(),
             spectrum: Spectrum::new(),
             lyrics_requested: None,
+            lyrics_failed: None,
             lyrics_ctl,
             devices_ctl,
             unsaved: Vec::new(),
             save_at: None,
+            save_retries: 0,
+            saved_config_rev: 0,
             screenshot_at: None,
             gauges: sample_sys_gauges(),
             notifications: Vec::new(),
@@ -1381,6 +1412,9 @@ impl ShellApp {
             h.clip_dirty = true;
             h.panel_dirty = true;
         }
+        if self.hosts.get(mon_idx).is_some_and(|h| h.dashboard.tab() == 1) {
+            self.retry_failed_lyrics();
+        }
         self.sync_lyrics();
     }
 
@@ -1532,6 +1566,7 @@ impl ShellApp {
             }
         }
         if old.needs_rebuild(&self.config) {
+            self.sync_lyrics();
             if let Err(err) = self.rebuild_monitors() {
                 self.retry_device_recovery(err);
             }
@@ -1579,42 +1614,82 @@ impl ShellApp {
             return;
         }
         self.unsaved.extend(changes);
+        self.save_retries = 0;
         self.save_at = Some(Instant::now() + SAVE_DELAY);
         self.apply_config(next);
     }
 
     fn save_settings(&mut self) {
         self.save_at = None;
+        if self.unsaved.is_empty() {
+            return;
+        }
         let mut scratch = self.config.clone();
         let mut fields = Vec::new();
-        for setting in self.unsaved.drain(..) {
+        for setting in &self.unsaved {
             let field = setting.apply(&mut scratch);
             if !fields.contains(&field) {
                 fields.push(field);
             }
         }
-        if !fields.is_empty() {
-            if let Err(err) = save_fields(&self.config, &fields) {
-                eprintln!("Could not save the settings: {err}");
+        if fields.is_empty() {
+            self.unsaved.clear();
+            self.save_retries = 0;
+            return;
+        }
+        match save_fields(&self.config, &fields) {
+            Ok(rev) => {
+                self.unsaved.clear();
+                self.save_retries = 0;
+                self.saved_config_rev = rev;
             }
+            Err(err) => {
+                eprintln!("Could not save the settings: {err}");
+                // Keep pending edits for later retries, external fixes, or shutdown.
+                if self.save_retries < 3 {
+                    let delay_ms = 1000u64 << self.save_retries;
+                    self.save_retries += 1;
+                    self.save_at = Some(Instant::now() + Duration::from_millis(delay_ms));
+                }
+            }
+        }
+    }
+
+    /// Clears a previously failed lyrics request so re-entering Media can retry it.
+    fn retry_failed_lyrics(&mut self) {
+        if self.lyrics_failed.is_some() && self.lyrics_requested == self.lyrics_failed {
+            self.lyrics_requested = None;
+            self.lyrics_failed = None;
         }
     }
 
     /// Asks for the current track's lyrics, but only once the Media page shows.
     fn sync_lyrics(&mut self) {
-        if !self.config.media.lyrics
-            || !self.media.active
+        self.lyrics_ctl.set_enabled(self.config.media.lyrics);
+        if !self.config.media.lyrics {
+            self.lyrics_requested = None;
+            self.lyrics_failed = None;
+            self.lyrics = None;
+            return;
+        }
+        if !self.media.active
             || self.media.title.is_empty()
             || !self.hosts.iter().any(|h| h.dash_open && h.dashboard.tab() == 1)
         {
             return;
         }
+        let duration = self.media.timeline.as_ref().map_or(0., |timeline| timeline.duration);
         let key = TrackKey { title: self.media.title.clone(), artist: self.media.artist.clone() };
-        if self.lyrics_requested.as_ref() == Some(&key) {
+        let req_key = LyricsRequestKey {
+            track: key.clone(),
+            album: self.media.album.clone(),
+            duration_secs: services::lyrics::normalize_duration_secs(duration),
+        };
+        if self.lyrics_requested.as_ref() == Some(&req_key) {
             return;
         }
-        self.lyrics_requested = Some(key.clone());
-        let duration = self.media.timeline.as_ref().map_or(0., |timeline| timeline.duration);
+        self.lyrics_requested = Some(req_key);
+        self.lyrics_failed = None;
         self.lyrics_ctl.request(key, self.media.album.clone(), duration);
     }
 
@@ -1732,7 +1807,7 @@ impl ShellApp {
             h.expanded_apps.clear();
             h.first_notification = 0;
             if mode == RightPanelMode::Notifications {
-                h.layout_notifications(&self.notifications);
+                h.layout_notifications(&self.notifications, &self.config);
             }
             h.hovered_panel_idx = None;
             h.hover_close_at = None;
@@ -1752,9 +1827,15 @@ impl ShellApp {
 
     fn handle_shell_event(&mut self, ev: ShellEvent) {
         match ev {
-            ShellEvent::Lyrics { key, lyrics } => {
-                if self.lyrics_requested.as_ref() == Some(&key) {
-                    self.lyrics = Some((key, lyrics));
+            ShellEvent::Lyrics { key, lyrics, failed } => {
+                if self.lyrics_requested.as_ref().is_some_and(|r| r.track == key) {
+                    if failed {
+                        self.lyrics_failed = self.lyrics_requested.clone();
+                        self.lyrics = Some((key, None));
+                    } else {
+                        self.lyrics_failed = None;
+                        self.lyrics = Some((key, lyrics));
+                    }
                     for h in &mut self.hosts {
                         h.panel_dirty |= h.dash_open && h.dashboard.tab() == 1;
                     }
@@ -1774,11 +1855,18 @@ impl ShellApp {
                     h.panel_dirty = true;
                 }
             }
-            ShellEvent::ConfigReloaded(new_cfg) => {
+            ShellEvent::ConfigReloaded { config: new_cfg, save_revision } => {
+                if save_revision < self.saved_config_rev {
+                    return;
+                }
                 let mut next = *new_cfg;
                 // Changes not yet written would otherwise be undone here.
                 for setting in &self.unsaved {
                     setting.apply(&mut next);
+                }
+                if !self.unsaved.is_empty() {
+                    self.save_retries = 0;
+                    self.save_at = Some(Instant::now() + SAVE_DELAY);
                 }
                 self.apply_config(next);
             }
@@ -1895,9 +1983,11 @@ impl ShellApp {
                 }
             }
             ShellEvent::BluetoothUpdated(b) => {
-                if self.bluetooth == b {
+                let confirmed = self.pending_bluetooth_radio == Some(b.powered);
+                if self.bluetooth == b && !confirmed {
                     return;
                 }
+                self.pending_bluetooth_radio = None;
                 self.bluetooth = b;
                 for h in &mut self.hosts {
                     h.bar_dirty = true;
@@ -1909,9 +1999,11 @@ impl ShellApp {
                 }
             }
             ShellEvent::WifiRadioUpdated(on) => {
-                if self.wifi_radio == on {
+                let confirmed = self.pending_wifi_radio.is_some() && self.pending_wifi_radio == on;
+                if self.wifi_radio == on && !confirmed {
                     return;
                 }
+                self.pending_wifi_radio = None;
                 self.wifi_radio = on;
                 self.refit_popout(PopoutKind::Network);
                 self.move_switches();
@@ -1960,7 +2052,7 @@ impl ShellApp {
                 self.notifications = items;
                 for h in &mut self.hosts {
                     if h.right_mode == RightPanelMode::Notifications {
-                        h.layout_notifications(&self.notifications);
+                        h.layout_notifications(&self.notifications, &self.config);
                     }
                 }
                 if let Some(toast) = newest_toast {
@@ -2397,12 +2489,18 @@ impl ShellApp {
                             }
                         }
                         PanelClickAction::DashTab(tab) => {
+                            let mut entered_media = false;
                             if let Some(hm) = self.hosts.get_mut(mon_idx) {
                                 hm.hovered_panel_idx = None;
                                 // The avatar closes Settings again.
                                 let closing = tab == SETTINGS_TAB && hm.dashboard.tab() == SETTINGS_TAB;
-                                hm.dashboard.select(if closing { hm.dashboard.previous_tab() } else { tab });
+                                let target = if closing { hm.dashboard.previous_tab() } else { tab };
+                                entered_media = target == 1 && hm.dashboard.tab() != 1;
+                                hm.dashboard.select(target);
                                 hm.panel_dirty = true;
+                            }
+                            if entered_media {
+                                self.retry_failed_lyrics();
                             }
                             self.sync_lyrics();
                         }
@@ -2442,6 +2540,7 @@ impl ShellApp {
                             // Show the choice now; the radio reports back when done.
                             let on = self.wifi_radio != Some(true);
                             self.wifi_radio = Some(on);
+                            self.pending_wifi_radio = Some(on);
                             self.radio_ctl.set(RadioSwitch::WiFi, on);
                             self.move_switches();
                             self.refit_popout(PopoutKind::Network);
@@ -2449,6 +2548,7 @@ impl ShellApp {
                         PanelClickAction::BluetoothSwitch => {
                             let on = !self.bluetooth.powered;
                             self.bluetooth.powered = on;
+                            self.pending_bluetooth_radio = Some(on);
                             self.radio_ctl.set(RadioSwitch::Bluetooth, on);
                             for h in &mut self.hosts {
                                 h.bar_dirty = true;
@@ -2486,11 +2586,14 @@ impl ShellApp {
                                 h.hovered_panel_idx = None;
                                 h.dashboard.select(SETTINGS_TAB);
                                 h.panel_dirty = true;
-                            } else {
+                            } else if self.hosts.get(mon_idx).is_some_and(|h| !h.is_fullscreen) {
                                 self.close_all_panels(mon_idx);
+                                if let Some(h) = self.hosts.get_mut(mon_idx) {
+                                    // Select Settings before opening so Media-only side effects do not run.
+                                    h.dashboard.jump(SETTINGS_TAB);
+                                }
                                 self.open_dashboard(mon_idx);
                                 if let Some(h) = self.hosts.get_mut(mon_idx) {
-                                    h.dashboard.jump(SETTINGS_TAB);
                                     // Time to move the pointer from the side to the dashboard.
                                     h.dash_grace_until = Some(Instant::now() + Duration::from_millis(2500));
                                     h.panel_dirty = true;
@@ -2510,7 +2613,7 @@ impl ShellApp {
                                     }
                                     None => h.expanded_apps.push(app),
                                 }
-                                h.layout_notifications(&self.notifications);
+                                h.layout_notifications(&self.notifications, &self.config);
                             }
                         }
                         PanelClickAction::NotifDismissGroup(app) => {

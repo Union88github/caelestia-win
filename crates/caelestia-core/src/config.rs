@@ -313,11 +313,12 @@ fn finite_f32(value: f32, default: f32) -> f32 {
 impl ShellConfig {
     /// Parses TOML or JSON config cleanly, falling back to defaults for any missing fields.
     pub fn parse_str(input: &str) -> Result<Self, String> {
-        let trimmed = input.trim_start();
+        let body = input.strip_prefix('\u{feff}').unwrap_or(input);
+        let trimmed = body.trim_start();
         let mut cfg: Self = if trimmed.starts_with('{') {
             serde_json::from_str(trimmed).map_err(|e| format!("JSON config error: {e}"))?
         } else {
-            toml::from_str(input).map_err(|e| format!("TOML config error: {e}"))?
+            toml::from_str(body).map_err(|e| format!("TOML config error: {e}"))?
         };
         cfg.sanitize();
         Ok(cfg)

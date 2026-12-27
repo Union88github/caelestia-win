@@ -123,8 +123,33 @@ fn row_height(row: &ListRow<'_>) -> f32 {
     }
 }
 
-fn list_viewport_height(panel_h: f32) -> f32 {
-    (panel_h - HEADER_H - FOOTER_H - LIST_BOTTOM_PAD).max(0.)
+/// Minimum list height needed to display notification cards (at least the
+/// tallest row, and the first group header plus its first card when present).
+fn min_list_height_for_rows(rows: &[ListRow<'_>]) -> f32 {
+    if rows.is_empty() {
+        return 0.;
+    }
+    let tallest = rows.iter().map(row_height).fold(0.0f32, f32::max);
+    let first_group = if matches!(rows.first(), Some(ListRow::Header { .. })) && rows.len() >= 2 {
+        row_height(&rows[0]) + row_height(&rows[1])
+    } else {
+        tallest
+    };
+    tallest.max(first_group)
+}
+
+fn panel_has_footer(panel_h: f32, rows: &[ListRow<'_>]) -> bool {
+    if rows.is_empty() {
+        panel_h + 0.5 >= HEADER_H + FOOTER_H
+    } else {
+        let remaining = panel_h - HEADER_H - FOOTER_H - LIST_BOTTOM_PAD;
+        remaining + 0.5 >= min_list_height_for_rows(rows)
+    }
+}
+
+fn list_viewport_height(panel_h: f32, rows: &[ListRow<'_>]) -> f32 {
+    let footer = if panel_has_footer(panel_h, rows) { FOOTER_H } else { 0. };
+    (panel_h - HEADER_H - footer - LIST_BOTTOM_PAD).max(0.)
 }
 
 fn max_scroll_for_rows(rows: &[ListRow<'_>], list_h: f32) -> usize {
@@ -152,13 +177,14 @@ pub fn notification_panel_height(items: &[NotificationItem], expanded: &[String]
     }
     let rows = build_rows(items, expanded);
     let content_h: f32 = rows.iter().map(row_height).sum();
-    (HEADER_H + content_h.min(MAX_LIST_H) + LIST_BOTTOM_PAD + FOOTER_H).min(max)
+    let footer = if panel_has_footer(max, &rows) { FOOTER_H } else { 0. };
+    (HEADER_H + content_h.min(MAX_LIST_H) + LIST_BOTTOM_PAD + footer).min(max)
 }
 
 /// How far the list can scroll in a panel of this height, in logical pixels.
 pub fn notification_max_scroll(items: &[NotificationItem], expanded: &[String], height: f32) -> usize {
     let rows = build_rows(items, expanded);
-    max_scroll_for_rows(&rows, list_viewport_height(height))
+    max_scroll_for_rows(&rows, list_viewport_height(height, &rows))
 }
 
 pub fn draw_notifications_panel(
@@ -184,7 +210,12 @@ pub fn draw_notifications_panel(
     }
 
     let (w, h) = (ui.width(), ui.height());
-    let has_footer = h >= HEADER_H + FOOTER_H;
+    let rows = if snap.notifications.is_empty() {
+        Vec::new()
+    } else {
+        build_rows(snap.notifications, expanded)
+    };
+    let has_footer = panel_has_footer(h, &rows);
     let footer_y = h - FOOTER_H;
 
     // Header: title, total count badge, and "Clear all" pill.
@@ -211,13 +242,12 @@ pub fn draw_notifications_panel(
 
     // Body: either empty state or grouped scrollable list.
     let list_top = HEADER_H;
-    let list_h = if has_footer { list_viewport_height(h) } else { (h - HEADER_H - LIST_BOTTOM_PAD).max(0.) };
+    let list_h = list_viewport_height(h, &rows);
     let list_bottom = list_top + list_h;
 
-    if snap.notifications.is_empty() {
+    if rows.is_empty() {
         draw_empty_state(&ui, r(0., list_top, w, list_h))?;
     } else {
-        let rows = build_rows(snap.notifications, expanded);
         let max_scroll = max_scroll_for_rows(&rows, list_h);
         let first = first.min(max_scroll);
         let content_w = (w - PAD_X - PAD_RIGHT).max(0.);
@@ -876,6 +906,26 @@ mod tests {
         let empty_h = notification_panel_height(&[], &[], 900.);
         assert!(empty_h >= HEADER_H + FOOTER_H + 100.);
         assert_eq!(notification_max_scroll(&[], &[], empty_h), 0);
+
+        // Compact 720p @ 200% (max = 234): drop the footer so cards remain visible and scrollable.
+        let short_items = vec![
+            fake_item(1, "Mail", "One", "", "10:00", None),
+            fake_item(2, "Chat", "Two", "", "10:01", None),
+            fake_item(3, "Calendar", "Three", "", "10:02", None),
+        ];
+        let short_rows = build_rows(&short_items, &[]);
+        let compact_h = notification_panel_height(&short_items, &[], 234.);
+        assert!((compact_h - 234.).abs() < 0.01);
+        assert!(!panel_has_footer(compact_h, &short_rows));
+        let compact_list_h = list_viewport_height(compact_h, &short_rows);
+        assert!(compact_list_h >= min_list_height_for_rows(&short_rows));
+        let compact_scroll = notification_max_scroll(&short_items, &[], compact_h);
+        assert!(compact_scroll > 0 && compact_scroll < short_rows.len());
+
+        // Single notification with plenty of space still keeps the footer.
+        let single_h = notification_panel_height(&short_items[..1], &[], 640.);
+        let single_rows = build_rows(&short_items[..1], &[]);
+        assert!(panel_has_footer(single_h, &single_rows));
     }
 
     #[test]

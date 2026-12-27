@@ -916,12 +916,23 @@ fn hidden_compositor_reveal() -> Result<()> {
                         assert!(!page.active());
                         paints[page.tab() as usize] += 1;
                         dc.Clear(None);
-                        for i in 0..=TABS as u8 {
+                        let header_rect = RectF::new(0., 0., 60., page.body_top() - 1.);
+                        let body_rect = RectF::new(0., page.body_top() + 14., 200., 120.);
+                        for i in 0..TABS as u8 {
                             regions.push(PanelHitRegion {
-                                rect: open,
-                                action: if i < TABS as u8 { PanelClickAction::DashTab(i) } else { PanelClickAction::MediaNext },
+                                rect: header_rect,
+                                action: PanelClickAction::DashTab(i),
                             });
                         }
+                        // Body hits (including overview DashTab tiles) must not survive during a slide.
+                        regions.push(PanelHitRegion {
+                            rect: body_rect,
+                            action: PanelClickAction::DashTab(1),
+                        });
+                        regions.push(PanelHitRegion {
+                            rect: body_rect,
+                            action: PanelClickAction::MediaNext,
+                        });
                         Ok(())
                     })?;
                 assert_eq!(hits.len(), TABS);
