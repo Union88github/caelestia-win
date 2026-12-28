@@ -127,7 +127,7 @@ fn render_shell() -> Result<()> {
             desktop.focused_window.as_mut().unwrap().process_name =
                 std::path::Path::new(&path).file_stem().unwrap().to_string_lossy().into_owned();
             let image = crate::services::system::executable_icon(&source).expect("application icon");
-            assert_eq!((image.0, image.1), (256, 256));
+            assert_eq!((image.0, image.1), (128, 128));
             assert!(image.2.chunks_exact(4).any(|p| p[3] != 0));
             SharedBitmap::new(image)
         });
@@ -409,6 +409,11 @@ fn render_shell() -> Result<()> {
                         assert_eq!(slots.iter().map(|s| s.0).collect::<Vec<_>>(), ["1", "2", "3", "4"]);
                         assert!(slots.windows(2).all(|s| s[0].1.bottom() < s[1].1.y));
                         assert!(slots.iter().all(|s| s.1.h == slots[0].1.h));
+                    } else {
+                        assert!(
+                            bar_hits.iter().all(|h| !matches!(h.action, BarHitAction::Workspace(_))),
+                            "view {view}: disconnected bar must not emit workspace hits",
+                        );
                     }
                     let awake = bar_hits.iter().any(|hit| matches!(hit.action, BarHitAction::KeepAwake));
                     assert_eq!(awake, view == 49, "the cup shows only while keep awake is on");
@@ -784,6 +789,133 @@ fn export_demo(
         }
     }
     output.flush().expect("finish demo stream");
+    Ok(())
+}
+
+#[test]
+fn workspaces_pill_hides_when_empty_and_snaps_on_reopen() -> Result<()> {
+    let config = ShellConfig::default();
+    let palette = M3DarkPalette::caelestia_default();
+    let make_motionwm = |active: usize, count: usize| {
+        let mut state = caelestia_core::motionwm::MotionWmState::default();
+        let monitor = caelestia_core::motionwm::MotionWmMonitorState {
+            active_workspace_idx: active,
+            workspaces: (0..count)
+                .map(|i| caelestia_core::motionwm::MotionWmWorkspace {
+                    name: (i + 1).to_string(),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        state.connected = count > 0;
+        state.monitors.insert("mon0".into(), monitor);
+        state
+    };
+
+    unsafe {
+        CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
+        let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
+        let factory: ID2D1Factory1 = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
+        let fonts = FontEngine::new()?;
+        let bitmap = wic.CreateBitmap(60, 1080, &GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad)?;
+        let target = factory.CreateWicBitmapRenderTarget(&bitmap, &D2D1_RENDER_TARGET_PROPERTIES::default())?;
+        let dc: ID2D1DeviceContext = target.cast()?;
+        let cache = RenderCache::default();
+        let mut ws_trail = WorkspaceTrailAnim::new();
+        let mut layers = BarLayers::default();
+        let mut hits = Vec::new();
+
+        let render = |motionwm: &caelestia_core::motionwm::MotionWmState,
+                      ws_trail: &mut WorkspaceTrailAnim,
+                      layers: &mut BarLayers,
+                      hits: &mut Vec<HitRegion>|
+         -> Result<Vec<(String, caelestia_core::geometry::RectF)>> {
+            let snap = RenderSnapshot {
+                palette: &palette,
+                wall_luminance: 0.18,
+                config: &config,
+                motionwm,
+                audio: &Default::default(),
+                media: &Default::default(),
+                network: &Default::default(),
+                bluetooth: &Default::default(),
+                battery: &Default::default(),
+                lock_keys: &Default::default(),
+                weather: &Default::default(),
+                gauges: &Default::default(),
+                notifications: &[],
+                tray_icons: &[],
+                active_icon: None,
+                active_preview: None,
+                brightness_pct: 0.5,
+                wifi_radio: None,
+                keep_awake: false,
+                startup_enabled: false,
+                wifi: &Default::default(),
+                bluetooth_devices: &[],
+                lyrics: None,
+                spectrum: &[],
+            };
+            dc.BeginDraw();
+            let res = draw_bar(
+                &dc,
+                POINT::default(),
+                &fonts,
+                &cache,
+                &snap,
+                "mon0",
+                60.,
+                1080.,
+                1.,
+                false,
+                &config.bar.modules,
+                ws_trail,
+                Some(layers),
+                hits,
+            );
+            dc.EndDraw(None, None)?;
+            res?;
+            Ok(hits
+                .iter()
+                .filter_map(|h| match &h.action {
+                    BarHitAction::Workspace(name) => Some((name.clone(), h.rect)),
+                    _ => None,
+                })
+                .collect())
+        };
+
+        // 1. Disconnected / empty MotionWmState: hidden, zero workspace hits, trail uninitialized.
+        let ws_hits = render(&Default::default(), &mut ws_trail, &mut layers, &mut hits)?;
+        assert!(layers.workspace.is_none());
+        assert!(ws_hits.is_empty());
+        assert!(!ws_trail.initialized);
+
+        // 2. Workspaces appear (3 workspaces, active index 1): visible, 3 hits, trail snapped to slot 1.
+        let ws_hits = render(&make_motionwm(1, 3), &mut ws_trail, &mut layers, &mut hits)?;
+        let pill_top = layers.workspace.as_ref().expect("workspace layer should be present").bounds.y;
+        assert_eq!(ws_hits.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), ["1", "2", "3"]);
+        assert!(ws_trail.initialized);
+        assert!(!ws_trail.is_active());
+        let expected_slot_1 = (ws_hits[1].1.y - pill_top, ws_hits[1].1.bottom() - pill_top);
+        assert_eq!((ws_trail.start.value, ws_trail.end.value), expected_slot_1);
+
+        // 3. Workspaces disappear (empty monitor entry): hidden again and reset.
+        let ws_hits = render(&make_motionwm(0, 0), &mut ws_trail, &mut layers, &mut hits)?;
+        assert!(layers.workspace.is_none());
+        assert!(ws_hits.is_empty());
+        assert!(!ws_trail.initialized);
+
+        // 4. Workspaces reappear with active index 2: reopens and snaps cleanly to slot 2.
+        let ws_hits = render(&make_motionwm(2, 3), &mut ws_trail, &mut layers, &mut hits)?;
+        let pill_top = layers.workspace.as_ref().expect("workspace layer should reopen").bounds.y;
+        assert_eq!(ws_hits.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), ["1", "2", "3"]);
+        assert!(ws_trail.initialized);
+        assert!(!ws_trail.is_active());
+        let expected_slot_2 = (ws_hits[2].1.y - pill_top, ws_hits[2].1.bottom() - pill_top);
+        assert_eq!((ws_trail.start.value, ws_trail.end.value), expected_slot_2);
+        assert_ne!(expected_slot_2, expected_slot_1);
+    }
     Ok(())
 }
 

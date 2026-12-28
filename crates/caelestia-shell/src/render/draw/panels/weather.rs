@@ -200,7 +200,7 @@ fn current(ui: &Panel, data: &WeatherState, cache: &RenderCache) -> Result<()> {
                 bitmap,
                 Some(&rect_d2d(ui.bounds)),
                 1.,
-                D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+                D2D1_INTERPOLATION_MODE_LINEAR,
                 Some(&rect_d2d(source)),
                 None,
             );

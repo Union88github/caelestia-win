@@ -285,6 +285,12 @@ impl WorkspaceTrailAnim {
         a || b
     }
 
+    pub fn reset(&mut self) {
+        self.start.snap(0.0);
+        self.end.snap(0.0);
+        self.initialized = false;
+    }
+
     pub fn is_active(&self) -> bool {
         self.start.active || self.end.active
     }
@@ -420,6 +426,27 @@ mod tests {
             assert!(!step_all(channels.each_mut(), tick));
             assert!(channels.iter().all(|ch| ch.value == 0.));
         }
+    }
+
+    #[test]
+    fn workspace_trail_reset_snaps_on_next_bounds() {
+        let mut trail = WorkspaceTrailAnim::new();
+        trail.set_bounds(10.0, 38.0, true);
+        trail.set_bounds(70.0, 98.0, true);
+        assert!(trail.initialized);
+        assert!(trail.is_active());
+
+        trail.reset();
+        assert!(!trail.initialized);
+        assert!(!trail.is_active());
+        assert_eq!(trail.start.value, 0.0);
+        assert_eq!(trail.end.value, 0.0);
+
+        trail.set_bounds(100.0, 128.0, true);
+        assert!(trail.initialized);
+        assert!(!trail.is_active());
+        assert_eq!(trail.start.value, 100.0);
+        assert_eq!(trail.end.value, 128.0);
     }
 
     #[test]

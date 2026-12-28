@@ -14,6 +14,7 @@ use windows::UI::Composition::CompositionRoundedRectangleGeometry;
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::mem::size_of;
+use std::sync::OnceLock;
 
 use windows::core::{implement, s, w, GUID, HSTRING, Interface, Result, HRESULT, PCWSTR};
 use windows::Foundation::{IPropertyValue, PropertyValue};
@@ -38,15 +39,20 @@ use windows::Win32::Graphics::Direct2D::{
     CLSID_D2D1GaussianBlur, D2D1CreateFactory, ID2D1Device, ID2D1DeviceContext, ID2D1Factory1,
     ID2D1Geometry, ID2D1PathGeometry, D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_SMALL, D2D1_DEBUG_LEVEL_NONE,
     D2D1_FACTORY_OPTIONS, D2D1_FACTORY_TYPE_SINGLE_THREADED,
-    D2D1_GAUSSIANBLUR_OPTIMIZATION_BALANCED, D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION,
+    D2D1_GAUSSIANBLUR_OPTIMIZATION_SPEED, D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION,
     D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE,
 };
-use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0};
+use windows::Win32::Graphics::Direct3D::{
+    D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_11_0,
+};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Device, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION,
 };
-use windows::Win32::Graphics::Dxgi::{IDXGIDevice, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET};
-use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows::Win32::Graphics::Dxgi::{
+    CreateDXGIFactory1, IDXGIDevice, IDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE,
+    DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET,
+};
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows::Win32::System::WinRT::Composition::{
     ICompositionDrawingSurfaceInterop, ICompositorDesktopInterop, ICompositorInterop,
 };
@@ -123,7 +129,7 @@ impl IGraphicsEffectD2D1Interop_Impl for GaussianBlurEffect_Impl {
     fn GetProperty(&self, index: u32) -> Result<IPropertyValue> {
         let val = match index {
             0 => PropertyValue::CreateSingle(self.sigma)?,
-            1 => PropertyValue::CreateUInt32(D2D1_GAUSSIANBLUR_OPTIMIZATION_BALANCED.0 as u32)?,
+            1 => PropertyValue::CreateUInt32(D2D1_GAUSSIANBLUR_OPTIMIZATION_SPEED.0 as u32)?,
             2 => PropertyValue::CreateUInt32(1u32)?, // D2D1_BORDER_MODE_HARD
             _ => return Err(HRESULT(0x8007_0057u32 as i32).into()),
         };
@@ -182,28 +188,34 @@ struct WindowCompositionAttribData {
     cb_data: usize,
 }
 
+type SetWindowCompositionAttributeFn =
+    unsafe extern "system" fn(HWND, *mut WindowCompositionAttribData) -> i32;
+
 pub fn enable_host_backdrop(hwnd: HWND) -> bool {
+    static SET_WCA: OnceLock<Option<SetWindowCompositionAttributeFn>> = OnceLock::new();
+    let Some(func) = *SET_WCA.get_or_init(|| unsafe {
+        let dll = GetModuleHandleW(w!("user32.dll"))
+            .or_else(|_| LoadLibraryW(w!("user32.dll")))
+            .ok()?;
+        let p = GetProcAddress(dll, s!("SetWindowCompositionAttribute"))?;
+        Some(std::mem::transmute::<_, SetWindowCompositionAttributeFn>(p))
+    }) else {
+        return false;
+    };
     unsafe {
-        if let Ok(dll) = LoadLibraryW(w!("user32.dll")) {
-            if let Some(p) = GetProcAddress(dll, s!("SetWindowCompositionAttribute")) {
-                let func: extern "system" fn(HWND, *mut WindowCompositionAttribData) -> i32 =
-                    std::mem::transmute(p);
-                let mut policy = AccentPolicy {
-                    accent_state: 5, // ACCENT_ENABLE_HOSTBACKDROP
-                    accent_flags: 0,
-                    gradient_color: 0,
-                    animation_id: 0,
-                };
-                let mut data = WindowCompositionAttribData {
-                    attrib: 19, // WCA_ACCENT_POLICY
-                    pv_data: &mut policy as *mut _ as *mut c_void,
-                    cb_data: size_of::<AccentPolicy>(),
-                };
-                return func(hwnd, &mut data) != 0;
-            }
-        }
+        let mut policy = AccentPolicy {
+            accent_state: 5, // ACCENT_ENABLE_HOSTBACKDROP
+            accent_flags: 0,
+            gradient_color: 0,
+            animation_id: 0,
+        };
+        let mut data = WindowCompositionAttribData {
+            attrib: 19, // WCA_ACCENT_POLICY
+            pv_data: &mut policy as *mut _ as *mut c_void,
+            cb_data: size_of::<AccentPolicy>(),
+        };
+        func(hwnd, &mut data) != 0
     }
-    false
 }
 
 // ============================================================================
@@ -223,18 +235,35 @@ impl GraphicsEngine {
     pub fn new() -> Result<Self> {
         let mut d3d_device: Option<ID3D11Device> = None;
         let feature_levels = [D3D_FEATURE_LEVEL_11_0];
-        unsafe {
-            D3D11CreateDevice(
-                None,
-                D3D_DRIVER_TYPE_HARDWARE,
-                windows::Win32::Foundation::HMODULE::default(),
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                Some(&feature_levels),
-                D3D11_SDK_VERSION,
-                Some(&mut d3d_device),
-                None,
-                None,
-            )?;
+        // DWM still runs HostBackdrop frosted glass and Composition animations on the
+        // hardware GPU; using WARP for 2D Direct2D surface painting avoids loading
+        // massive hardware UMD/shader-compiler arenas (50-180 MB on UMA iGPUs) and
+        // ensures surface/bitmap trims actually reclaim backing memory.
+        let mut last_err = None;
+        for driver in [D3D_DRIVER_TYPE_WARP, D3D_DRIVER_TYPE_HARDWARE] {
+            let res = unsafe {
+                D3D11CreateDevice(
+                    None,
+                    driver,
+                    windows::Win32::Foundation::HMODULE::default(),
+                    D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                    Some(&feature_levels),
+                    D3D11_SDK_VERSION,
+                    Some(&mut d3d_device),
+                    None,
+                    None,
+                )
+            };
+            match res {
+                Ok(()) => {
+                    last_err = None;
+                    break;
+                }
+                Err(err) => last_err = Some(err),
+            }
+        }
+        if let Some(err) = last_err {
+            return Err(err);
         }
         let d3d_device = d3d_device.unwrap();
         let dxgi_device: IDXGIDevice = d3d_device.cast()?;
@@ -245,6 +274,11 @@ impl GraphicsEngine {
             )?
         };
         let d2d_device: ID2D1Device = unsafe { d2d_factory.CreateDevice(&dxgi_device)? };
+        unsafe {
+            // Keep D2D's internal glyph/effect texture cache bounded instead of
+            // scaling to a large fraction of system RAM.
+            d2d_device.SetMaximumTextureMemory(8 * 1024 * 1024);
+        }
 
         let controller = windows::UI::Composition::Core::CompositorController::new()?;
         let compositor = controller.Compositor()?;
@@ -267,6 +301,22 @@ impl GraphicsEngine {
 
     pub fn adapter_name(&self) -> String {
         unsafe {
+            if let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() {
+                let mut i = 0u32;
+                while let Ok(adapter) = factory.EnumAdapters1(i) {
+                    i += 1;
+                    if let Ok(desc) = adapter.GetDesc1() {
+                        if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0 {
+                            continue;
+                        }
+                        let end = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
+                        let name = String::from_utf16_lossy(&desc.Description[..end]).trim().to_string();
+                        if !name.is_empty() {
+                            return name;
+                        }
+                    }
+                }
+            }
             if let Ok(dxgi_dev) = self.d3d_device.cast::<IDXGIDevice>() {
                 if let Ok(adapter) = dxgi_dev.GetAdapter() {
                     if let Ok(desc) = adapter.GetDesc() {
@@ -280,6 +330,9 @@ impl GraphicsEngine {
     }
 
     pub fn trim_gpu(&self) {
+        unsafe {
+            self._d2d_device.ClearResources(0);
+        }
         if let Ok(dxgi3) = self.d3d_device.cast::<windows::Win32::Graphics::Dxgi::IDXGIDevice3>() {
             unsafe {
                 dxgi3.Trim();
@@ -731,8 +784,8 @@ impl MonitorVisualTree {
                     let time = windows::Foundation::TimeSpan { Duration: (duration * 10_000_000.) as i64 };
                     offset.SetDuration(time)?;
                     size.SetDuration(time)?;
-                    // Subdivide at 240 Hz to preserve the two independent easings.
-                    let samples = (duration * 240.).ceil() as u32;
+                    // Subdivide at 60 Hz; DWM linearly interpolates between keyframes.
+                    let samples = (duration * 60.).ceil().clamp(6., 32.) as u32;
                     for i in 0..=samples {
                         let t = i as f32 / samples as f32;
                         let mut sample = *trail;
@@ -784,6 +837,21 @@ impl MonitorVisualTree {
         };
         unsafe { interop.EndDraw()? };
         res
+    }
+
+    /// Shrink the retained panel surface back to 1x1 once all panels are closed.
+    pub fn release_panel_surface(&mut self) -> Result<bool> {
+        self.end_slide()?;
+        self.panel_visual.SetIsVisible(false)?;
+        self.panel_glass.group.SetIsVisible(false)?;
+        self.tray_highlight.visual.SetIsVisible(false)?;
+        if self.panel_size != (1, 1) {
+            self.panel_surface.Resize(SizeInt32 { Width: 1, Height: 1 })?;
+            self.panel_size = (1, 1);
+            self.panel_initialized = false;
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     /// Grow only when a panel exceeds the existing surface.

@@ -45,7 +45,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetCursor, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, ShowWindow,
     TranslateMessage, WindowFromPoint, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA,
     HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW, LWA_ALPHA, MSG, MWMO_INPUTAVAILABLE, PM_REMOVE,
-    PBT_POWERSETTINGCHANGE, QS_ALLINPUT, SPI_SETDESKWALLPAPER, SPI_SETWORKAREA, SWP_NOACTIVATE, SW_HIDE, SW_SHOWNA,
+    PBT_POWERSETTINGCHANGE, QS_ALLINPUT, SPI_SETDESKWALLPAPER, SPI_SETWORKAREA, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_SHOWNA,
     WM_DISPLAYCHANGE, WM_DPICHANGED, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
     WM_MOUSEWHEEL, WM_NCHITTEST, WM_POWERBROADCAST, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE,
     WM_ENDSESSION, WM_QUERYENDSESSION,
@@ -66,7 +66,7 @@ use caelestia_core::state::{
 
 use crate::event_bus::{EventBus, EventSender};
 use crate::platform::appbar::{init_appbar_class, FrameAppBars};
-use crate::platform::fullscreen::{detect_fullscreen_monitors, FullscreenWatcher};
+use crate::platform::fullscreen::{detect_fullscreen_monitors, set_fullscreen_active, FullscreenWatcher};
 use crate::platform::hotkeys;
 use crate::platform::instance::{
     install_safety_hooks, log_fatal_error, set_shutdown_wake_handle, SingleInstanceGuard,
@@ -96,7 +96,7 @@ use crate::services::notifications::{spawn_notification_service, NotificationCon
 use crate::services::system::{
     brightness_level, BrightnessController, BrightnessNotifications, capture_window_preview,
     open_windows_settings, perform_session_action, prime_cpu_tracker, read_battery_state,
-    read_lock_keys, sample_sys_gauges, set_detected_gpu_name, set_power_profile,
+    read_lock_keys, sample_sys_gauges, sample_sys_gauges_with_network, set_detected_gpu_name, set_power_profile,
     spawn_brightness_service, spawn_network_and_bluetooth_services, spawn_weather_service,
     spawn_window_icons, set_keep_awake, RadioController, RadioSwitch,
 };
@@ -646,7 +646,7 @@ impl MonitorHost {
         }
     }
 
-    fn is_animating(&self, media_playing: bool) -> bool {
+    fn is_motion_animating(&self) -> bool {
         if self.is_fullscreen {
             return false;
         }
@@ -665,7 +665,19 @@ impl MonitorHost {
             || self.cpu_anim.active
             || self.ram_anim.active
             || self.disk_anim.active
-            || (self.dash_open && self.dashboard.tab() <= 1 && media_playing)
+    }
+
+    fn is_live_media_only(&self, media_playing: bool) -> bool {
+        !self.is_fullscreen
+            && self.dash_open
+            && self.dash_anim.value >= 0.98
+            && !self.dashboard.active()
+            && self.dashboard.tab() <= 1
+            && media_playing
+    }
+
+    fn is_animating(&self, _media_playing: bool) -> bool {
+        self.is_motion_animating()
     }
 
     fn hover_bar(&mut self, index: Option<usize>) {
@@ -897,6 +909,7 @@ impl MonitorHost {
             self.bar_feedback.clear();
             self.panel_hits.clear();
             self.panel_rect = None;
+            self.panel_target_size = None;
             self.panel_input_target = None;
         } else {
             self.bar_dirty = true;
@@ -909,6 +922,18 @@ impl MonitorHost {
             let _ = ShowWindow(self.top_trigger_hwnd, cmd);
             if fs {
                 let _ = ShowWindow(self.panel_input_hwnd, SW_HIDE);
+            } else {
+                for hwnd in [self.visual_hwnd, self.bar_input_hwnd, self.top_trigger_hwnd] {
+                    let _ = SetWindowPos(
+                        hwnd,
+                        Some(HWND_TOPMOST),
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                    );
+                }
             }
         }
         true
@@ -933,6 +958,8 @@ impl MonitorHost {
 
 const APPBAR_SETTLE: Duration = Duration::from_secs(1);
 const FULLSCREEN_SETTLE: Duration = Duration::from_millis(200);
+const FULLSCREEN_FALLBACK_RECHECK: Duration = Duration::from_secs(2);
+const MEDIA_FRAME_INTERVAL: Duration = Duration::from_millis(33);
 /// Long enough that reopening a panel straight away keeps the driver's buffers.
 const GPU_TRIM_DELAY: Duration = Duration::from_secs(3);
 
@@ -1055,7 +1082,7 @@ struct ShellApp {
     register_appbars: bool,
     appbar_check: Option<Instant>,
     appbar_retry_delay: Duration,
-    gauge_request: std::sync::mpsc::SyncSender<bool>,
+    gauge_request: std::sync::mpsc::SyncSender<(bool, bool)>,
     last_gauge_sample: Instant,
     gpu_trim_at: Option<Instant>,
 }
@@ -1082,8 +1109,6 @@ impl ShellApp {
         let gfx = GraphicsEngine::new()?;
         set_detected_gpu_name(gfx.adapter_name());
         let fonts = FontEngine::new()?;
-        // Decode once before the first dashboard animation.
-        let _ = render::draw::profile_pixels();
 
         // Start the tray proxy only after the initial AppBar registrations.
         spawn_config_watcher(sender.clone());
@@ -1107,12 +1132,12 @@ impl ShellApp {
         std::thread::Builder::new()
             .name("dashboard-gauges".into())
             .spawn(move || {
-                while let Ok(prime) = requests.recv() {
+                while let Ok((prime, include_network)) = requests.recv() {
                     if prime {
                         prime_cpu_tracker();
                         std::thread::sleep(Duration::from_millis(240));
                     }
-                    gauge_tx.send(ShellEvent::SysGaugesUpdated(sample_sys_gauges()));
+                    gauge_tx.send(ShellEvent::SysGaugesUpdated(sample_sys_gauges_with_network(include_network)));
                 }
             })
             .map_err(|err| windows::core::Error::new(windows::Win32::Foundation::E_FAIL, err.to_string()))?;
@@ -1139,7 +1164,7 @@ impl ShellApp {
             pending_wifi_radio: None,
             pending_bluetooth_radio: None,
             keep_awake: false,
-            startup_enabled: services::startup::is_enabled(),
+            startup_enabled: false,
             wifi_networks: WifiList::default(),
             bluetooth_devices: Vec::new(),
             lyrics: None,
@@ -1154,7 +1179,7 @@ impl ShellApp {
             save_retries: 0,
             saved_config_rev: 0,
             screenshot_at: None,
-            gauges: sample_sys_gauges(),
+            gauges: SysGaugesState::default(),
             notifications: Vec::new(),
             tray_icons: Vec::new(),
             window_icons: Vec::new(),
@@ -1177,7 +1202,7 @@ impl ShellApp {
             appbar_check: None,
             appbar_retry_delay: APPBAR_SETTLE,
             last_gauge_sample: Instant::now(),
-            gpu_trim_at: None,
+            gpu_trim_at: Some(Instant::now() + GPU_TRIM_DELAY),
         };
         app.rebuild_monitors()?;
         Ok(app)
@@ -1196,6 +1221,7 @@ impl ShellApp {
 
     fn probe_fullscreen(&mut self, monitors: &[MonitorDesc], display_changed: bool) -> bool {
         let detected = detect_fullscreen_monitors(monitors);
+        let mut entered_fullscreen = false;
         for h in &mut self.hosts {
             let current = monitors.iter().zip(&detected)
                 .find(|(m, _)| m.device_name == h.desc.device_name);
@@ -1206,10 +1232,17 @@ impl ShellApp {
             if let Some((m, _)) = current {
                 h.desc.hmon = m.hmon;
             }
-            h.apply_fullscreen(self.config.interaction.hide_on_fullscreen);
+            if h.apply_fullscreen(self.config.interaction.hide_on_fullscreen) && h.is_fullscreen {
+                entered_fullscreen = true;
+            }
+        }
+        if entered_fullscreen && self.hosts.iter().all(MonitorHost::panels_closed) {
+            self.gpu_trim_at.get_or_insert_with(|| Instant::now() + GPU_TRIM_DELAY);
         }
         // A newly attached display may not have a host until the deferred rebuild.
-        detected.contains(&true) || self.any_fullscreen()
+        let active = detected.contains(&true) || self.any_fullscreen();
+        set_fullscreen_active(active);
+        active
     }
 
     fn refresh_fullscreen(&mut self, display_changed: bool) {
@@ -1250,6 +1283,7 @@ impl ShellApp {
             hotkeys::unregister_all(h.visual_hwnd);
             h.destroy();
         }
+        set_fullscreen_active(false);
     }
 
     fn rebuild_monitors(&mut self) -> Result<()> {
@@ -1297,6 +1331,7 @@ impl ShellApp {
         } else {
             spawn_tray_service(self.bus.sender());
         }
+        set_fullscreen_active(self.any_fullscreen());
         if self.any_fullscreen() {
             self.fullscreen_recheck_at = Some(Instant::now() + FULLSCREEN_SETTLE);
         }
@@ -1384,9 +1419,18 @@ impl ShellApp {
             return;
         }
         if !self.hosts.iter().any(|h| h.dash_open) {
-            let _ = self.gauge_request.try_send(true);
+            let include_network = self.hosts.get(mon_idx).is_some_and(|h| h.dashboard.tab() == 2);
+            let _ = self.gauge_request.try_send((true, include_network));
             self.last_gauge_sample = Instant::now();
         }
+        static PROFILE_PREWARM: std::sync::Once = std::sync::Once::new();
+        PROFILE_PREWARM.call_once(|| {
+            let _ = std::thread::Builder::new()
+                .name("profile-decode".into())
+                .spawn(|| {
+                    let _ = render::draw::profile_pixels();
+                });
+        });
         let init_ram_pct = if self.gauges.ram_total_gb > 0.1 {
             (self.gauges.ram_used_gb / self.gauges.ram_total_gb * 100.0).clamp(0.0, 100.0)
         } else {
@@ -1885,14 +1929,23 @@ impl ShellApp {
                         let _ = self.icon_request.send((window.id.clone(), window.handle));
                     }
                 }
+                let mut entered_fullscreen = false;
                 for h in &mut self.hosts {
                     let monitor = st.monitors.get(&h.desc.device_name);
                     h.fullscreen_sources.motionwm = monitor.is_some_and(|mg| mg.has_fullscreen);
-                    h.apply_fullscreen(self.config.interaction.hide_on_fullscreen);
-                    h.bar_dirty |= focus_changed || self.motionwm.monitors.get(&h.desc.device_name) != monitor;
+                    if h.apply_fullscreen(self.config.interaction.hide_on_fullscreen) && h.is_fullscreen {
+                        entered_fullscreen = true;
+                    }
+                    h.bar_dirty |= focus_changed
+                        || self.motionwm.connected != st.connected
+                        || self.motionwm.monitors.get(&h.desc.device_name) != monitor;
                     h.panel_dirty |= focus_changed && h.popout_kind == PopoutKind::ActiveWindow;
                 }
+                if entered_fullscreen && self.hosts.iter().all(MonitorHost::panels_closed) {
+                    self.gpu_trim_at.get_or_insert_with(|| Instant::now() + GPU_TRIM_DELAY);
+                }
                 self.motionwm = st;
+                set_fullscreen_active(self.any_fullscreen());
                 if was_fullscreen {
                     self.flush_after_fullscreen();
                 }
@@ -2107,10 +2160,17 @@ impl ShellApp {
                 }
             }
             ShellEvent::FullscreenChanged { monitor_device, is_fullscreen } => {
+                let mut entered_fullscreen = false;
                 if let Some(h) = self.hosts.iter_mut().find(|h| h.desc.device_name == monitor_device) {
                     h.fullscreen_sources.shell = is_fullscreen;
-                    h.apply_fullscreen(self.config.interaction.hide_on_fullscreen);
+                    if h.apply_fullscreen(self.config.interaction.hide_on_fullscreen) && h.is_fullscreen {
+                        entered_fullscreen = true;
+                    }
                 }
+                if entered_fullscreen && self.hosts.iter().all(MonitorHost::panels_closed) {
+                    self.gpu_trim_at.get_or_insert_with(|| Instant::now() + GPU_TRIM_DELAY);
+                }
+                set_fullscreen_active(self.any_fullscreen());
                 if !is_fullscreen {
                     self.flush_after_fullscreen();
                 }
@@ -2503,6 +2563,7 @@ impl ShellApp {
                         }
                         PanelClickAction::DashTab(tab) => {
                             let mut entered_media = false;
+                            let mut entered_perf = false;
                             let mut entered_settings = false;
                             if let Some(hm) = self.hosts.get_mut(mon_idx) {
                                 hm.hovered_panel_idx = None;
@@ -2510,9 +2571,14 @@ impl ShellApp {
                                 let closing = tab == SETTINGS_TAB && hm.dashboard.tab() == SETTINGS_TAB;
                                 let target = if closing { hm.dashboard.previous_tab() } else { tab };
                                 entered_media = target == 1 && hm.dashboard.tab() != 1;
+                                entered_perf = target == 2 && hm.dashboard.tab() != 2;
                                 entered_settings = target == SETTINGS_TAB && hm.dashboard.tab() != SETTINGS_TAB;
                                 hm.dashboard.select(target);
                                 hm.panel_dirty = true;
+                            }
+                            if entered_perf {
+                                let _ = self.gauge_request.try_send((false, true));
+                                self.last_gauge_sample = Instant::now();
                             }
                             if entered_settings {
                                 self.startup_enabled = services::startup::is_enabled();
@@ -2681,16 +2747,31 @@ impl ShellApp {
             self.fullscreen_recheck_at = None;
             self.refresh_fullscreen(false);
             if self.any_fullscreen() {
-                self.fullscreen_recheck_at = Some(now + FULLSCREEN_SETTLE);
+                self.fullscreen_recheck_at = Some(now + FULLSCREEN_FALLBACK_RECHECK);
             }
         }
         if self.appbar_check.is_some_and(|deadline| now >= deadline) {
             self.ensure_appbars();
         }
-        // Give the driver its temporary buffers back once every panel is closed.
+        // Give the driver and compositor their temporary buffers back once every panel is closed.
         if self.gpu_trim_at.is_some_and(|deadline| now >= deadline) {
             self.gpu_trim_at = None;
             if self.hosts.iter().all(MonitorHost::panels_closed) {
+                let mut released = false;
+                for h in &mut self.hosts {
+                    if h.tree.release_panel_surface().unwrap_or(false) {
+                        released = true;
+                    }
+                    h.render_cache.trim_idle();
+                    h.panel_rect = None;
+                    h.panel_target_size = None;
+                    h.panel_input_target = None;
+                    h.panel_hits.clear();
+                }
+                self.fonts.trim_idle();
+                if released {
+                    let _ = self.gfx.commit();
+                }
                 self.gfx.trim_gpu();
             }
         }
@@ -2702,6 +2783,7 @@ impl ShellApp {
             open_windows_settings("ms-screenclip:");
         }
         let mut need_gauge_refresh = false;
+        let mut need_network = false;
         let close_delay = Duration::from_millis(self.config.interaction.hover_close_delay_ms);
         let cursor_pt = std::cell::LazyCell::new(|| unsafe {
             let mut pt = POINT::default();
@@ -2781,6 +2863,7 @@ impl ShellApp {
                 }
                 if h.dash_open && !h.is_fullscreen && matches!(h.dashboard.tab(), 0 | 2) && now.duration_since(self.last_gauge_sample) >= Duration::from_secs(1) {
                     need_gauge_refresh = true;
+                    need_network |= h.dashboard.tab() == 2;
                 }
             }
             if close_hover {
@@ -2794,7 +2877,7 @@ impl ShellApp {
         }
         if need_gauge_refresh {
             self.last_gauge_sample = now;
-            let _ = self.gauge_request.try_send(false);
+            let _ = self.gauge_request.try_send((false, need_network));
         }
     }
 
@@ -2899,7 +2982,7 @@ impl ShellApp {
                 let playing = h.dash_open && !moving_page && h.dashboard.tab() <= 1 && snap.media.playing;
                 if playing {
                     h.viz_phase += dt;
-                    if h.dashboard.tab() == 1 {
+                    if h.dashboard.tab() == 1 && snap.spectrum.is_empty() {
                         let peak = sample_output_peak();
                         let tau = if peak > h.audio_peak { 0.032 } else { 0.16 };
                         h.audio_peak += (peak - h.audio_peak) * (1.0 - (-dt / tau).exp());
@@ -2944,6 +3027,7 @@ impl ShellApp {
                 let now = Instant::now();
                 h.ws_trail.step(now.duration_since(h.ws_sample).as_secs_f32());
                 h.ws_sample = now;
+                let prev_hits = h.bar_hits.len();
                 let ws_trail = &mut h.ws_trail;
                 let bar_hits = &mut h.bar_hits;
                 let cache = &h.render_cache;
@@ -2953,6 +3037,10 @@ impl ShellApp {
                         ws_trail, Some(layers), bar_hits,
                     )
                 })?;
+                if h.bar_hits.len() != prev_hits {
+                    h.hovered_bar_idx = None;
+                    h.bar_feedback.clear();
+                }
                 h.bar_dirty = false;
             }
 
@@ -3090,6 +3178,9 @@ impl ShellApp {
             }
             if h.dash_open {
                 wait = wait.min(120).min(h.companion_wait_ms());
+                if h.is_live_media_only(self.media.playing) {
+                    wait = wait.min(MEDIA_FRAME_INTERVAL.as_millis() as u32);
+                }
             } else if h.popout_anim.to > 0.5 && h.popout_kind != PopoutKind::None {
                 wait = wait.min(120);
             }
@@ -3202,7 +3293,7 @@ impl ShellApp {
                 self.gpu_trim_at = None;
             } else {
                 if was_animating {
-                    self.gpu_trim_at = Some(Instant::now() + GPU_TRIM_DELAY);
+                    self.gpu_trim_at = self.hosts.iter().all(MonitorHost::panels_closed).then(|| Instant::now() + GPU_TRIM_DELAY);
                 }
                 was_animating = false;
                 // The commit pump above can dispatch new pointer messages. They
@@ -3221,7 +3312,9 @@ impl ShellApp {
                         MWMO_INPUTAVAILABLE,
                     );
                 }
-                last_tick = Instant::now();
+                if !self.hosts.iter().any(|h| h.is_live_media_only(self.media.playing)) {
+                    last_tick = Instant::now();
+                }
             }
         }
 

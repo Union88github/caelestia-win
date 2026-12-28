@@ -96,15 +96,22 @@ pub(in crate::render::draw) fn draw_performance(
 }
 
 fn ticks(ui: &Panel, center: RectF, pct: f32, accent: Rgba) -> Result<()> {
-    let active = brush(ui.dc, accent)?;
-    let inactive = brush(ui.dc, ui.p.outline.with_alpha(0.45))?;
+    let active_major = brush(ui.dc, accent)?;
+    let active_minor = brush(ui.dc, accent.with_alpha((accent.a as f32 / 255.) * 0.55))?;
+    let inactive_color = ui.p.outline.with_alpha(0.45);
+    let inactive_major = brush(ui.dc, inactive_color)?;
+    let inactive_minor = brush(ui.dc, inactive_color.with_alpha((inactive_color.a as f32 / 255.) * 0.55))?;
     for i in 0..=50 {
         let major = i % 5 == 0;
         let angle = (135. + 270. * i as f32 / 50.).to_radians();
         let tick = |k: f32| Vector2::new(center.x + k * center.w * angle.cos(), center.y + k * center.w * angle.sin());
-        let ink = if pct > 0. && i as f32 * 2. <= pct { &active } else { &inactive };
+        let ink = match (pct > 0. && i as f32 * 2. <= pct, major) {
+            (true, true) => &active_major,
+            (true, false) => &active_minor,
+            (false, true) => &inactive_major,
+            (false, false) => &inactive_minor,
+        };
         unsafe {
-            ink.SetOpacity(if major { 1. } else { 0.55 });
             ui.dc.DrawLine(
                 tick(1.11),
                 tick(if major { 1.2 } else { 1.155 }),

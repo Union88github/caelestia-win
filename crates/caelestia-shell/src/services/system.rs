@@ -45,10 +45,6 @@ use windows::Win32::Networking::WinHttp::{
 use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED};
-use windows::Win32::System::Performance::{
-    PdhAddEnglishCounterW, PdhCollectQueryData, PdhGetFormattedCounterValue, PdhOpenQueryW,
-    PDH_FMT_COUNTERVALUE, PDH_FMT_DOUBLE, PDH_HCOUNTER, PDH_HQUERY,
-};
 use windows::Win32::System::Power::{
     GetSystemPowerStatus, HPOWERNOTIFY, POWERBROADCAST_SETTING, RegisterPowerSettingNotification,
     SYSTEM_POWER_STATUS, SetSuspendState, SetThreadExecutionState, ES_CONTINUOUS,
@@ -108,22 +104,22 @@ pub fn read_lock_keys() -> LockKeysState {
 
 static WLAN_SENDER: OnceLock<EventSender> = OnceLock::new();
 
-unsafe extern "system" fn wlan_callback(data: *mut L2_NOTIFICATION_DATA, _ctx: *mut c_void) {
+unsafe extern "system" fn wlan_callback(data: *mut L2_NOTIFICATION_DATA, ctx: *mut c_void) {
     if data.is_null() {
         return;
     }
     if let Some(tx) = WLAN_SENDER.get() {
-        tx.send(ShellEvent::NetworkUpdated(query_network_state()));
+        let state = if ctx.is_null() {
+            query_network_state()
+        } else {
+            query_network_state_with_handle(HANDLE(ctx))
+        };
+        tx.send(ShellEvent::NetworkUpdated(state));
     }
 }
 
-pub fn query_network_state() -> NetworkState {
+fn query_network_state_with_handle(h_client: HANDLE) -> NetworkState {
     unsafe {
-        let mut neg_ver = 0u32;
-        let mut h_client = HANDLE::default();
-        if WlanOpenHandle(2, None, &mut neg_ver, &mut h_client) != 0 {
-            return NetworkState { connected: true, is_ethernet: true, ssid: "Ethernet".into(), signal_pct: 100 };
-        }
         let mut list_ptr: *mut WLAN_INTERFACE_INFO_LIST = std::ptr::null_mut();
         let mut result = NetworkState { connected: false, is_ethernet: false, ssid: String::new(), signal_pct: 0 };
         if WlanEnumInterfaces(h_client, None, &mut list_ptr) == 0 && !list_ptr.is_null() {
@@ -165,6 +161,18 @@ pub fn query_network_state() -> NetworkState {
             // No WLAN interfaces -> assume wired Ethernet on desktop
             result = NetworkState { connected: true, is_ethernet: true, ssid: "Ethernet".into(), signal_pct: 100 };
         }
+        result
+    }
+}
+
+pub fn query_network_state() -> NetworkState {
+    unsafe {
+        let mut neg_ver = 0u32;
+        let mut h_client = HANDLE::default();
+        if WlanOpenHandle(2, None, &mut neg_ver, &mut h_client) != 0 {
+            return NetworkState { connected: true, is_ethernet: true, ssid: "Ethernet".into(), signal_pct: 100 };
+        }
+        let result = query_network_state_with_handle(h_client);
         let _ = windows::Win32::NetworkManagement::WiFi::WlanCloseHandle(h_client, None);
         result
     }
@@ -177,17 +185,17 @@ pub fn spawn_network_and_bluetooth_services(sender: EventSender) -> RadioControl
     thread::Builder::new()
         .name("wlan-events".into())
         .spawn(move || {
-            tx_wifi.send(ShellEvent::NetworkUpdated(query_network_state()));
             unsafe {
                 let mut neg = 0u32;
                 let mut h = HANDLE::default();
                 if WlanOpenHandle(2, None, &mut neg, &mut h) == 0 {
+                    tx_wifi.send(ShellEvent::NetworkUpdated(query_network_state_with_handle(h)));
                     let _ = WlanRegisterNotification(
                         h,
                         WLAN_NOTIFICATION_SOURCE_ACM,
                         true,
                         Some(wlan_callback),
-                        None,
+                        Some(h.0),
                         None,
                         None,
                     );
@@ -195,6 +203,13 @@ pub fn spawn_network_and_bluetooth_services(sender: EventSender) -> RadioControl
                     loop {
                         thread::park();
                     }
+                } else {
+                    tx_wifi.send(ShellEvent::NetworkUpdated(NetworkState {
+                        connected: true,
+                        is_ethernet: true,
+                        ssid: "Ethernet".into(),
+                        signal_pct: 100,
+                    }));
                 }
             }
         })
@@ -530,15 +545,9 @@ pub fn spawn_brightness_service(sender: EventSender) -> BrightnessController {
 }
 
 // ============================================================================
-// On-Demand System Gauges (PDH % Processor Utility matching Windows Task Manager!
+// On-Demand System Gauges (GetSystemTimes — zero PDH overhead!
 // Sampled ONLY when Dashboard is visible — zero steady-state polling!)
 // ============================================================================
-
-struct PdhCpuState {
-    query: isize,
-    counter: isize,
-    primed: bool,
-}
 
 static GPU_NAME_CACHE: OnceLock<String> = OnceLock::new();
 static CPU_NAME_CACHE: OnceLock<String> = OnceLock::new();
@@ -578,7 +587,6 @@ fn read_cpu_name() -> &'static str {
 fn cached_gpu_name() -> String {
     GPU_NAME_CACHE.get().cloned().unwrap_or_else(|| "Hardware GPU".into())
 }
-static PDH_CPU: OnceLock<Mutex<Option<PdhCpuState>>> = OnceLock::new();
 static PREV_CPU_TIMES: OnceLock<Mutex<(u64, u64, u64)>> = OnceLock::new();
 static LAST_CPU_PCT: OnceLock<Mutex<f32>> = OnceLock::new();
 
@@ -661,58 +669,9 @@ fn sample_network_throughput(record_point: bool) -> (f32, f32, Vec<f32>, Vec<f32
     }
 }
 
-fn pdh_state() -> &'static Mutex<Option<PdhCpuState>> {
-    PDH_CPU.get_or_init(|| {
-        let init = unsafe {
-            let mut query = PDH_HQUERY::default();
-            let mut counter = PDH_HCOUNTER::default();
-            if PdhOpenQueryW(None, 0, &mut query) == 0 {
-                // Windows 11 Build 26100+ Task Manager uses % Processor Time (not turbo-inflated % Processor Utility!)
-                let status = PdhAddEnglishCounterW(
-                    query,
-                    windows::core::w!("\\Processor Information(_Total)\\% Processor Time"),
-                    0,
-                    &mut counter,
-                );
-                let ok = if status == 0 {
-                    true
-                } else {
-                    PdhAddEnglishCounterW(
-                        query,
-                        windows::core::w!("\\Processor(_Total)\\% Processor Time"),
-                        0,
-                        &mut counter,
-                    ) == 0
-                };
-                if ok {
-                    let _ = PdhCollectQueryData(query);
-                    Some(PdhCpuState {
-                        query: query.0 as isize,
-                        counter: counter.0 as isize,
-                        primed: false,
-                    })
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        };
-        Mutex::new(init)
-    })
-}
-
 /// Resets the baseline right when the dashboard opens so the follow-up reading reflects
 /// live CPU right now rather than a stale multi-minute average since the previous open.
 pub fn prime_cpu_tracker() {
-    if let Ok(mut g) = pdh_state().lock() {
-        if let Some(ref mut st) = *g {
-            unsafe {
-                let _ = PdhCollectQueryData(PDH_HQUERY(st.query as *mut _));
-            }
-            st.primed = true;
-        }
-    }
     unsafe {
         let (mut idle, mut kernel, mut user) = (zeroed(), zeroed(), zeroed());
         if GetSystemTimes(Some(&mut idle), Some(&mut kernel), Some(&mut user)).is_ok() {
@@ -730,56 +689,46 @@ pub fn prime_cpu_tracker() {
     let _ = sample_network_throughput(false);
 }
 
+fn cached_network_throughput() -> (f32, f32, Vec<f32>, Vec<f32>) {
+    let Some(lock) = NET_THROUGHPUT.get() else {
+        return (0.0, 0.0, Vec::new(), Vec::new());
+    };
+    if let Ok(st) = lock.lock() {
+        (st.down_bps, st.up_bps, st.down_hist.clone(), st.up_hist.clone())
+    } else {
+        (0.0, 0.0, Vec::new(), Vec::new())
+    }
+}
+
 pub fn sample_sys_gauges() -> SysGaugesState {
+    sample_sys_gauges_with_network(true)
+}
+
+pub fn sample_sys_gauges_with_network(include_network: bool) -> SysGaugesState {
     let mut cpu_pct = LAST_CPU_PCT.get_or_init(|| Mutex::new(0.0)).lock().map(|g| *g).unwrap_or(0.0);
-    let mut got_pdh = false;
-    if let Ok(mut g) = pdh_state().lock() {
-        if let Some(ref mut st) = *g {
-            unsafe {
-                if PdhCollectQueryData(PDH_HQUERY(st.query as *mut _)) == 0 && st.primed {
-                    let mut val: PDH_FMT_COUNTERVALUE = zeroed();
-                    if PdhGetFormattedCounterValue(
-                        PDH_HCOUNTER(st.counter as *mut _),
-                        PDH_FMT_DOUBLE,
-                        None,
-                        &mut val,
-                    ) == 0
-                    {
-                        let v = val.Anonymous.doubleValue;
-                        if v.is_finite() {
-                            cpu_pct = (v as f32).clamp(0.0, 100.0);
-                            got_pdh = true;
-                        }
-                    }
+    unsafe {
+        let (mut idle, mut kernel, mut user) = (zeroed(), zeroed(), zeroed());
+        if GetSystemTimes(Some(&mut idle), Some(&mut kernel), Some(&mut user)).is_ok() {
+            let to_u64 = |ft: windows::Win32::Foundation::FILETIME| {
+                ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64)
+            };
+            let (i, k, u) = (to_u64(idle), to_u64(kernel), to_u64(user));
+            let lock = PREV_CPU_TIMES.get_or_init(|| Mutex::new((i, k, u)));
+            if let Ok(mut prev) = lock.lock() {
+                let di = i.saturating_sub(prev.0);
+                let dk = k.saturating_sub(prev.1);
+                let du = u.saturating_sub(prev.2);
+                let total = dk + du;
+                if total > 0 {
+                    cpu_pct = (((total.saturating_sub(di)) as f64 / total as f64) * 100.0) as f32;
                 }
-                st.primed = true;
+                *prev = (i, k, u);
             }
         }
     }
-    if !got_pdh {
-        unsafe {
-            let (mut idle, mut kernel, mut user) = (zeroed(), zeroed(), zeroed());
-            if GetSystemTimes(Some(&mut idle), Some(&mut kernel), Some(&mut user)).is_ok() {
-                let to_u64 = |ft: windows::Win32::Foundation::FILETIME| {
-                    ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64)
-                };
-                let (i, k, u) = (to_u64(idle), to_u64(kernel), to_u64(user));
-                let lock = PREV_CPU_TIMES.get_or_init(|| Mutex::new((i, k, u)));
-                if let Ok(mut prev) = lock.lock() {
-                    let di = i.saturating_sub(prev.0);
-                    let dk = k.saturating_sub(prev.1);
-                    let du = u.saturating_sub(prev.2);
-                    let total = dk + du;
-                    if total > 0 {
-                        cpu_pct = (((total.saturating_sub(di)) as f64 / total as f64) * 100.0) as f32;
-                    }
-                    *prev = (i, k, u);
-                }
-            }
-        }
-    }
+    let cpu_pct = cpu_pct.clamp(0.0, 100.0);
     if let Ok(mut last) = LAST_CPU_PCT.get_or_init(|| Mutex::new(0.0)).lock() {
-        *last = cpu_pct.clamp(0.0, 100.0);
+        *last = cpu_pct;
     }
 
     let mut ms: MEMORYSTATUSEX = unsafe { zeroed() };
@@ -815,10 +764,14 @@ pub fn sample_sys_gauges() -> SysGaugesState {
         (0.0, 0.0, 0.0)
     };
 
-    let (net_down_bps, net_up_bps, net_down_hist, net_up_hist) = sample_network_throughput(true);
+    let (net_down_bps, net_up_bps, net_down_hist, net_up_hist) = if include_network {
+        sample_network_throughput(true)
+    } else {
+        cached_network_throughput()
+    };
 
     SysGaugesState {
-        cpu_pct: cpu_pct.clamp(0.0, 100.0),
+        cpu_pct,
         ram_used_gb,
         ram_total_gb,
         disk_used_pct: disk_used_pct.clamp(0.0, 100.0),
@@ -882,10 +835,10 @@ pub(crate) fn executable_icon(path: &[u16; 260]) -> Option<(u32, u32, Vec<u8>)> 
     if !path.contains(&0) { return None; }
     let mut icons = [HICON::default()];
     unsafe {
-        if PrivateExtractIconsW(path, 0, 256, 256, Some(&mut icons), None, 0) != 1 || icons[0].is_invalid() {
+        if PrivateExtractIconsW(path, 0, 128, 128, Some(&mut icons), None, 0) != 1 || icons[0].is_invalid() {
             return None;
         }
-        let image = super::tray::rasterize_icon::<256>(icons[0]);
+        let image = super::tray::rasterize_icon::<128>(icons[0]);
         let _ = DestroyIcon(icons[0]);
         image
     }
@@ -1073,22 +1026,43 @@ const POWER_MODES: [GUID; 3] = [
 /// `PowerGet/SetUserConfigured{AC,DC}PowerMode`.
 type PowerModeApi = unsafe extern "system" fn(*mut GUID) -> u32;
 
-/// Looked up at run time so Windows builds without these functions still start.
-fn power_mode_api(name: PCSTR) -> Option<PowerModeApi> {
-    unsafe {
-        let dll = LoadLibraryW(w!("powrprof.dll")).ok()?;
-        GetProcAddress(dll, name)
-            .map(|proc| std::mem::transmute::<unsafe extern "system" fn() -> isize, PowerModeApi>(proc))
-    }
+struct PowerModeApis {
+    get_ac: Option<PowerModeApi>,
+    get_dc: Option<PowerModeApi>,
+    set_ac: Option<PowerModeApi>,
+    set_dc: Option<PowerModeApi>,
+}
+
+/// Looked up once at run time so Windows builds without these functions still start.
+fn power_mode_apis() -> &'static PowerModeApis {
+    static APIS: OnceLock<PowerModeApis> = OnceLock::new();
+    APIS.get_or_init(|| unsafe {
+        let Ok(dll) = LoadLibraryW(w!("powrprof.dll")) else {
+            return PowerModeApis {
+                get_ac: None,
+                get_dc: None,
+                set_ac: None,
+                set_dc: None,
+            };
+        };
+        let resolve = |name: PCSTR| {
+            GetProcAddress(dll, name).map(|proc| {
+                std::mem::transmute::<unsafe extern "system" fn() -> isize, PowerModeApi>(proc)
+            })
+        };
+        PowerModeApis {
+            get_ac: resolve(s!("PowerGetUserConfiguredACPowerMode")),
+            get_dc: resolve(s!("PowerGetUserConfiguredDCPowerMode")),
+            set_ac: resolve(s!("PowerSetUserConfiguredACPowerMode")),
+            set_dc: resolve(s!("PowerSetUserConfiguredDCPowerMode")),
+        }
+    })
 }
 
 /// The mode chosen for the current power source.
 fn read_power_mode(plugged_in: bool) -> Option<u8> {
-    let get = power_mode_api(if plugged_in {
-        s!("PowerGetUserConfiguredACPowerMode")
-    } else {
-        s!("PowerGetUserConfiguredDCPowerMode")
-    })?;
+    let apis = power_mode_apis();
+    let get = if plugged_in { apis.get_ac } else { apis.get_dc }?;
     let mut mode = GUID::zeroed();
     if unsafe { get(&mut mode) } != 0 {
         return None;
@@ -1100,11 +1074,8 @@ fn read_power_mode(plugged_in: bool) -> Option<u8> {
 /// (`0` = efficiency, `1` = balanced, `2` = performance).
 pub fn set_power_profile(mode: u8, plugged_in: bool) {
     let index = usize::from(mode).min(2);
-    let set = power_mode_api(if plugged_in {
-        s!("PowerSetUserConfiguredACPowerMode")
-    } else {
-        s!("PowerSetUserConfiguredDCPowerMode")
-    });
+    let apis = power_mode_apis();
+    let set = if plugged_in { apis.set_ac } else { apis.set_dc };
     if let Some(set) = set {
         let mut guid = POWER_MODES[index];
         unsafe { set(&mut guid) };
