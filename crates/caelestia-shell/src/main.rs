@@ -1088,7 +1088,7 @@ impl ShellApp {
         spawn_config_watcher(sender.clone());
         let motionwm_ctl = spawn_motionwm_service(config.motionwm.ws_url.clone(), sender.clone());
         let audio_ctl = spawn_audio_service(sender.clone());
-        let media_ctl = spawn_media_service(sender.clone());
+        let media_ctl = spawn_media_service(config.media.preferred_players.clone(), sender.clone());
         let notif_ctl = spawn_notification_service(sender.clone());
         let brightness_ctl = spawn_brightness_service(sender.clone());
         let radio_ctl = spawn_network_and_bluetooth_services(sender.clone());
@@ -1553,6 +1553,9 @@ impl ShellApp {
             return;
         }
         let old = std::mem::replace(&mut self.config, next);
+        if old.media.preferred_players != self.config.media.preferred_players {
+            self.media_ctl.set_preferred_players(self.config.media.preferred_players.clone());
+        }
         let (before, after) = (&old.appearance, &self.config.appearance);
         if before.theme != after.theme
             || before.dynamic_wallpaper != after.dynamic_wallpaper
@@ -1941,7 +1944,9 @@ impl ShellApp {
                 }
             }
             ShellEvent::MediaUpdated(m) => {
-                if (&self.media.title, &self.media.artist) != (&m.title, &m.artist) {
+                if (&self.media.app_id, &self.media.title, &self.media.artist)
+                    != (&m.app_id, &m.title, &m.artist)
+                {
                     for h in &mut self.hosts {
                         h.dashboard.lyrics_scroll = 0;
                     }
@@ -2472,6 +2477,12 @@ impl ShellApp {
                         PanelClickAction::MediaPrev => self.media_ctl.prev(),
                         PanelClickAction::MediaPlayPause => self.media_ctl.play_pause(),
                         PanelClickAction::MediaNext => self.media_ctl.next(),
+                        PanelClickAction::MediaSelectSession { app_id, occurrence } => {
+                            self.media_ctl.select_session(app_id, occurrence);
+                        }
+                        PanelClickAction::MediaCycleSession(delta) => {
+                            self.media_ctl.cycle_session(delta);
+                        }
                         PanelClickAction::SessionAction(act) => {
                             self.close_all_panels(mon_idx);
                             perform_session_action(act);

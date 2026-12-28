@@ -15,19 +15,55 @@ pub(super) enum Update {
     Media(MediaState),
 }
 
-/// One command to the worker: its letter, then a value for those that take one.
-type Frame = [u8; 3];
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(super) enum WorkerCommand {
+    PlayPause,
+    Next,
+    Prev,
+    Seek(f32),
+    SelectSession { app_id: String, occurrence: usize },
+    CycleSession { delta: i8 },
+    SetPreferredPlayers(Vec<String>),
+}
 
-fn decode_command(frame: Frame) -> Option<MediaCommand> {
-    Some(match frame[0] {
-        b'p' => MediaCommand::PlayPause,
-        b'n' => MediaCommand::Next,
-        b'b' => MediaCommand::Prev,
-        b's' => {
-            let value = u16::from_le_bytes([frame[1], frame[2]]);
-            MediaCommand::Seek(f32::from(value) / f32::from(u16::MAX))
+const MAX_COMMAND: usize = 64 * 1024;
+
+fn write_command(mut out: impl Write, cmd: &WorkerCommand) -> io::Result<()> {
+    let payload = serde_json::to_vec(cmd)?;
+    if payload.len() > MAX_COMMAND {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    out.write_all(&(payload.len() as u32).to_le_bytes())?;
+    out.write_all(&payload)?;
+    out.flush()
+}
+
+fn read_command(mut input: impl Read) -> io::Result<WorkerCommand> {
+    let mut len_buf = [0u8; 4];
+    input.read_exact(&mut len_buf)?;
+    let len = u32::from_le_bytes(len_buf) as usize;
+    if len == 0 || len > MAX_COMMAND {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let mut payload = vec![0u8; len];
+    input.read_exact(&mut payload)?;
+    serde_json::from_slice(&payload).map_err(|_| io::ErrorKind::InvalidData.into())
+}
+
+fn decode_command(cmd: WorkerCommand) -> Option<MediaCommand> {
+    Some(match cmd {
+        WorkerCommand::PlayPause => MediaCommand::PlayPause,
+        WorkerCommand::Next => MediaCommand::Next,
+        WorkerCommand::Prev => MediaCommand::Prev,
+        WorkerCommand::Seek(fraction) if fraction.is_finite() => {
+            MediaCommand::Seek(fraction.clamp(0., 1.))
         }
-        _ => return None,
+        WorkerCommand::Seek(_) => return None,
+        WorkerCommand::SelectSession { app_id, occurrence } => {
+            MediaCommand::SelectSession { app_id, occurrence }
+        }
+        WorkerCommand::CycleSession { delta } => MediaCommand::CycleSession(delta),
+        WorkerCommand::SetPreferredPlayers(players) => MediaCommand::SetPreferredPlayers(players),
     })
 }
 
@@ -109,9 +145,8 @@ pub fn run_worker() {
     let controls = tx.clone();
     thread::spawn(move || {
         let mut input = io::stdin().lock();
-        let mut frame = Frame::default();
-        while input.read_exact(&mut frame).is_ok() {
-            let Some(cmd) = decode_command(frame) else { break };
+        while let Ok(raw) = read_command(&mut input) {
+            let Some(cmd) = decode_command(raw) else { continue };
             if controls.send(cmd).is_err() {
                 break;
             }
@@ -123,28 +158,42 @@ pub fn run_worker() {
 }
 
 #[derive(Clone, Default)]
-pub struct MediaController(Arc<Mutex<Option<mpsc::SyncSender<Frame>>>>);
+pub struct MediaController {
+    tx: Arc<Mutex<Option<mpsc::SyncSender<WorkerCommand>>>>,
+    preferred_players: Arc<Mutex<Vec<String>>>,
+}
 
 impl MediaController {
-    fn send(&self, frame: Frame) {
-        if let Ok(guard) = self.0.lock() {
-            if let Some(tx) = guard.as_ref() {
-                let _ = tx.try_send(frame);
-            }
+    fn send(&self, cmd: WorkerCommand) {
+        if let Ok(guard) = self.tx.lock()
+            && let Some(tx) = guard.as_ref()
+        {
+            let _ = tx.try_send(cmd);
         }
     }
     pub fn play_pause(&self) {
-        self.send([b'p', 0, 0]);
+        self.send(WorkerCommand::PlayPause);
     }
     pub fn next(&self) {
-        self.send([b'n', 0, 0]);
+        self.send(WorkerCommand::Next);
     }
     pub fn prev(&self) {
-        self.send([b'b', 0, 0]);
+        self.send(WorkerCommand::Prev);
     }
     pub fn seek(&self, fraction: f32) {
-        let [low, high] = ((fraction.clamp(0., 1.) * f32::from(u16::MAX)).round() as u16).to_le_bytes();
-        self.send([b's', low, high]);
+        self.send(WorkerCommand::Seek(fraction.clamp(0., 1.)));
+    }
+    pub fn select_session(&self, app_id: String, occurrence: usize) {
+        self.send(WorkerCommand::SelectSession { app_id, occurrence });
+    }
+    pub fn cycle_session(&self, delta: i8) {
+        self.send(WorkerCommand::CycleSession { delta });
+    }
+    pub fn set_preferred_players(&self, players: Vec<String>) {
+        if let Ok(mut guard) = self.preferred_players.lock() {
+            *guard = players.clone();
+        }
+        self.send(WorkerCommand::SetPreferredPlayers(players));
     }
 }
 
@@ -156,11 +205,13 @@ fn supervise(sender: &EventSender, controller: &MediaController) -> io::Result<(
         .spawn()?;
     let mut input = child.stdout.take().unwrap();
     let mut output = child.stdin.take().unwrap();
-    let (tx, rx) = mpsc::sync_channel::<Frame>(8);
-    *controller.0.lock().unwrap() = Some(tx);
+    let (tx, rx) = mpsc::sync_channel::<WorkerCommand>(16);
+    let preferred = controller.preferred_players.lock().unwrap().clone();
+    let _ = tx.try_send(WorkerCommand::SetPreferredPlayers(preferred));
+    *controller.tx.lock().unwrap() = Some(tx);
     let writer = thread::spawn(move || {
-        while let Ok(frame) = rx.recv() {
-            if output.write_all(&frame).is_err() {
+        while let Ok(cmd) = rx.recv() {
+            if write_command(&mut output, &cmd).is_err() {
                 break;
             }
         }
@@ -181,7 +232,7 @@ fn supervise(sender: &EventSender, controller: &MediaController) -> io::Result<(
             Update::Timeline(t) => sender.send(ShellEvent::TimelineUpdated(t)),
         }
     }
-    *controller.0.lock().unwrap() = None;
+    *controller.tx.lock().unwrap() = None;
     drop(events);
     let _ = child.kill();
     let result = child.wait();
@@ -191,14 +242,17 @@ fn supervise(sender: &EventSender, controller: &MediaController) -> io::Result<(
     result.map(|_| ())
 }
 
-pub fn spawn_media_service(sender: EventSender) -> MediaController {
-    let controller = MediaController::default();
+pub fn spawn_media_service(preferred_players: Vec<String>, sender: EventSender) -> MediaController {
+    let controller = MediaController {
+        tx: Arc::new(Mutex::new(None)),
+        preferred_players: Arc::new(Mutex::new(preferred_players)),
+    };
     let worker = controller.clone();
     thread::Builder::new()
         .name("media-supervisor".into())
         .spawn(move || {
             let mut delay = 1;
-            while Arc::strong_count(&worker.0) > 1 {
+            while Arc::strong_count(&worker.tx) > 1 {
                 let start = std::time::Instant::now();
                 if let Err(error) = supervise(&sender, &worker) {
                     eprintln!("Media worker failed: {error}");
@@ -297,25 +351,58 @@ mod tests {
         let ctl = MediaController::default();
         ctl.next();
         let (tx, rx) = mpsc::sync_channel(1);
-        *ctl.0.lock().unwrap() = Some(tx);
+        *ctl.tx.lock().unwrap() = Some(tx);
         ctl.prev();
         ctl.play_pause();
-        assert_eq!(rx.try_recv().unwrap(), [b'b', 0, 0]);
+        assert_eq!(rx.try_recv().unwrap(), WorkerCommand::Prev);
         assert!(rx.try_recv().is_err());
     }
 
     #[test]
-    fn seek_position_survives_the_command_pipe() {
+    fn commands_survive_the_command_pipe() {
         let ctl = MediaController::default();
-        let (tx, rx) = mpsc::sync_channel(3);
-        *ctl.0.lock().unwrap() = Some(tx);
+        let (tx, rx) = mpsc::sync_channel(8);
+        *ctl.tx.lock().unwrap() = Some(tx);
         for wanted in [0., 0.25, 1.] {
             ctl.seek(wanted);
-            let Some(MediaCommand::Seek(got)) = decode_command(rx.try_recv().unwrap()) else {
+            let mut buf = Vec::new();
+            write_command(&mut buf, &rx.try_recv().unwrap()).unwrap();
+            let raw = read_command(buf.as_slice()).unwrap();
+            let Some(MediaCommand::Seek(got)) = decode_command(raw) else {
                 panic!("seek frame did not decode");
             };
-            assert!((got - wanted).abs() < 1. / 60_000.);
+            assert!((got - wanted).abs() < 1e-6);
         }
-        assert!(decode_command([b'x', 0, 0]).is_none());
+
+        ctl.select_session("Spotify.exe".into(), 0);
+        ctl.cycle_session(1);
+        ctl.set_preferred_players(vec!["spotify".into(), "vlc".into()]);
+        assert_eq!(
+            *ctl.preferred_players.lock().unwrap(),
+            vec!["spotify".to_string(), "vlc".to_string()]
+        );
+
+        let mut buf = Vec::new();
+        for _ in 0..3 {
+            write_command(&mut buf, &rx.try_recv().unwrap()).unwrap();
+        }
+        let mut cursor = buf.as_slice();
+        assert!(matches!(
+            decode_command(read_command(&mut cursor).unwrap()),
+            Some(MediaCommand::SelectSession { app_id, occurrence: 0 }) if app_id == "Spotify.exe"
+        ));
+        assert!(matches!(
+            decode_command(read_command(&mut cursor).unwrap()),
+            Some(MediaCommand::CycleSession(1))
+        ));
+        assert!(matches!(
+            decode_command(read_command(&mut cursor).unwrap()),
+            Some(MediaCommand::SetPreferredPlayers(ref p)) if p == &["spotify", "vlc"]
+        ));
+
+        // Invalid / oversized frames are rejected cleanly.
+        assert!(read_command(&[0, 0, 0, 0][..]).is_err());
+        assert!(read_command(&[255, 255, 255, 255][..]).is_err());
+        assert!(decode_command(WorkerCommand::Seek(f32::NAN)).is_none());
     }
 }

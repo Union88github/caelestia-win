@@ -35,6 +35,90 @@ pub struct AudioOutput {
     pub active: bool,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct MediaSessionInfo {
+    /// Raw Windows `SourceAppUserModelId`.
+    pub app_id: String,
+    /// Occurrence index among sessions with the same `app_id`.
+    #[serde(default)]
+    pub occurrence: usize,
+    /// Human-friendly app name (e.g. "Spotify", "Chrome").
+    pub name: String,
+    /// Whether this session is currently playing.
+    pub playing: bool,
+    /// Whether this session is currently selected and controlled.
+    pub selected: bool,
+}
+
+/// Converts a Windows SMTC `SourceAppUserModelId` into a short readable player name.
+pub fn player_display_name(app_id: &str) -> String {
+    let trimmed = app_id.trim();
+    if trimmed.is_empty() {
+        return "Media".into();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    const KNOWN: &[(&str, &str)] = &[
+        ("spotify", "Spotify"),
+        ("applemusic", "Apple Music"),
+        ("apple music", "Apple Music"),
+        ("youtube music", "YouTube Music"),
+        ("youtubemusic", "YouTube Music"),
+        ("youtube-music", "YouTube Music"),
+        ("tidal", "TIDAL"),
+        ("musicbee", "MusicBee"),
+        ("foobar2000", "foobar2000"),
+        ("zunemusic", "Media Player"),
+        ("microsoft.media.player", "Media Player"),
+        ("vlc", "VLC"),
+        ("discord", "Discord"),
+        ("chrome", "Chrome"),
+        ("msedge", "Edge"),
+        ("microsoftedge", "Edge"),
+        ("firefox", "Firefox"),
+        ("brave", "Brave"),
+        ("vivaldi", "Vivaldi"),
+        ("opera", "Opera"),
+        ("zen", "Zen"),
+        ("arc", "Arc"),
+    ];
+    for &(needle, label) in KNOWN {
+        if lower.contains(needle) {
+            return label.into();
+        }
+    }
+
+    // Handle full paths (`C:\...\App.exe`), UWP AUMIDs (`Pkg_hash!AppId`), and reverse-DNS IDs.
+    let base = trimmed.rsplit(['\\', '/']).next().unwrap_or(trimmed);
+    let candidate = if let Some((pkg, app)) = base.split_once('!') {
+        let app_clean = app.trim();
+        if !app_clean.is_empty() && !app_clean.eq_ignore_ascii_case("app") {
+            app_clean
+        } else {
+            pkg.split('_').next().unwrap_or(pkg)
+        }
+    } else {
+        base.split('_').next().unwrap_or(base)
+    };
+    let no_exe = candidate
+        .strip_suffix(".exe")
+        .or_else(|| candidate.strip_suffix(".EXE"))
+        .unwrap_or(candidate);
+    let short = no_exe.rsplit('.').next().unwrap_or(no_exe).trim();
+    if short.is_empty() {
+        return "Media".into();
+    }
+    let mut chars = short.chars();
+    match chars.next() {
+        Some(first) if first.is_ascii_lowercase() => {
+            let mut out = String::with_capacity(short.len());
+            out.push(first.to_ascii_uppercase());
+            out.push_str(chars.as_str());
+            out
+        }
+        _ => short.into(),
+    }
+}
+
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct MediaState {
     pub active: bool,
@@ -47,6 +131,9 @@ pub struct MediaState {
     /// The player accepts position changes.
     #[serde(default)]
     pub can_seek: bool,
+    /// Available SMTC sessions in stable display order.
+    #[serde(default)]
+    pub sessions: Vec<MediaSessionInfo>,
     /// Downscaled BGRA8 album art thumbnail.
     #[serde(skip)]
     pub art_bgra: Option<SharedBitmap>,
@@ -312,8 +399,23 @@ pub enum ShellEvent {
 
 #[cfg(test)]
 mod tests {
-    use super::MediaTimeline;
+    use super::{player_display_name, MediaTimeline};
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn player_display_names_are_friendly() {
+        assert_eq!(player_display_name("SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify"), "Spotify");
+        assert_eq!(player_display_name("Spotify.exe"), "Spotify");
+        assert_eq!(player_display_name("Chrome"), "Chrome");
+        assert_eq!(player_display_name("chrome.exe"), "Chrome");
+        assert_eq!(player_display_name("MSEdge"), "Edge");
+        assert_eq!(player_display_name("firefox.exe"), "Firefox");
+        assert_eq!(player_display_name("AppleInc.AppleMusicWin_nzyj5cx40ttqa!App"), "Apple Music");
+        assert_eq!(player_display_name("Microsoft.ZuneMusic_8wekyb3d8bbwe!Microsoft.ZuneMusic"), "Media Player");
+        assert_eq!(player_display_name("C:\\Tools\\mpv.exe"), "Mpv");
+        assert_eq!(player_display_name("Vendor.CustomPlayer_1234!App"), "CustomPlayer");
+        assert_eq!(player_display_name(""), "Media");
+    }
 
     #[test]
     fn timeline_wire_age_is_advanced_at_receipt() {

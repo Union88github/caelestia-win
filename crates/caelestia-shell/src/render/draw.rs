@@ -119,6 +119,10 @@ pub enum PanelClickAction {
     LyricsToggle,
     /// A lyric line; seeks to its time in seconds.
     LyricSeek(f32),
+    /// Selects a specific active SMTC media session.
+    MediaSelectSession { app_id: String, occurrence: usize },
+    /// Cycles through active SMTC media sessions (`+1` next, `-1` previous).
+    MediaCycleSession(i8),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1092,6 +1096,86 @@ pub fn draw_dashboard_panel(
         )?;
 
         let control_y = media_rect.bottom() - dp(51.);
+        if snap.media.sessions.len() > 1 {
+            let artist_bottom = text_y + dp(71.0);
+            let transport_top = control_y - dp(28.0);
+            if transport_top - artist_bottom >= dp(28.0) {
+                let pill_h = dp(24.0);
+                let pill_w = (media_w - dp(28.0)).min(dp(156.0));
+                let pill_r = RectF::new(
+                    mcx - pill_w * 0.5,
+                    (artist_bottom + transport_top - pill_h) * 0.5,
+                    pill_w,
+                    pill_h,
+                );
+                let hovered = hovered_panel_idx == Some(out_hits.len());
+                let (sel_idx, sel) = snap
+                    .media
+                    .sessions
+                    .iter()
+                    .enumerate()
+                    .find(|(_, s)| s.selected)
+                    .unwrap_or((0, &snap.media.sessions[0]));
+                let bg = brush(dc, pal.surface_container_high.with_alpha(0.84))?;
+                let rim = brush(dc, pal.outline_variant.with_alpha(if hovered { 0.55 } else { 0.30 }))?;
+                let rr = rrect(pill_r, pill_h * 0.5);
+                unsafe {
+                    dc.FillRoundedRectangle(&rr, &bg);
+                    if hovered {
+                        let wash = brush(dc, pal.primary.with_alpha(0.14))?;
+                        dc.FillRoundedRectangle(&rr, &wash);
+                    }
+                    dc.DrawRoundedRectangle(&rr, &rim, dp(1.0).max(1.0), None);
+                }
+                let mut left_pad = dp(10.0);
+                if sel.playing {
+                    let dot = brush(dc, pal.primary)?;
+                    unsafe {
+                        dc.FillEllipse(
+                            &D2D1_ELLIPSE {
+                                point: Vector2::new(pill_r.x + dp(11.0), pill_r.y + pill_h * 0.5),
+                                radiusX: dp(2.75),
+                                radiusY: dp(2.75),
+                            },
+                            &dot,
+                        );
+                    }
+                    left_pad = dp(18.0);
+                }
+                let label = format!("{} · {}/{}", sel.name, sel_idx + 1, snap.media.sessions.len());
+                let icon_w = dp(22.0);
+                draw_text(
+                    dc,
+                    fonts,
+                    &label,
+                    FAMILY_SANS,
+                    dp(11.5),
+                    FontEngine::weight_medium(),
+                    DWRITE_TEXT_ALIGNMENT_LEADING,
+                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                    RectF::new(pill_r.x + left_pad, pill_r.y, (pill_w - left_pad - icon_w).max(dp(20.0)), pill_h),
+                    if hovered { pal.primary } else { pal.on_surface_variant },
+                    false,
+                )?;
+                draw_text(
+                    dc,
+                    fonts,
+                    "swap_horiz",
+                    FAMILY_ICONS,
+                    dp(13.5),
+                    FontEngine::weight_normal(),
+                    DWRITE_TEXT_ALIGNMENT_CENTER,
+                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                    RectF::new(pill_r.right() - icon_w - dp(2.0), pill_r.y, icon_w, pill_h),
+                    if hovered { pal.primary } else { pal.on_surface_variant.with_alpha(0.75) },
+                    false,
+                )?;
+                out_hits.push(PanelHitRegion {
+                    rect: pill_r,
+                    action: PanelClickAction::MediaCycleSession(1),
+                });
+            }
+        }
         playback::transport(dc, cache, pal, playback, Vector2::new(mcx,control_y),
             scale, true, hovered_panel_idx, out_hits)?;
 
