@@ -74,6 +74,7 @@ fn render_shell() -> Result<()> {
         brightness_pct: 0.6,
         wifi_radio: None,
         keep_awake: false,
+        startup_enabled: false,
         wifi: &Default::default(), bluetooth_devices: &[], lyrics: None, spectrum: &[],
     };
     unsafe {
@@ -846,7 +847,7 @@ fn hidden_compositor_reveal() -> Result<()> {
                 media: &Default::default(), network: &Default::default(), bluetooth: &Default::default(),
                 battery: &Default::default(), lock_keys: &Default::default(), weather: &Default::default(),
                 gauges: &Default::default(), notifications: &[], tray_icons: &[],
-                active_icon: None, active_preview: None, brightness_pct: 0.5, wifi_radio: None, keep_awake: false,
+                active_icon: None, active_preview: None, brightness_pct: 0.5, wifi_radio: None, keep_awake: false, startup_enabled: false,
                 wifi: &Default::default(), bluetooth_devices: &[], lyrics: None, spectrum: &[],
             };
             trail.step(0.04);

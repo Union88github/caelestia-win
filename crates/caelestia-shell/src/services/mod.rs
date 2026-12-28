@@ -5,6 +5,7 @@ pub mod media;
 pub mod device_lists;
 pub mod lyrics;
 pub mod spectrum;
+pub mod startup;
 pub mod notifications;
 pub mod system;
 pub mod tray;

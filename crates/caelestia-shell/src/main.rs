@@ -1009,6 +1009,7 @@ struct ShellApp {
     pending_wifi_radio: Option<bool>,
     pending_bluetooth_radio: Option<bool>,
     keep_awake: bool,
+    startup_enabled: bool,
     wifi_networks: WifiList,
     bluetooth_devices: Vec<BluetoothDevice>,
     /// Lyrics of the track they were requested for, `None` when it has none.
@@ -1138,6 +1139,7 @@ impl ShellApp {
             pending_wifi_radio: None,
             pending_bluetooth_radio: None,
             keep_awake: false,
+            startup_enabled: services::startup::is_enabled(),
             wifi_networks: WifiList::default(),
             bluetooth_devices: Vec::new(),
             lyrics: None,
@@ -2501,14 +2503,19 @@ impl ShellApp {
                         }
                         PanelClickAction::DashTab(tab) => {
                             let mut entered_media = false;
+                            let mut entered_settings = false;
                             if let Some(hm) = self.hosts.get_mut(mon_idx) {
                                 hm.hovered_panel_idx = None;
                                 // The avatar closes Settings again.
                                 let closing = tab == SETTINGS_TAB && hm.dashboard.tab() == SETTINGS_TAB;
                                 let target = if closing { hm.dashboard.previous_tab() } else { tab };
                                 entered_media = target == 1 && hm.dashboard.tab() != 1;
+                                entered_settings = target == SETTINGS_TAB && hm.dashboard.tab() != SETTINGS_TAB;
                                 hm.dashboard.select(target);
                                 hm.panel_dirty = true;
+                            }
+                            if entered_settings {
+                                self.startup_enabled = services::startup::is_enabled();
                             }
                             if entered_media {
                                 self.retry_failed_lyrics();
@@ -2585,6 +2592,20 @@ impl ShellApp {
                             let frac = ((x - hr.rect.x) / hr.rect.w.max(1.0)).clamp(0.0, 1.0);
                             self.change_setting(slider.at(frac));
                         }
+                        PanelClickAction::ToggleStartup => {
+                            let target = !self.startup_enabled;
+                            if let Ok(enabled) = services::startup::set_enabled(target) {
+                                self.startup_enabled = enabled;
+                                if let Some(h) = self.hosts.get_mut(mon_idx) {
+                                    h.switch_anim.snap(0.);
+                                    h.switch_anim.set_target(1., 0.18, AnimCurve::Standard);
+                                    h.dashboard.switch_flip = Some((hit_index, 0.));
+                                }
+                                for h in &mut self.hosts {
+                                    h.panel_dirty = true;
+                                }
+                            }
+                        }
                         PanelClickAction::EditConfig => {
                             self.close_all_panels(mon_idx);
                             // The editor should show the latest choices.
@@ -2592,6 +2613,7 @@ impl ShellApp {
                             let _ = std::process::Command::new("notepad.exe").arg(config_file_path()).spawn();
                         }
                         PanelClickAction::SettingsPage => {
+                            self.startup_enabled = services::startup::is_enabled();
                             if let Some(h) = self.hosts.get_mut(mon_idx).filter(|h| h.dash_open) {
                                 // From the avatar on the overview: slide there.
                                 h.hovered_panel_idx = None;
@@ -2800,6 +2822,7 @@ impl ShellApp {
             brightness_pct: self.brightness_pct,
             wifi_radio: self.wifi_radio,
             keep_awake: self.keep_awake,
+            startup_enabled: self.startup_enabled,
             wifi: &self.wifi_networks,
             bluetooth_devices: &self.bluetooth_devices,
             // Never the lyrics of the track before this one.
@@ -3811,6 +3834,14 @@ fn push_chunk(out: &mut Vec<u8>, tag: &[u8; 4], data: &[u8]) {
 fn main() -> Result<()> {
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--media-worker")) {
         services::media::run_worker();
+        return Ok(());
+    }
+    let cli_args: Vec<String> = env::args().collect();
+    if let Some(result) = services::startup::handle_cli(&cli_args) {
+        if let Err(err) = result {
+            let _ = std::io::Write::write_all(&mut std::io::stderr(), format!("Error: {err}\n").as_bytes());
+            std::process::exit(1);
+        }
         return Ok(());
     }
     install_safety_hooks();

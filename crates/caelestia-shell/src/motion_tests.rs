@@ -337,6 +337,7 @@ fn visible_motion() -> Result<()> {
                 brightness_pct: 0.7,
                 wifi_radio: Some(true),
                 keep_awake: false,
+                startup_enabled: false,
                 wifi: &Default::default(), bluetooth_devices: &[], lyrics: None, spectrum: &[],
             };
             // A frame code in the corner lets a desktop-duplication trace detect missed commits.

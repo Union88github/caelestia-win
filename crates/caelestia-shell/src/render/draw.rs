@@ -102,6 +102,8 @@ pub enum PanelClickAction {
     Setting(Setting),
     /// A slider on the settings page, dragged like the volume slider.
     SettingSlider(Slider),
+    /// Toggles automatic launch at Windows sign-in.
+    ToggleStartup,
     /// Opens the config file in a text editor.
     EditConfig,
     /// The overview's avatar, or the settings tile in the notification center.
@@ -176,6 +178,8 @@ pub struct RenderSnapshot<'a> {
     /// `None` without a Wi-Fi radio.
     pub wifi_radio: Option<bool>,
     pub keep_awake: bool,
+    /// Whether Caelestia is registered to start at Windows sign-in.
+    pub startup_enabled: bool,
     /// Nearby networks for the Wi-Fi popup.
     pub wifi: &'a WifiList,
     /// Paired devices for the Bluetooth popup.
