@@ -34,6 +34,13 @@ use caelestia_core::state::{
     MediaSessionInfo, MediaState, MediaTimeline, SharedBitmap, player_display_name,
 };
 
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PersistedPin {
+    pub app_id: String,
+    #[serde(default)]
+    pub title: String,
+}
+
 pub enum MediaCommand {
     Refresh,
     Timeline,
@@ -50,6 +57,8 @@ pub enum MediaCommand {
     CycleSession(i8),
     /// Update priority order from config (earlier matches win).
     SetPreferredPlayers(Vec<String>),
+    /// Restore a pin persisted by the supervisor after a worker restart.
+    RestorePin(PersistedPin),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -121,15 +130,28 @@ fn priority_rank(app_id: &str, preferred_players: &[String]) -> Option<usize> {
 struct SessionSelector {
     preferred_players: Vec<String>,
     pinned: Option<SessionKey>,
+    pending_restore: Option<PersistedPin>,
 }
 
 impl SessionSelector {
     fn new(preferred_players: Vec<String>) -> Self {
-        Self { preferred_players, pinned: None }
+        Self {
+            preferred_players,
+            pinned: None,
+            pending_restore: None,
+        }
     }
 
     fn set_preferred_players(&mut self, preferred_players: Vec<String>) {
         self.preferred_players = preferred_players;
+    }
+
+    fn set_pending_restore(&mut self, pin: PersistedPin) {
+        self.pending_restore = Some(pin);
+    }
+
+    fn pinned_key(&self) -> Option<&SessionKey> {
+        self.pinned.as_ref()
     }
 
     fn ordered_active<'a>(&self, candidates: &'a [SessionCandidate]) -> Vec<(&'a SessionCandidate, String, Option<usize>)> {
@@ -153,6 +175,7 @@ impl SessionSelector {
     }
 
     fn select(&mut self, candidates: &[SessionCandidate], key: SessionKey) -> SelectionOutcome {
+        self.pending_restore = None;
         let active = self.ordered_active(candidates);
         if active.len() > 1 && active.iter().any(|(c, _, _)| c.key == key) {
             self.pinned = Some(key);
@@ -161,6 +184,7 @@ impl SessionSelector {
     }
 
     fn cycle(&mut self, candidates: &[SessionCandidate], delta: i8) -> SelectionOutcome {
+        self.pending_restore = None;
         let active = self.ordered_active(candidates);
         if active.len() > 1 {
             let current = self.resolve_ordered(&active).selected;
@@ -175,9 +199,40 @@ impl SessionSelector {
         self.resolve_ordered(&active)
     }
 
-    fn resolve(&mut self, candidates: &[SessionCandidate]) -> SelectionOutcome {
+    /// Resolves the active session. `resolve_title` is only queried when restoring
+    /// a persisted pin across a worker restart and multiple sessions share the same `app_id`.
+    fn resolve_with_titles(
+        &mut self,
+        candidates: &[SessionCandidate],
+        mut resolve_title: impl FnMut(&SessionKey) -> Option<String>,
+    ) -> SelectionOutcome {
         let active = self.ordered_active(candidates);
+        if let Some(pin) = self.pending_restore.take()
+            && active.len() > 1
+        {
+            let matching: Vec<&SessionKey> = active
+                .iter()
+                .filter(|(c, _, _)| c.key.app_id == pin.app_id)
+                .map(|(c, _, _)| &c.key)
+                .collect();
+            if matching.len() == 1 {
+                self.pinned = Some(matching[0].clone());
+            } else if matching.len() > 1 && !pin.title.is_empty() {
+                let by_title: Vec<&SessionKey> = matching
+                    .into_iter()
+                    .filter(|k| resolve_title(k).as_deref() == Some(pin.title.as_str()))
+                    .collect();
+                if by_title.len() == 1 {
+                    self.pinned = Some(by_title[0].clone());
+                }
+            }
+        }
         self.resolve_ordered(&active)
+    }
+
+    #[cfg(test)]
+    fn resolve(&mut self, candidates: &[SessionCandidate]) -> SelectionOutcome {
+        self.resolve_with_titles(candidates, |_| None)
     }
 
     fn resolve_ordered(&mut self, active: &[(&SessionCandidate, String, Option<usize>)]) -> SelectionOutcome {
@@ -276,10 +331,56 @@ impl TrackedSession {
     }
 }
 
-fn enumerate_sessions(
+/// Preserves keys for surviving sessions and allocates fresh, never-reused
+/// occurrences for newly arrived sessions.
+fn reconcile_tracked_entries<T, FMatch, FDrop, FCreate>(
+    existing: &mut Vec<(SessionKey, T)>,
+    incoming: Vec<(String, T)>,
+    next_occurrence: &mut HashMap<String, usize>,
+    mut same_session: FMatch,
+    mut on_departed: FDrop,
+    mut on_created: FCreate,
+) where
+    FMatch: FnMut(&T, &T) -> bool,
+    FDrop: FnMut(&mut T),
+    FCreate: FnMut(&mut T),
+{
+    let mut old = std::mem::take(existing);
+    let mut matched_old = vec![false; old.len()];
+    let mut survivors: Vec<Option<(SessionKey, T)>> = old.drain(..).map(Some).collect();
+    let mut updated = Vec::with_capacity(incoming.len());
+
+    for (app_id, mut new_item) in incoming {
+        if let Some(idx) = survivors.iter().enumerate().find_map(|(i, slot)| {
+            (!matched_old[i])
+                .then_some(slot.as_ref())
+                .flatten()
+                .filter(|(_, old_item)| same_session(old_item, &new_item))
+                .map(|_| i)
+        }) {
+            matched_old[idx] = true;
+            updated.push(survivors[idx].take().unwrap());
+        } else {
+            let entry = next_occurrence.entry(app_id.clone()).or_insert(0);
+            let occurrence = *entry;
+            *entry += 1;
+            on_created(&mut new_item);
+            updated.push((SessionKey { app_id, occurrence }, new_item));
+        }
+    }
+
+    for mut departed in survivors.into_iter().flatten() {
+        on_departed(&mut departed.1);
+    }
+    *existing = updated;
+}
+
+fn reconcile_sessions(
     manager: &GlobalSystemMediaTransportControlsSessionManager,
+    tracked: &mut Vec<TrackedSession>,
+    next_occurrence: &mut HashMap<String, usize>,
     tx: &Sender<MediaCommand>,
-) -> Vec<TrackedSession> {
+) {
     let mut raw_sessions = Vec::new();
     if let Ok(list) = manager.GetSessions() {
         let count = list.Size().unwrap_or(0);
@@ -295,35 +396,55 @@ fn enumerate_sessions(
         raw_sessions.push(current);
     }
 
-    let mut counts: HashMap<String, usize> = HashMap::new();
-    let mut tracked = Vec::with_capacity(raw_sessions.len());
-    for session in raw_sessions {
-        let app_id = session.SourceAppUserModelId().map(|h| h.to_string()).unwrap_or_default();
-        let occurrence = {
-            let entry = counts.entry(app_id.clone()).or_insert(0);
-            let current = *entry;
-            *entry += 1;
-            current
-        };
-        let t_pb = tx.clone();
-        let playback_token = session
-            .PlaybackInfoChanged(&TypedEventHandler::<
-                GlobalSystemMediaTransportControlsSession,
-                PlaybackInfoChangedEventArgs,
-            >::new(move |_, _| {
-                let _ = t_pb.send(MediaCommand::ReevaluateSessions);
-                Ok(())
-            }))
-            .ok();
-        tracked.push(TrackedSession {
-            key: SessionKey { app_id, occurrence },
-            session,
-            playback_token,
-            media_token: None,
-            timeline_token: None,
-        });
-    }
-    tracked
+    let mut pairs: Vec<(SessionKey, TrackedSession)> = tracked
+        .drain(..)
+        .map(|t| (t.key.clone(), t))
+        .collect();
+    let incoming: Vec<(String, TrackedSession)> = raw_sessions
+        .into_iter()
+        .map(|session| {
+            let app_id = session.SourceAppUserModelId().map(|h| h.to_string()).unwrap_or_default();
+            (
+                app_id.clone(),
+                TrackedSession {
+                    key: SessionKey { app_id, occurrence: 0 },
+                    session,
+                    playback_token: None,
+                    media_token: None,
+                    timeline_token: None,
+                },
+            )
+        })
+        .collect();
+
+    reconcile_tracked_entries(
+        &mut pairs,
+        incoming,
+        next_occurrence,
+        |a, b| a.session == b.session,
+        |departed| departed.detach_all(),
+        |created| {
+            let t_pb = tx.clone();
+            created.playback_token = created
+                .session
+                .PlaybackInfoChanged(&TypedEventHandler::<
+                    GlobalSystemMediaTransportControlsSession,
+                    PlaybackInfoChangedEventArgs,
+                >::new(move |_, _| {
+                    let _ = t_pb.send(MediaCommand::ReevaluateSessions);
+                    Ok(())
+                }))
+                .ok();
+        },
+    );
+
+    *tracked = pairs
+        .into_iter()
+        .map(|(key, mut item)| {
+            item.key = key;
+            item
+        })
+        .collect();
 }
 
 fn snapshot_candidates(
@@ -378,8 +499,11 @@ fn smtc_thread(tx: Sender<MediaCommand>, rx: Receiver<MediaCommand>) {
 
     let mut selector = SessionSelector::new(MediaConfig::default().preferred_players);
     let mut tracked: Vec<TrackedSession> = Vec::new();
+    let mut next_occurrence: HashMap<String, usize> = HashMap::new();
+    let mut has_enumerated = false;
     let mut selected_key: Option<SessionKey> = None;
     let mut current_sessions: Vec<MediaSessionInfo> = Vec::new();
+    let mut last_published_pin: Option<Option<PersistedPin>> = None;
     let mut rate = 0.;
     let mut last_art_key = String::new();
     let mut cached_art: Option<SharedBitmap> = None;
@@ -437,23 +561,36 @@ fn smtc_thread(tx: Sender<MediaCommand>, rx: Receiver<MediaCommand>) {
         let flush_pending = |rebind: &mut bool,
                              reevaluate: &mut bool,
                              refresh: &mut bool,
+                             has_enumerated: &mut bool,
                              tracked: &mut Vec<TrackedSession>,
+                             next_occurrence: &mut HashMap<String, usize>,
                              selected_key: &mut Option<SessionKey>,
                              current_sessions: &mut Vec<MediaSessionInfo>,
                              selector: &mut SessionSelector,
                              rate: &mut f64| {
             if *rebind {
-                for t in tracked.iter_mut() {
-                    t.detach_all();
+                reconcile_sessions(&manager, tracked, next_occurrence, &tx);
+                if selected_key
+                    .as_ref()
+                    .is_some_and(|k| !tracked.iter().any(|t| &t.key == k))
+                {
+                    *selected_key = None;
                 }
-                *tracked = enumerate_sessions(&manager, &tx);
-                *selected_key = None;
+                *has_enumerated = true;
                 *rebind = false;
                 *reevaluate = true;
             }
-            if *reevaluate {
+            if *reevaluate && *has_enumerated {
                 let candidates = snapshot_candidates(&manager, tracked);
-                let outcome = selector.resolve(&candidates);
+                let outcome = selector.resolve_with_titles(&candidates, |key| {
+                    tracked
+                        .iter()
+                        .find(|t| &t.key == key)
+                        .and_then(|t| t.session.TryGetMediaPropertiesAsync().ok())
+                        .and_then(|op| op.get().ok())
+                        .and_then(|props| props.Title().ok())
+                        .map(|h| h.to_string())
+                });
                 apply_selection(outcome, tracked, selected_key, current_sessions, rate, &tx);
                 *reevaluate = false;
                 *refresh = true;
@@ -472,13 +609,19 @@ fn smtc_thread(tx: Sender<MediaCommand>, rx: Receiver<MediaCommand>) {
                     selector.set_preferred_players(players);
                     reevaluate = true;
                 }
+                MediaCommand::RestorePin(pin) => {
+                    selector.set_pending_restore(pin);
+                    reevaluate = true;
+                }
                 MediaCommand::SelectSession { app_id, occurrence } => {
                     if rebind {
                         flush_pending(
                             &mut rebind,
                             &mut reevaluate,
                             &mut refresh,
+                            &mut has_enumerated,
                             &mut tracked,
+                            &mut next_occurrence,
                             &mut selected_key,
                             &mut current_sessions,
                             &mut selector,
@@ -497,7 +640,9 @@ fn smtc_thread(tx: Sender<MediaCommand>, rx: Receiver<MediaCommand>) {
                             &mut rebind,
                             &mut reevaluate,
                             &mut refresh,
+                            &mut has_enumerated,
                             &mut tracked,
+                            &mut next_occurrence,
                             &mut selected_key,
                             &mut current_sessions,
                             &mut selector,
@@ -515,7 +660,9 @@ fn smtc_thread(tx: Sender<MediaCommand>, rx: Receiver<MediaCommand>) {
                         &mut rebind,
                         &mut reevaluate,
                         &mut refresh,
+                        &mut has_enumerated,
                         &mut tracked,
+                        &mut next_occurrence,
                         &mut selected_key,
                         &mut current_sessions,
                         &mut selector,
@@ -535,7 +682,9 @@ fn smtc_thread(tx: Sender<MediaCommand>, rx: Receiver<MediaCommand>) {
                         &mut rebind,
                         &mut reevaluate,
                         &mut refresh,
+                        &mut has_enumerated,
                         &mut tracked,
+                        &mut next_occurrence,
                         &mut selected_key,
                         &mut current_sessions,
                         &mut selector,
@@ -555,7 +704,9 @@ fn smtc_thread(tx: Sender<MediaCommand>, rx: Receiver<MediaCommand>) {
                         &mut rebind,
                         &mut reevaluate,
                         &mut refresh,
+                        &mut has_enumerated,
                         &mut tracked,
+                        &mut next_occurrence,
                         &mut selected_key,
                         &mut current_sessions,
                         &mut selector,
@@ -575,7 +726,9 @@ fn smtc_thread(tx: Sender<MediaCommand>, rx: Receiver<MediaCommand>) {
                         &mut rebind,
                         &mut reevaluate,
                         &mut refresh,
+                        &mut has_enumerated,
                         &mut tracked,
+                        &mut next_occurrence,
                         &mut selected_key,
                         &mut current_sessions,
                         &mut selector,
@@ -602,7 +755,9 @@ fn smtc_thread(tx: Sender<MediaCommand>, rx: Receiver<MediaCommand>) {
             &mut rebind,
             &mut reevaluate,
             &mut refresh,
+            &mut has_enumerated,
             &mut tracked,
+            &mut next_occurrence,
             &mut selected_key,
             &mut current_sessions,
             &mut selector,
@@ -674,6 +829,14 @@ fn smtc_thread(tx: Sender<MediaCommand>, rx: Receiver<MediaCommand>) {
                 cached_art = None;
                 MediaState::default()
             };
+            let effective_pin = selector.pinned_key().map(|k| PersistedPin {
+                app_id: k.app_id.clone(),
+                title: state.title.clone(),
+            });
+            if last_published_pin.as_ref() != Some(&effective_pin) {
+                last_published_pin = Some(effective_pin.clone());
+                worker::publish(Update::Pin(effective_pin), &mut sent_art);
+            }
             worker::publish(Update::Media(state), &mut sent_art);
         } else if timeline {
             let timeline = selected.and_then(|t| read_timeline(&t.session, rate));
@@ -915,6 +1078,141 @@ mod tests {
             },
         ];
         let out = selector.resolve(&candidates);
+        assert_eq!(out.selected.as_ref().map(|k| k.app_id.as_str()), Some("Spotify.exe"));
+    }
+
+    #[test]
+    fn reconciling_sessions_preserves_surviving_keys_and_never_reuses_departed_occurrences() {
+        let mut tracked: Vec<(SessionKey, u32)> = Vec::new();
+        let mut next_occ = HashMap::new();
+        let mut dropped = Vec::new();
+        let mut created = Vec::new();
+
+        // Chrome A (id=10), Chrome B (id=20), Spotify (id=30).
+        reconcile_tracked_entries(
+            &mut tracked,
+            vec![
+                ("Chrome".into(), 10),
+                ("Chrome".into(), 20),
+                ("Spotify.exe".into(), 30),
+            ],
+            &mut next_occ,
+            |a, b| a == b,
+            |d| dropped.push(*d),
+            |c| created.push(*c),
+        );
+        assert_eq!(tracked[0].0, SessionKey { app_id: "Chrome".into(), occurrence: 0 });
+        assert_eq!(tracked[1].0, SessionKey { app_id: "Chrome".into(), occurrence: 1 });
+        assert_eq!(created, [10, 20, 30]);
+
+        // Pin Chrome B (occurrence 1), then Chrome A closes.
+        let mut selector = SessionSelector::new(vec!["spotify".into()]);
+        let to_candidates = |items: &[(SessionKey, u32)]| -> Vec<SessionCandidate> {
+            items
+                .iter()
+                .map(|(k, _)| SessionCandidate {
+                    key: k.clone(),
+                    status: PlaybackState::Playing,
+                    is_windows_current: false,
+                })
+                .collect()
+        };
+        let out = selector.select(
+            &to_candidates(&tracked),
+            SessionKey { app_id: "Chrome".into(), occurrence: 1 },
+        );
+        assert_eq!(out.selected, Some(SessionKey { app_id: "Chrome".into(), occurrence: 1 }));
+
+        reconcile_tracked_entries(
+            &mut tracked,
+            vec![("Chrome".into(), 20), ("Spotify.exe".into(), 30)],
+            &mut next_occ,
+            |a, b| a == b,
+            |d| dropped.push(*d),
+            |c| created.push(*c),
+        );
+        assert_eq!(dropped, [10]);
+        // Surviving Chrome B keeps occurrence 1, so the pin remains intact.
+        assert_eq!(tracked[0].0, SessionKey { app_id: "Chrome".into(), occurrence: 1 });
+        let out = selector.resolve(&to_candidates(&tracked));
+        assert_eq!(out.selected, Some(SessionKey { app_id: "Chrome".into(), occurrence: 1 }));
+
+        // If Chrome A (occurrence 0) was pinned instead and closes, surviving Chrome B (occurrence 1)
+        // does not inherit occurrence 0, so the pin releases cleanly back to Spotify.
+        let mut selector_a = SessionSelector::new(vec!["spotify".into()]);
+        selector_a.select(
+            &[
+                SessionCandidate {
+                    key: SessionKey { app_id: "Chrome".into(), occurrence: 0 },
+                    status: PlaybackState::Playing,
+                    is_windows_current: false,
+                },
+                SessionCandidate {
+                    key: SessionKey { app_id: "Chrome".into(), occurrence: 1 },
+                    status: PlaybackState::Playing,
+                    is_windows_current: false,
+                },
+                candidate("Spotify.exe", true, false),
+            ],
+            SessionKey { app_id: "Chrome".into(), occurrence: 0 },
+        );
+        let after_a_closed = selector_a.resolve(&to_candidates(&tracked));
+        assert_eq!(after_a_closed.selected.as_ref().map(|k| k.app_id.as_str()), Some("Spotify.exe"));
+
+        // A new Chrome session gets occurrence 2 (never reuses 0 or 1).
+        reconcile_tracked_entries(
+            &mut tracked,
+            vec![("Chrome".into(), 20), ("Chrome".into(), 40), ("Spotify.exe".into(), 30)],
+            &mut next_occ,
+            |a, b| a == b,
+            |d| dropped.push(*d),
+            |c| created.push(*c),
+        );
+        assert_eq!(tracked[1].0, SessionKey { app_id: "Chrome".into(), occurrence: 2 });
+    }
+
+    #[test]
+    fn persisted_pin_restores_safely_after_restart() {
+        let mut selector = SessionSelector::new(vec!["spotify".into()]);
+        selector.set_pending_restore(PersistedPin {
+            app_id: "Chrome".into(),
+            title: "Podcast".into(),
+        });
+        let both = vec![candidate("Chrome", true, true), candidate("Spotify.exe", true, false)];
+        let out = selector.resolve_with_titles(&both, |_| Some("Podcast".into()));
+        assert_eq!(out.selected.as_ref().map(|k| k.app_id.as_str()), Some("Chrome"));
+        assert_eq!(selector.pinned_key().map(|k| k.app_id.as_str()), Some("Chrome"));
+
+        // Duplicate app_ids disambiguate by title; ambiguous duplicates fall back to priority.
+        let mut dup_selector = SessionSelector::new(vec!["spotify".into()]);
+        dup_selector.set_pending_restore(PersistedPin {
+            app_id: "Chrome".into(),
+            title: "Video B".into(),
+        });
+        let dups = vec![
+            SessionCandidate {
+                key: SessionKey { app_id: "Chrome".into(), occurrence: 0 },
+                status: PlaybackState::Playing,
+                is_windows_current: true,
+            },
+            SessionCandidate {
+                key: SessionKey { app_id: "Chrome".into(), occurrence: 1 },
+                status: PlaybackState::Playing,
+                is_windows_current: false,
+            },
+            candidate("Spotify.exe", true, false),
+        ];
+        let out = dup_selector.resolve_with_titles(&dups, |k| {
+            Some(if k.occurrence == 1 { "Video B" } else { "Video A" }.into())
+        });
+        assert_eq!(out.selected, Some(SessionKey { app_id: "Chrome".into(), occurrence: 1 }));
+
+        let mut ambiguous = SessionSelector::new(vec!["spotify".into()]);
+        ambiguous.set_pending_restore(PersistedPin {
+            app_id: "Chrome".into(),
+            title: "Same Title".into(),
+        });
+        let out = ambiguous.resolve_with_titles(&dups, |_| Some("Same Title".into()));
         assert_eq!(out.selected.as_ref().map(|k| k.app_id.as_str()), Some("Spotify.exe"));
     }
 }

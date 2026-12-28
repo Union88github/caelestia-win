@@ -1,10 +1,11 @@
 //! Keep native SMTC callbacks and their heap in a disposable process.
-use super::{MediaCommand, MediaState, MediaTimeline, SharedBitmap, smtc_thread};
+use super::{MediaCommand, MediaState, MediaTimeline, PersistedPin, SharedBitmap, smtc_thread};
 use crate::event_bus::EventSender;
 use caelestia_core::state::ShellEvent;
+use std::collections::VecDeque;
 use std::io::{self, Read, Write};
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread;
 use std::time::Duration;
 
@@ -13,6 +14,8 @@ pub(super) enum Update {
     Alive,
     Timeline(Option<MediaTimeline>),
     Media(MediaState),
+    /// Effective manual pin state to preserve across worker restarts.
+    Pin(Option<PersistedPin>),
 }
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -24,9 +27,11 @@ pub(super) enum WorkerCommand {
     SelectSession { app_id: String, occurrence: usize },
     CycleSession { delta: i8 },
     SetPreferredPlayers(Vec<String>),
+    RestorePin(PersistedPin),
 }
 
 const MAX_COMMAND: usize = 64 * 1024;
+const MAX_QUEUED_COMMANDS: usize = 16;
 
 fn write_command(mut out: impl Write, cmd: &WorkerCommand) -> io::Result<()> {
     let payload = serde_json::to_vec(cmd)?;
@@ -64,6 +69,7 @@ fn decode_command(cmd: WorkerCommand) -> Option<MediaCommand> {
         }
         WorkerCommand::CycleSession { delta } => MediaCommand::CycleSession(delta),
         WorkerCommand::SetPreferredPlayers(players) => MediaCommand::SetPreferredPlayers(players),
+        WorkerCommand::RestorePin(pin) => MediaCommand::RestorePin(pin),
     })
 }
 
@@ -157,18 +163,35 @@ pub fn run_worker() {
     smtc_thread(tx, rx);
 }
 
+#[derive(Default)]
+struct ControllerState {
+    connected: bool,
+    session_id: u64,
+    preferred_players: Vec<String>,
+    prefs_dirty: bool,
+    persisted_pin: Option<PersistedPin>,
+    pin_dirty: bool,
+    commands: VecDeque<WorkerCommand>,
+}
+
 #[derive(Clone, Default)]
 pub struct MediaController {
-    tx: Arc<Mutex<Option<mpsc::SyncSender<WorkerCommand>>>>,
-    preferred_players: Arc<Mutex<Vec<String>>>,
+    state: Arc<Mutex<ControllerState>>,
+    wake: Arc<Condvar>,
 }
 
 impl MediaController {
     fn send(&self, cmd: WorkerCommand) {
-        if let Ok(guard) = self.tx.lock()
-            && let Some(tx) = guard.as_ref()
+        if let Ok(mut st) = self.state.lock()
+            && st.connected
+            && st.commands.len() < MAX_QUEUED_COMMANDS
         {
-            let _ = tx.try_send(cmd);
+            if matches!(cmd, WorkerCommand::SelectSession { .. } | WorkerCommand::CycleSession { .. }) {
+                // An explicit user choice supersedes any pending restart restore.
+                st.pin_dirty = false;
+            }
+            st.commands.push_back(cmd);
+            self.wake.notify_one();
         }
     }
     pub fn play_pause(&self) {
@@ -190,10 +213,64 @@ impl MediaController {
         self.send(WorkerCommand::CycleSession { delta });
     }
     pub fn set_preferred_players(&self, players: Vec<String>) {
-        if let Ok(mut guard) = self.preferred_players.lock() {
-            *guard = players.clone();
+        if let Ok(mut st) = self.state.lock() {
+            st.preferred_players = players;
+            st.prefs_dirty = true;
+            if st.connected {
+                self.wake.notify_one();
+            }
         }
-        self.send(WorkerCommand::SetPreferredPlayers(players));
+    }
+
+    /// Pops the next command to deliver to the active worker session (`my_session`).
+    /// Coalesced preference and pin restores are always prioritized ahead of best-effort commands.
+    fn next_for_writer(&self, my_session: u64) -> Option<WorkerCommand> {
+        let mut st = self.state.lock().unwrap();
+        loop {
+            if !st.connected || st.session_id != my_session {
+                return None;
+            }
+            if st.prefs_dirty {
+                st.prefs_dirty = false;
+                return Some(WorkerCommand::SetPreferredPlayers(st.preferred_players.clone()));
+            }
+            if st.pin_dirty {
+                st.pin_dirty = false;
+                if let Some(pin) = st.persisted_pin.clone() {
+                    return Some(WorkerCommand::RestorePin(pin));
+                }
+            }
+            if let Some(cmd) = st.commands.pop_front() {
+                return Some(cmd);
+            }
+            st = self.wake.wait(st).unwrap();
+        }
+    }
+
+    fn connect_session(&self) -> u64 {
+        let mut st = self.state.lock().unwrap();
+        st.session_id = st.session_id.wrapping_add(1);
+        st.connected = true;
+        st.prefs_dirty = true;
+        st.pin_dirty = st.persisted_pin.is_some();
+        st.commands.clear();
+        self.wake.notify_all();
+        st.session_id
+    }
+
+    fn disconnect_session(&self, my_session: u64) {
+        let mut st = self.state.lock().unwrap();
+        if st.session_id == my_session {
+            st.connected = false;
+            st.commands.clear();
+        }
+        self.wake.notify_all();
+    }
+
+    fn update_persisted_pin(&self, pin: Option<PersistedPin>) {
+        if let Ok(mut st) = self.state.lock() {
+            st.persisted_pin = pin;
+        }
     }
 }
 
@@ -205,12 +282,10 @@ fn supervise(sender: &EventSender, controller: &MediaController) -> io::Result<(
         .spawn()?;
     let mut input = child.stdout.take().unwrap();
     let mut output = child.stdin.take().unwrap();
-    let (tx, rx) = mpsc::sync_channel::<WorkerCommand>(16);
-    let preferred = controller.preferred_players.lock().unwrap().clone();
-    let _ = tx.try_send(WorkerCommand::SetPreferredPlayers(preferred));
-    *controller.tx.lock().unwrap() = Some(tx);
+    let my_session = controller.connect_session();
+    let writer_ctl = controller.clone();
     let writer = thread::spawn(move || {
-        while let Ok(cmd) = rx.recv() {
+        while let Some(cmd) = writer_ctl.next_for_writer(my_session) {
             if write_command(&mut output, &cmd).is_err() {
                 break;
             }
@@ -230,9 +305,10 @@ fn supervise(sender: &EventSender, controller: &MediaController) -> io::Result<(
             Update::Alive => (),
             Update::Media(state) => sender.send(ShellEvent::MediaUpdated(state)),
             Update::Timeline(t) => sender.send(ShellEvent::TimelineUpdated(t)),
+            Update::Pin(pin) => controller.update_persisted_pin(pin),
         }
     }
-    *controller.tx.lock().unwrap() = None;
+    controller.disconnect_session(my_session);
     drop(events);
     let _ = child.kill();
     let result = child.wait();
@@ -244,15 +320,19 @@ fn supervise(sender: &EventSender, controller: &MediaController) -> io::Result<(
 
 pub fn spawn_media_service(preferred_players: Vec<String>, sender: EventSender) -> MediaController {
     let controller = MediaController {
-        tx: Arc::new(Mutex::new(None)),
-        preferred_players: Arc::new(Mutex::new(preferred_players)),
+        state: Arc::new(Mutex::new(ControllerState {
+            preferred_players,
+            prefs_dirty: true,
+            ..Default::default()
+        })),
+        wake: Arc::new(Condvar::new()),
     };
     let worker = controller.clone();
     thread::Builder::new()
         .name("media-supervisor".into())
         .spawn(move || {
             let mut delay = 1;
-            while Arc::strong_count(&worker.tx) > 1 {
+            while Arc::strong_count(&worker.state) > 1 {
                 let start = std::time::Instant::now();
                 if let Err(error) = supervise(&sender, &worker) {
                     eprintln!("Media worker failed: {error}");
@@ -350,23 +430,78 @@ mod tests {
     fn disconnected_controls_are_never_replayed() {
         let ctl = MediaController::default();
         ctl.next();
-        let (tx, rx) = mpsc::sync_channel(1);
-        *ctl.tx.lock().unwrap() = Some(tx);
+        let sess = ctl.connect_session();
+        // Initial preferred_players sync is delivered first; disconnected `next()` was dropped.
+        assert_eq!(
+            ctl.next_for_writer(sess),
+            Some(WorkerCommand::SetPreferredPlayers(vec![]))
+        );
         ctl.prev();
         ctl.play_pause();
-        assert_eq!(rx.try_recv().unwrap(), WorkerCommand::Prev);
-        assert!(rx.try_recv().is_err());
+        assert_eq!(ctl.next_for_writer(sess), Some(WorkerCommand::Prev));
+        assert_eq!(ctl.next_for_writer(sess), Some(WorkerCommand::PlayPause));
+        ctl.disconnect_session(sess);
+        assert_eq!(ctl.next_for_writer(sess), None);
+    }
+
+    #[test]
+    fn preference_updates_survive_queue_saturation_and_restart_sync() {
+        let ctl = MediaController::default();
+        // Preference update before connect is delivered atomically on connect.
+        ctl.set_preferred_players(vec!["spotify".into()]);
+        let sess = ctl.connect_session();
+        assert_eq!(
+            ctl.next_for_writer(sess),
+            Some(WorkerCommand::SetPreferredPlayers(vec!["spotify".into()]))
+        );
+
+        // Fill the best-effort command queue to capacity.
+        for _ in 0..(MAX_QUEUED_COMMANDS + 4) {
+            ctl.next();
+        }
+        // Preference updates still coalesce and deliver ahead of saturated transport commands.
+        ctl.set_preferred_players(vec!["spotify".into(), "vlc".into()]);
+        ctl.set_preferred_players(vec!["vlc".into()]);
+        assert_eq!(
+            ctl.next_for_writer(sess),
+            Some(WorkerCommand::SetPreferredPlayers(vec!["vlc".into()]))
+        );
+        assert_eq!(ctl.next_for_writer(sess), Some(WorkerCommand::Next));
+
+        // Persisted pin is restored on worker restart after preferences.
+        ctl.update_persisted_pin(Some(PersistedPin {
+            app_id: "Chrome".into(),
+            title: "Lo-fi Stream".into(),
+        }));
+        ctl.disconnect_session(sess);
+        let sess2 = ctl.connect_session();
+        assert_eq!(
+            ctl.next_for_writer(sess2),
+            Some(WorkerCommand::SetPreferredPlayers(vec!["vlc".into()]))
+        );
+        assert_eq!(
+            ctl.next_for_writer(sess2),
+            Some(WorkerCommand::RestorePin(PersistedPin {
+                app_id: "Chrome".into(),
+                title: "Lo-fi Stream".into(),
+            }))
+        );
+        ctl.disconnect_session(sess2);
     }
 
     #[test]
     fn commands_survive_the_command_pipe() {
         let ctl = MediaController::default();
-        let (tx, rx) = mpsc::sync_channel(8);
-        *ctl.tx.lock().unwrap() = Some(tx);
+        let sess = ctl.connect_session();
+        // Consume initial preferences sync.
+        assert_eq!(
+            ctl.next_for_writer(sess),
+            Some(WorkerCommand::SetPreferredPlayers(vec![]))
+        );
         for wanted in [0., 0.25, 1.] {
             ctl.seek(wanted);
             let mut buf = Vec::new();
-            write_command(&mut buf, &rx.try_recv().unwrap()).unwrap();
+            write_command(&mut buf, &ctl.next_for_writer(sess).unwrap()).unwrap();
             let raw = read_command(buf.as_slice()).unwrap();
             let Some(MediaCommand::Seek(got)) = decode_command(raw) else {
                 panic!("seek frame did not decode");
@@ -377,16 +512,17 @@ mod tests {
         ctl.select_session("Spotify.exe".into(), 0);
         ctl.cycle_session(1);
         ctl.set_preferred_players(vec!["spotify".into(), "vlc".into()]);
-        assert_eq!(
-            *ctl.preferred_players.lock().unwrap(),
-            vec!["spotify".to_string(), "vlc".to_string()]
-        );
 
         let mut buf = Vec::new();
         for _ in 0..3 {
-            write_command(&mut buf, &rx.try_recv().unwrap()).unwrap();
+            write_command(&mut buf, &ctl.next_for_writer(sess).unwrap()).unwrap();
         }
         let mut cursor = buf.as_slice();
+        // Coalesced preference updates are delivered first.
+        assert!(matches!(
+            decode_command(read_command(&mut cursor).unwrap()),
+            Some(MediaCommand::SetPreferredPlayers(ref p)) if p == &["spotify", "vlc"]
+        ));
         assert!(matches!(
             decode_command(read_command(&mut cursor).unwrap()),
             Some(MediaCommand::SelectSession { app_id, occurrence: 0 }) if app_id == "Spotify.exe"
@@ -395,14 +531,20 @@ mod tests {
             decode_command(read_command(&mut cursor).unwrap()),
             Some(MediaCommand::CycleSession(1))
         ));
+
+        // RestorePin roundtrips cleanly too.
+        let mut pin_buf = Vec::new();
+        let pin = PersistedPin { app_id: "Chrome".into(), title: "Track".into() };
+        write_command(&mut pin_buf, &WorkerCommand::RestorePin(pin.clone())).unwrap();
         assert!(matches!(
-            decode_command(read_command(&mut cursor).unwrap()),
-            Some(MediaCommand::SetPreferredPlayers(ref p)) if p == &["spotify", "vlc"]
+            decode_command(read_command(pin_buf.as_slice()).unwrap()),
+            Some(MediaCommand::RestorePin(got)) if got == pin
         ));
 
         // Invalid / oversized frames are rejected cleanly.
         assert!(read_command(&[0, 0, 0, 0][..]).is_err());
         assert!(read_command(&[255, 255, 255, 255][..]).is_err());
         assert!(decode_command(WorkerCommand::Seek(f32::NAN)).is_none());
+        ctl.disconnect_session(sess);
     }
 }

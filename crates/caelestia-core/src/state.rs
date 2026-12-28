@@ -56,39 +56,86 @@ pub fn player_display_name(app_id: &str) -> String {
     if trimmed.is_empty() {
         return "Media".into();
     }
-    let lower = trimmed.to_ascii_lowercase();
-    const KNOWN: &[(&str, &str)] = &[
-        ("spotify", "Spotify"),
-        ("applemusic", "Apple Music"),
-        ("apple music", "Apple Music"),
-        ("youtube music", "YouTube Music"),
-        ("youtubemusic", "YouTube Music"),
-        ("youtube-music", "YouTube Music"),
-        ("tidal", "TIDAL"),
-        ("musicbee", "MusicBee"),
-        ("foobar2000", "foobar2000"),
-        ("zunemusic", "Media Player"),
-        ("microsoft.media.player", "Media Player"),
-        ("vlc", "VLC"),
-        ("discord", "Discord"),
-        ("chrome", "Chrome"),
-        ("msedge", "Edge"),
-        ("microsoftedge", "Edge"),
-        ("firefox", "Firefox"),
-        ("brave", "Brave"),
-        ("vivaldi", "Vivaldi"),
-        ("opera", "Opera"),
-        ("zen", "Zen"),
-        ("arc", "Arc"),
-    ];
-    for &(needle, label) in KNOWN {
-        if lower.contains(needle) {
-            return label.into();
-        }
+
+    // Match known players only against the executable / package leaf, never parent directories.
+    let base = trimmed.rsplit(['\\', '/']).next().unwrap_or(trimmed);
+    let leaf_no_exe = base
+        .strip_suffix(".exe")
+        .or_else(|| base.strip_suffix(".EXE"))
+        .unwrap_or(base);
+    let cleaned_leaf = if let Some((pkg, app)) = leaf_no_exe.split_once('!') {
+        let pkg_base = pkg.split('_').next().unwrap_or(pkg);
+        format!("{pkg_base}.{app}")
+    } else {
+        leaf_no_exe.split('_').next().unwrap_or(leaf_no_exe).to_string()
+    };
+    let tokens: Vec<String> = cleaned_leaf
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .map(|t| t.to_ascii_lowercase())
+        .collect();
+
+    let has_token = |target: &str| tokens.iter().any(|t| t == target);
+    let has_prefix = |prefix: &str| tokens.iter().any(|t| t.starts_with(prefix));
+    let has_seq = |seq: &[&str]| {
+        tokens
+            .windows(seq.len())
+            .any(|w| w.iter().zip(seq).all(|(a, b)| a == b))
+    };
+
+    if has_prefix("spotify") {
+        return "Spotify".into();
+    }
+    if has_prefix("applemusic") || has_seq(&["apple", "music"]) {
+        return "Apple Music".into();
+    }
+    if has_prefix("youtubemusic") || has_seq(&["youtube", "music"]) {
+        return "YouTube Music".into();
+    }
+    if has_token("tidal") {
+        return "TIDAL".into();
+    }
+    if has_token("musicbee") {
+        return "MusicBee".into();
+    }
+    if has_token("foobar2000") {
+        return "foobar2000".into();
+    }
+    if has_token("zunemusic") || has_seq(&["microsoft", "media", "player"]) {
+        return "Media Player".into();
+    }
+    if has_token("vlc") {
+        return "VLC".into();
+    }
+    if has_token("discord") {
+        return "Discord".into();
+    }
+    if has_token("chrome") || has_prefix("googlechrome") {
+        return "Chrome".into();
+    }
+    if has_token("msedge") || has_prefix("microsoftedge") {
+        return "Edge".into();
+    }
+    if has_token("firefox") {
+        return "Firefox".into();
+    }
+    if has_token("brave") {
+        return "Brave".into();
+    }
+    if has_token("vivaldi") {
+        return "Vivaldi".into();
+    }
+    if has_token("opera") || has_token("operagx") || has_token("operabrowser") {
+        return "Opera".into();
+    }
+    if has_token("zen") || has_token("zenbrowser") {
+        return "Zen".into();
+    }
+    if has_token("arc") || has_token("arcbrowser") {
+        return "Arc".into();
     }
 
-    // Handle full paths (`C:\...\App.exe`), UWP AUMIDs (`Pkg_hash!AppId`), and reverse-DNS IDs.
-    let base = trimmed.rsplit(['\\', '/']).next().unwrap_or(trimmed);
+    // Handle UWP AUMIDs (`Pkg_hash!AppId`) and reverse-DNS IDs.
     let candidate = if let Some((pkg, app)) = base.split_once('!') {
         let app_clean = app.trim();
         if !app_clean.is_empty() && !app_clean.eq_ignore_ascii_case("app") {
@@ -414,6 +461,12 @@ mod tests {
         assert_eq!(player_display_name("Microsoft.ZuneMusic_8wekyb3d8bbwe!Microsoft.ZuneMusic"), "Media Player");
         assert_eq!(player_display_name("C:\\Tools\\mpv.exe"), "Mpv");
         assert_eq!(player_display_name("Vendor.CustomPlayer_1234!App"), "CustomPlayer");
+        // Directory-only and incidental substring matches must not misidentify players.
+        assert_eq!(player_display_name("C:\\Tools\\Spotify\\other.exe"), "Other");
+        assert_eq!(player_display_name("Vendor.SearchApp_1234!App"), "SearchApp");
+        assert_eq!(player_display_name("Vendor.FrozenPlayer_1234!App"), "FrozenPlayer");
+        assert_eq!(player_display_name("TheBrowserCompany.Arc_1234!App"), "Arc");
+        assert_eq!(player_display_name("com.github.th-ch.youtube-music"), "YouTube Music");
         assert_eq!(player_display_name(""), "Media");
     }
 
