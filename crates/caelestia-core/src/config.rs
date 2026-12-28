@@ -134,6 +134,9 @@ pub struct MediaConfig {
     /// Show synced lyrics on the Media page. Looking them up sends the song's
     /// title and artist to lrclib.net.
     pub lyrics: bool,
+    /// Media apps to prefer when multiple sessions are active, matched
+    /// case-insensitively against the Windows app ID (earlier wins).
+    pub preferred_players: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -289,7 +292,10 @@ impl Default for WeatherConfig {
 
 impl Default for MediaConfig {
     fn default() -> Self {
-        Self { lyrics: true }
+        Self {
+            lyrics: true,
+            preferred_players: vec!["spotify".into()],
+        }
     }
 }
 
@@ -421,6 +427,10 @@ mod tests {
         assert!(parsed.interaction.hover_dashboard);
         assert_eq!(parsed.launcher.mode, "external");
         assert_eq!(parsed.weather.provider, "open_meteo");
+        assert_eq!(parsed.media.preferred_players, vec!["spotify"]);
+
+        let custom_media = ShellConfig::parse_str("[media]\npreferred_players = [\"spotify\", \"vlc\"]\n").unwrap();
+        assert_eq!(custom_media.media.preferred_players, vec!["spotify", "vlc"]);
 
         let (w1, _, c1, m1) = parsed.resolved_monitor("\\\\.\\DISPLAY1", false);
         assert_eq!(w1, 60.0);

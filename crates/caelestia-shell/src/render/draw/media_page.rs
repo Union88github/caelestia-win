@@ -93,60 +93,122 @@ fn draw_controls(
     let m_title = if snap.media.active { &snap.media.title } else { "Nothing playing" };
     let m_artist = if snap.media.active { &snap.media.artist } else { "Start playback in a media app" };
     let elapsed = snap.media.timeline.as_ref().map_or(0.0, media_timeline_elapsed);
+    let has_switcher = snap.media.sessions.len() > 1;
 
     let (prog_y, trans_y, vol_y) = match lyrics {
         Some(l) if l.synced => {
-            draw_text(
-                dc, fonts, m_title, FAMILY_SANS, dp(22.0),
-                FontEngine::weight_semibold(), DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_FAR,
-                RectF::new(rx, card_r.y + dp(12.0), rw, dp(56.0)), pal.on_surface, true,
-            )?;
-            draw_text(
-                dc, fonts, m_artist, FAMILY_SANS, dp(14.5),
-                FontEngine::weight_normal(), DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
-                RectF::new(rx, card_r.y + dp(72.0), rw, dp(21.0)), pal.primary, false,
-            )?;
+            if has_switcher {
+                let sw_r = RectF::new(rx, card_r.y + dp(10.0), rw, dp(24.0));
+                draw_player_switcher(dc, fonts, pal, sw_r, scale, &snap.media.sessions, hovered_panel_idx, out_hits)?;
+                draw_text(
+                    dc, fonts, m_title, FAMILY_SANS, dp(20.0),
+                    FontEngine::weight_semibold(), DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_FAR,
+                    RectF::new(rx, card_r.y + dp(38.0), rw, dp(44.0)), pal.on_surface, true,
+                )?;
+                draw_text(
+                    dc, fonts, m_artist, FAMILY_SANS, dp(14.0),
+                    FontEngine::weight_normal(), DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
+                    RectF::new(rx, card_r.y + dp(85.0), rw, dp(20.0)), pal.primary, false,
+                )?;
 
-            let mid_top = card_r.y + dp(96.0);
-            let vol_y = card_r.bottom() - dp(74.0);
-            let mid_h = (vol_y - mid_top - dp(4.0)).max(dp(180.0));
-            let pill_r = RectF::new(rx + dp(8.0), mid_top + mid_h * 0.03, rw - dp(16.0), dp(60.0));
-            draw_synced_preview(dc, fonts, pal, pill_r, scale, l, elapsed, hovered_panel_idx, out_hits)?;
+                let mid_top = card_r.y + dp(108.0);
+                let vol_y = card_r.bottom() - dp(74.0);
+                let mid_h = (vol_y - mid_top - dp(4.0)).max(dp(180.0));
+                let pill_r = RectF::new(rx + dp(8.0), mid_top + mid_h * 0.02, rw - dp(16.0), dp(58.0));
+                draw_synced_preview(dc, fonts, pal, pill_r, scale, l, elapsed, hovered_panel_idx, out_hits)?;
 
-            (mid_top + mid_h * 0.38, mid_top + mid_h * 0.77, vol_y)
+                (mid_top + mid_h * 0.38, mid_top + mid_h * 0.77, vol_y)
+            } else {
+                draw_text(
+                    dc, fonts, m_title, FAMILY_SANS, dp(22.0),
+                    FontEngine::weight_semibold(), DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_FAR,
+                    RectF::new(rx, card_r.y + dp(12.0), rw, dp(56.0)), pal.on_surface, true,
+                )?;
+                draw_text(
+                    dc, fonts, m_artist, FAMILY_SANS, dp(14.5),
+                    FontEngine::weight_normal(), DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
+                    RectF::new(rx, card_r.y + dp(72.0), rw, dp(21.0)), pal.primary, false,
+                )?;
+
+                let mid_top = card_r.y + dp(96.0);
+                let vol_y = card_r.bottom() - dp(74.0);
+                let mid_h = (vol_y - mid_top - dp(4.0)).max(dp(180.0));
+                let pill_r = RectF::new(rx + dp(8.0), mid_top + mid_h * 0.03, rw - dp(16.0), dp(60.0));
+                draw_synced_preview(dc, fonts, pal, pill_r, scale, l, elapsed, hovered_panel_idx, out_hits)?;
+
+                (mid_top + mid_h * 0.38, mid_top + mid_h * 0.77, vol_y)
+            }
         }
         Some(_) => {
-            let anchor = card_r.y + inner_h * 0.20;
-            draw_text(
-                dc, fonts, m_title, FAMILY_SANS, dp(23.0),
-                FontEngine::weight_semibold(), DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_FAR,
-                RectF::new(rx, anchor - dp(58.0), rw, dp(58.0)), pal.on_surface, true,
-            )?;
-            draw_text(
-                dc, fonts, m_artist, FAMILY_SANS, dp(14.5),
-                FontEngine::weight_normal(), DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
-                RectF::new(rx, anchor + dp(5.0), rw, dp(22.0)), pal.primary, false,
-            )?;
-            let chip_w = dp(86.0);
-            let chip_h = dp(28.0);
-            let chip_r = RectF::new(rx + (rw - chip_w) * 0.5, anchor + dp(33.0), chip_w, chip_h);
-            draw_lyrics_chip(dc, fonts, pal, chip_r, scale, hovered_panel_idx, out_hits)?;
+            if has_switcher {
+                let sw_r = RectF::new(rx, card_r.y + dp(12.0), rw, dp(26.0));
+                draw_player_switcher(dc, fonts, pal, sw_r, scale, &snap.media.sessions, hovered_panel_idx, out_hits)?;
+                draw_text(
+                    dc, fonts, m_title, FAMILY_SANS, dp(22.0),
+                    FontEngine::weight_semibold(), DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_FAR,
+                    RectF::new(rx, card_r.y + dp(44.0), rw, dp(52.0)), pal.on_surface, true,
+                )?;
+                draw_text(
+                    dc, fonts, m_artist, FAMILY_SANS, dp(14.5),
+                    FontEngine::weight_normal(), DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
+                    RectF::new(rx, card_r.y + dp(100.0), rw, dp(21.0)), pal.primary, false,
+                )?;
+                let chip_w = dp(86.0);
+                let chip_h = dp(28.0);
+                let chip_r = RectF::new(rx + (rw - chip_w) * 0.5, card_r.y + dp(126.0), chip_w, chip_h);
+                draw_lyrics_chip(dc, fonts, pal, chip_r, scale, hovered_panel_idx, out_hits)?;
 
-            (card_r.y + inner_h * 0.435, card_r.y + inner_h * 0.66, card_r.bottom() - dp(76.0))
+                (card_r.y + inner_h * 0.44, card_r.y + inner_h * 0.665, card_r.bottom() - dp(76.0))
+            } else {
+                let anchor = card_r.y + inner_h * 0.20;
+                draw_text(
+                    dc, fonts, m_title, FAMILY_SANS, dp(23.0),
+                    FontEngine::weight_semibold(), DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_FAR,
+                    RectF::new(rx, anchor - dp(58.0), rw, dp(58.0)), pal.on_surface, true,
+                )?;
+                draw_text(
+                    dc, fonts, m_artist, FAMILY_SANS, dp(14.5),
+                    FontEngine::weight_normal(), DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
+                    RectF::new(rx, anchor + dp(5.0), rw, dp(22.0)), pal.primary, false,
+                )?;
+                let chip_w = dp(86.0);
+                let chip_h = dp(28.0);
+                let chip_r = RectF::new(rx + (rw - chip_w) * 0.5, anchor + dp(33.0), chip_w, chip_h);
+                draw_lyrics_chip(dc, fonts, pal, chip_r, scale, hovered_panel_idx, out_hits)?;
+
+                (card_r.y + inner_h * 0.435, card_r.y + inner_h * 0.66, card_r.bottom() - dp(76.0))
+            }
         }
         None => {
-            draw_text(
-                dc, fonts, m_title, FAMILY_SANS, dp(24.0),
-                FontEngine::weight_semibold(), DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_FAR,
-                RectF::new(rx, card_r.y + inner_h * 0.23 - dp(62.0), rw, dp(62.0)), pal.on_surface, true,
-            )?;
-            draw_text(
-                dc, fonts, m_artist, FAMILY_SANS, dp(15.0),
-                FontEngine::weight_normal(), DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
-                RectF::new(rx, card_r.y + inner_h * 0.23 + dp(6.0), rw, dp(24.0)), pal.primary, false,
-            )?;
+            if has_switcher {
+                let sw_r = RectF::new(rx, card_r.y + dp(14.0), rw, dp(26.0));
+                draw_player_switcher(dc, fonts, pal, sw_r, scale, &snap.media.sessions, hovered_panel_idx, out_hits)?;
+                draw_text(
+                    dc, fonts, m_title, FAMILY_SANS, dp(23.0),
+                    FontEngine::weight_semibold(), DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_FAR,
+                    RectF::new(rx, card_r.y + inner_h * 0.255 - dp(58.0), rw, dp(58.0)), pal.on_surface, true,
+                )?;
+                draw_text(
+                    dc, fonts, m_artist, FAMILY_SANS, dp(15.0),
+                    FontEngine::weight_normal(), DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
+                    RectF::new(rx, card_r.y + inner_h * 0.255 + dp(5.0), rw, dp(22.0)), pal.primary, false,
+                )?;
 
-            (card_r.y + inner_h * 0.415, card_r.y + inner_h * 0.645, card_r.bottom() - dp(78.0))
+                (card_r.y + inner_h * 0.43, card_r.y + inner_h * 0.65, card_r.bottom() - dp(78.0))
+            } else {
+                draw_text(
+                    dc, fonts, m_title, FAMILY_SANS, dp(24.0),
+                    FontEngine::weight_semibold(), DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_FAR,
+                    RectF::new(rx, card_r.y + inner_h * 0.23 - dp(62.0), rw, dp(62.0)), pal.on_surface, true,
+                )?;
+                draw_text(
+                    dc, fonts, m_artist, FAMILY_SANS, dp(15.0),
+                    FontEngine::weight_normal(), DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
+                    RectF::new(rx, card_r.y + inner_h * 0.23 + dp(6.0), rw, dp(24.0)), pal.primary, false,
+                )?;
+
+                (card_r.y + inner_h * 0.415, card_r.y + inner_h * 0.645, card_r.bottom() - dp(78.0))
+            }
         }
     };
 
@@ -217,6 +279,184 @@ fn draw_controls(
         Hover { index: hovered_panel_idx, strength: 1.0 },
         out_hits,
     )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_player_switcher(
+    dc: &ID2D1DeviceContext,
+    fonts: &FontEngine,
+    pal: &M3DarkPalette,
+    row_r: RectF,
+    scale: f32,
+    sessions: &[caelestia_core::state::MediaSessionInfo],
+    hovered_panel_idx: Option<usize>,
+    out_hits: &mut Vec<PanelHitRegion>,
+) -> Result<()> {
+    let dp = |v: f32| v * scale;
+    let rad = row_r.h * 0.5;
+    if sessions.len() <= 3 {
+        let gap = dp(6.0);
+        let usable = (row_r.w - dp(12.0)).max(dp(120.0));
+        let max_chip_w = ((usable - gap * (sessions.len() - 1) as f32) / sessions.len() as f32).max(dp(56.0));
+        let fmt = fonts.create_format(
+            FAMILY_SANS,
+            dp(12.0),
+            FontEngine::weight_semibold(),
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            false,
+        )?;
+        let mut widths = Vec::with_capacity(sessions.len());
+        for s in sessions {
+            let layout = fonts.layout(&fmt, &s.name, max_chip_w, row_r.h)?;
+            let mut metrics = Default::default();
+            unsafe { layout.GetMetrics(&mut metrics)? };
+            let dot_extra = if s.playing { dp(11.0) } else { 0.0 };
+            let w = (metrics.width + dp(24.0) + dot_extra).clamp(dp(64.0).min(max_chip_w), max_chip_w);
+            widths.push(w);
+        }
+        let total_w = widths.iter().sum::<f32>() + gap * (sessions.len() - 1) as f32;
+        let mut x = row_r.x + (row_r.w - total_w) * 0.5;
+        for (s, cw) in sessions.iter().zip(widths) {
+            let chip_r = RectF::new(x, row_r.y, cw, row_r.h);
+            let hovered = hovered_panel_idx == Some(out_hits.len());
+            let fill = if s.selected { pal.primary_container } else { pal.surface_container_high.with_alpha(0.82) };
+            let rim_col = if s.selected {
+                pal.primary.with_alpha(0.55)
+            } else {
+                pal.outline_variant.with_alpha(if hovered { 0.55 } else { 0.30 })
+            };
+            let bg = brush(dc, fill)?;
+            let rim = brush(dc, rim_col)?;
+            let rr = rrect(chip_r, rad);
+            unsafe {
+                dc.FillRoundedRectangle(&rr, &bg);
+                if hovered {
+                    let wash = brush(dc, pal.primary.with_alpha(if s.selected { 0.08 } else { 0.14 }))?;
+                    dc.FillRoundedRectangle(&rr, &wash);
+                }
+                dc.DrawRoundedRectangle(&rr, &rim, dp(1.0).max(1.0), None);
+            }
+            let text_col = if s.selected {
+                pal.on_primary_container
+            } else if hovered {
+                pal.primary
+            } else {
+                pal.on_surface_variant
+            };
+            let weight = if s.selected { FontEngine::weight_semibold() } else { FontEngine::weight_medium() };
+            if s.playing {
+                let dot_col = if s.selected { pal.on_primary_container } else { pal.primary };
+                let dot = brush(dc, dot_col)?;
+                unsafe {
+                    dc.FillEllipse(
+                        &D2D1_ELLIPSE {
+                            point: Vector2::new(chip_r.x + dp(11.5), chip_r.y + chip_r.h * 0.5),
+                            radiusX: dp(2.75),
+                            radiusY: dp(2.75),
+                        },
+                        &dot,
+                    );
+                }
+                draw_text(
+                    dc,
+                    fonts,
+                    &s.name,
+                    FAMILY_SANS,
+                    dp(12.0),
+                    weight,
+                    DWRITE_TEXT_ALIGNMENT_CENTER,
+                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                    RectF::new(chip_r.x + dp(18.0), chip_r.y, (chip_r.w - dp(25.0)).max(dp(16.0)), chip_r.h),
+                    text_col,
+                    false,
+                )?;
+            } else {
+                draw_text(
+                    dc,
+                    fonts,
+                    &s.name,
+                    FAMILY_SANS,
+                    dp(12.0),
+                    weight,
+                    DWRITE_TEXT_ALIGNMENT_CENTER,
+                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                    RectF::new(chip_r.x + dp(8.0), chip_r.y, (chip_r.w - dp(16.0)).max(dp(16.0)), chip_r.h),
+                    text_col,
+                    false,
+                )?;
+            }
+            out_hits.push(PanelHitRegion {
+                rect: chip_r,
+                action: PanelClickAction::MediaSelectSession {
+                    app_id: s.app_id.clone(),
+                    occurrence: s.occurrence,
+                },
+            });
+            x += cw + gap;
+        }
+        return Ok(());
+    }
+
+    // 4+ sessions: compact pill with previous / next cycle arrows.
+    let pill_w = dp(224.0).min((row_r.w - dp(12.0)).max(dp(140.0)));
+    let pill_r = RectF::new(row_r.x + (row_r.w - pill_w) * 0.5, row_r.y, pill_w, row_r.h);
+    let bg = brush(dc, pal.surface_container_high.with_alpha(0.84))?;
+    let rim = brush(dc, pal.outline_variant.with_alpha(0.32))?;
+    let rr = rrect(pill_r, rad);
+    unsafe {
+        dc.FillRoundedRectangle(&rr, &bg);
+        dc.DrawRoundedRectangle(&rr, &rim, dp(1.0).max(1.0), None);
+    }
+
+    let arrow_w = dp(28.0);
+    let prev_r = RectF::new(pill_r.x, pill_r.y, arrow_w, pill_r.h);
+    let next_r = RectF::new(pill_r.right() - arrow_w, pill_r.y, arrow_w, pill_r.h);
+    for (btn_r, glyph, delta) in [(prev_r, "chevron_left", -1i8), (next_r, "chevron_right", 1i8)] {
+        let hovered = hovered_panel_idx == Some(out_hits.len());
+        if hovered {
+            let wash = brush(dc, pal.primary.with_alpha(0.16))?;
+            unsafe { dc.FillRoundedRectangle(&rrect(btn_r, rad), &wash) };
+        }
+        draw_text(
+            dc,
+            fonts,
+            glyph,
+            FAMILY_ICONS,
+            dp(16.0),
+            FontEngine::weight_normal(),
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            btn_r,
+            if hovered { pal.primary } else { pal.on_surface_variant },
+            false,
+        )?;
+        out_hits.push(PanelHitRegion {
+            rect: btn_r,
+            action: PanelClickAction::MediaCycleSession(delta),
+        });
+    }
+
+    let (sel_idx, sel) = sessions
+        .iter()
+        .enumerate()
+        .find(|(_, s)| s.selected)
+        .unwrap_or((0, &sessions[0]));
+    let label = format!("{} · {}/{}", sel.name, sel_idx + 1, sessions.len());
+    draw_text(
+        dc,
+        fonts,
+        &label,
+        FAMILY_SANS,
+        dp(12.0),
+        FontEngine::weight_semibold(),
+        DWRITE_TEXT_ALIGNMENT_CENTER,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        RectF::new(prev_r.right(), pill_r.y, (next_r.x - prev_r.right()).max(dp(20.0)), pill_r.h),
+        pal.on_surface,
+        false,
+    )?;
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -852,6 +1092,129 @@ mod tests {
                 assert_eq!(has_toggle, enabled);
                 assert!(has_play);
                 assert_eq!(has_seek, enabled && open && can_seek && lyr.is_some_and(|l| l.synced));
+            }
+
+            // Multi-session switcher chips (2 players and 4 players) across controls & overview.
+            let two_sessions = MediaState {
+                sessions: vec![
+                    caelestia_core::state::MediaSessionInfo {
+                        app_id: "Spotify.exe".into(),
+                        occurrence: 0,
+                        name: "Spotify".into(),
+                        playing: true,
+                        selected: true,
+                    },
+                    caelestia_core::state::MediaSessionInfo {
+                        app_id: "Chrome".into(),
+                        occurrence: 0,
+                        name: "Chrome".into(),
+                        playing: true,
+                        selected: false,
+                    },
+                ],
+                ..base_media.clone()
+            };
+            let four_sessions = MediaState {
+                sessions: vec![
+                    caelestia_core::state::MediaSessionInfo {
+                        app_id: "Spotify.exe".into(),
+                        occurrence: 0,
+                        name: "Spotify".into(),
+                        playing: true,
+                        selected: true,
+                    },
+                    caelestia_core::state::MediaSessionInfo {
+                        app_id: "Chrome".into(),
+                        occurrence: 0,
+                        name: "Chrome".into(),
+                        playing: true,
+                        selected: false,
+                    },
+                    caelestia_core::state::MediaSessionInfo {
+                        app_id: "firefox.exe".into(),
+                        occurrence: 0,
+                        name: "Firefox".into(),
+                        playing: false,
+                        selected: false,
+                    },
+                    caelestia_core::state::MediaSessionInfo {
+                        app_id: "vlc.exe".into(),
+                        occurrence: 0,
+                        name: "VLC".into(),
+                        playing: false,
+                        selected: false,
+                    },
+                ],
+                ..base_media.clone()
+            };
+            for (tab, media_ref, lyr) in [
+                (0u8, &two_sessions, None),
+                (1u8, &two_sessions, None),
+                (1u8, &two_sessions, Some(&synced)),
+                (1u8, &two_sessions, Some(&unsynced)),
+                (1u8, &four_sessions, None),
+            ] {
+                config.media.lyrics = true;
+                let mut dash = Dashboard::new(1920., 1080., 1., 1770.);
+                dash.select(tab);
+                dash.step(1.0);
+                let (dw, dh) = dash.size();
+                let bmp = wic.CreateBitmap(dw as u32, dh as u32, &GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad)?;
+                let target = factory.CreateWicBitmapRenderTarget(&bmp, &D2D1_RENDER_TARGET_PROPERTIES::default())?;
+                let dc: ID2D1DeviceContext = target.cast()?;
+                let snap = RenderSnapshot {
+                    palette: &palette,
+                    wall_luminance: 0.18,
+                    config: &config,
+                    motionwm: &Default::default(),
+                    audio: &audio,
+                    media: media_ref,
+                    network: &Default::default(),
+                    bluetooth: &Default::default(),
+                    battery: &Default::default(),
+                    lock_keys: &Default::default(),
+                    weather: &Default::default(),
+                    gauges: &Default::default(),
+                    notifications: &[],
+                    tray_icons: &[],
+                    active_icon: None,
+                    active_preview: None,
+                    brightness_pct: 0.6,
+                    wifi_radio: None,
+                    keep_awake: false,
+                    wifi: &Default::default(),
+                    bluetooth_devices: &[],
+                    lyrics: lyr,
+                    spectrum: &spectrum,
+                };
+                let mut hits = Vec::new();
+                dc.BeginDraw();
+                draw_dashboard_panel(
+                    &dc, POINT::default(), 0, &fonts, &snap, &dash, &RenderCache::default(),
+                    &PlaybackMotion::new(true), 0, 0.5, 0.4, 18., 31., 49., None, &mut hits,
+                )?;
+                dc.EndDraw(None, None)?;
+
+                for hit in &hits {
+                    assert!(hit.rect.x >= 0. && hit.rect.y >= 0. && hit.rect.right() <= dw && hit.rect.bottom() <= dh);
+                }
+                if tab == 0 {
+                    // Overview cycle pill appears before DashTab(1) so clicks switch players first.
+                    let cycle_pos = hits.iter().position(|h| h.action == PanelClickAction::MediaCycleSession(1)).unwrap();
+                    let tab_pos = hits.iter().rposition(|h| h.action == PanelClickAction::DashTab(1)).unwrap();
+                    assert!(cycle_pos < tab_pos);
+                } else if media_ref.sessions.len() <= 3 {
+                    let chips: Vec<_> = hits
+                        .iter()
+                        .filter(|h| matches!(h.action, PanelClickAction::MediaSelectSession { .. }))
+                        .collect();
+                    assert_eq!(chips.len(), 2);
+                    assert!(chips[0].rect.right() < chips[1].rect.x);
+                } else {
+                    let prev = hits.iter().find(|h| h.action == PanelClickAction::MediaCycleSession(-1)).unwrap();
+                    let next = hits.iter().find(|h| h.action == PanelClickAction::MediaCycleSession(1)).unwrap();
+                    assert!(prev.rect.right() < next.rect.x);
+                }
             }
             CoUninitialize();
         }
