@@ -115,7 +115,11 @@ impl Slide {
                     hits: regions,
                 });
             }
-            if let Some(page) = &self.pages[i] {
+            if dx.is_none() && i != selected {
+                if let Some(page) = self.pages[i].take() {
+                    let _ = self.viewport.Children()?.Remove(&page.body);
+                }
+            } else if let Some(page) = &self.pages[i] {
                 page.body.SetIsVisible(dx.is_some())?;
                 if let Some(dx) = dx {
                     page.body.SetOffset(Vector3::new(*dx, split, 0.))?;

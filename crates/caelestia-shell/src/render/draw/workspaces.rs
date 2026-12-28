@@ -15,24 +15,24 @@ pub struct WorkspaceInk {
 
 impl WorkspaceInk {
     pub(super) fn layout(
-        monitor: Option<&MotionWmMonitorState>, compact: bool, width: f32, scale: f32, palette: &M3DarkPalette,
-    ) -> Self {
+        monitor: &MotionWmMonitorState, compact: bool, width: f32, scale: f32, palette: &M3DarkPalette,
+    ) -> Option<Self> {
+        if monitor.workspaces.is_empty() {
+            return None;
+        }
         let inset = (if compact { 5. } else { 6. }) * scale;
         let diameter = (width - 2. * inset).max(scale);
         let icon_size = (if compact { 14. } else { 18. }) * scale;
         // Use MotionWM's first window consistently even while switching focus.
-        let icons: Vec<_> = match monitor {
-            Some(m) => m.workspaces.iter().map(|w| {
-                w.window_processes.first().map(|process| app_category_icon(process))
-            }).collect(),
-            None => vec![None; 5],
-        };
+        let icons: Vec<_> = monitor.workspaces.iter().map(|w| {
+            w.window_processes.first().map(|process| app_category_icon(process))
+        }).collect();
         let count = icons.len() as f32;
         let height = 2. * inset + count * diameter + (count - 1.) * 2. * scale;
-        Self {
+        Some(Self {
             bounds: RectF::new(0., 0., diameter, height),
             scale, icons, icon_size, inset, fill: palette.primary, ink: palette.on_primary,
-        }
+        })
     }
 
     fn top(&self, index: usize) -> f32 {
@@ -99,6 +99,7 @@ impl WorkspaceInk {
 
 #[test]
 fn extra_windows_do_not_add_icons_or_move_workspaces() {
+    let empty = MotionWmMonitorState::default();
     let mut monitor = MotionWmMonitorState::default();
     monitor.workspaces = vec![Default::default(); 3];
     monitor.workspaces[0].window_processes = vec!["chrome".into()];
@@ -106,7 +107,8 @@ fn extra_windows_do_not_add_icons_or_move_workspaces() {
     let palette = M3DarkPalette::caelestia_default();
     for scale in [1., 1.25, 1.75, 2.] {
         for (compact, width, diameter) in [(false, 40., 28.), (true, 30., 20.)] {
-            let ink = WorkspaceInk::layout(Some(&monitor), compact, width * scale, scale, &palette);
+            assert!(WorkspaceInk::layout(&empty, compact, width * scale, scale, &palette).is_none());
+            let ink = WorkspaceInk::layout(&monitor, compact, width * scale, scale, &palette).unwrap();
             assert_eq!(ink.icons, [Some("web"), None, Some("code")]);
             let slots: Vec<_> = ink.slots().collect();
             assert!(slots.iter().all(|s| s.h == diameter * scale && s.w == s.h));

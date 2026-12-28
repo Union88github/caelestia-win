@@ -9,7 +9,7 @@
 use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
 use std::sync::{Arc, Weak};
-use windows::core::{Result, PCWSTR};
+use windows::core::{Interface, Result, PCWSTR};
 use windows::Win32::Foundation::POINT;
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED,
@@ -19,10 +19,11 @@ use windows::Win32::Graphics::Direct2D::Common::{
 use windows::Win32::Graphics::Direct2D::{
     Common::D2D1_GRADIENT_STOP, D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2, ID2D1GradientStopCollection,
     ID2D1RenderTarget,
-    ID2D1Bitmap1, ID2D1DeviceContext, ID2D1SolidColorBrush, ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-    D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_LARGE, D2D1_ARC_SIZE_SMALL, D2D1_BITMAP_OPTIONS_NONE,
-    D2D1_BITMAP_PROPERTIES1, D2D1_CAP_STYLE_ROUND, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE,
-    D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1,
+    ID2D1Bitmap1, ID2D1BitmapBrush1, ID2D1DeviceContext, ID2D1SolidColorBrush, ID2D1StrokeStyle,
+    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_LARGE, D2D1_ARC_SIZE_SMALL,
+    D2D1_BITMAP_BRUSH_PROPERTIES1, D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_PROPERTIES1,
+    D2D1_BRUSH_PROPERTIES, D2D1_CAP_STYLE_ROUND, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE,
+    D2D1_INTERPOLATION_MODE_LINEAR, D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1,
     D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES, D2D1_SWEEP_DIRECTION_CLOCKWISE,
     D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
 };
@@ -199,8 +200,58 @@ fn col(c: Rgba) -> D2D1_COLOR_F {
     D2D1_COLOR_F { r: f[0], g: f[1], b: f[2], a: f[3] }
 }
 
+thread_local! {
+    static BRUSH_CACHE: RefCell<Option<(usize, Vec<(u32, ID2D1SolidColorBrush)>)>> =
+        const { RefCell::new(None) };
+}
+
+/// Scopes per-ARGB solid color brushes to a single paint call so no COM brush
+/// reference ever outlives `EndDraw` or the borrowed `ID2D1DeviceContext`.
+struct BrushScope {
+    prev: Option<(usize, Vec<(u32, ID2D1SolidColorBrush)>)>,
+}
+
+impl BrushScope {
+    fn enter(dc: &ID2D1DeviceContext) -> Self {
+        let prev = BRUSH_CACHE.with(|cell| {
+            cell.borrow_mut().replace((dc.as_raw() as usize, Vec::with_capacity(24)))
+        });
+        Self { prev }
+    }
+}
+
+impl Drop for BrushScope {
+    fn drop(&mut self) {
+        let prev = self.prev.take();
+        BRUSH_CACHE.with(|cell| {
+            *cell.borrow_mut() = prev;
+        });
+    }
+}
+
 fn brush(dc: &ID2D1DeviceContext, c: Rgba) -> Result<ID2D1SolidColorBrush> {
-    unsafe { dc.CreateSolidColorBrush(&col(c), None) }
+    let key = c.to_argb();
+    let dc_ptr = dc.as_raw() as usize;
+    if let Some(hit) = BRUSH_CACHE.with(|cell| {
+        let borrow = cell.borrow();
+        let (owner, entries) = borrow.as_ref()?;
+        if *owner != dc_ptr {
+            return None;
+        }
+        entries.iter().find(|(k, _)| *k == key).map(|(_, b)| b.clone())
+    }) {
+        return Ok(hit);
+    }
+    let created = unsafe { dc.CreateSolidColorBrush(&col(c), None)? };
+    BRUSH_CACHE.with(|cell| {
+        if let Some((owner, entries)) = cell.borrow_mut().as_mut()
+            && *owner == dc_ptr
+            && entries.len() < 128
+        {
+            entries.push((key, created.clone()));
+        }
+    });
+    Ok(created)
 }
 
 fn rect_d2d(r: RectF) -> D2D_RECT_F {
@@ -286,6 +337,18 @@ impl RenderCache {
         self.album.take();
     }
 
+    /// Releases heavy dashboard/panel GPU & CPU caches while all panels are closed and idle.
+    pub fn trim_idle(&mut self) {
+        self.harbor.take();
+        self.mountains.take();
+        self.companion.take();
+        self.portrait.take();
+        self.album.take();
+        self.icons.borrow_mut().retain(|(source, _)| source.strong_count() > 0);
+        self.ramps.borrow_mut().clear();
+        media_scene::clear_backdrop();
+    }
+
     fn icon(&self, dc: &ID2D1DeviceContext, icon: &SharedBitmap) -> Result<ID2D1Bitmap1> {
         let mut icons = self.icons.borrow_mut();
         // The Weak keeps the allocation reserved, so an equal address is the same icon.
@@ -369,7 +432,7 @@ fn draw_bitmap(dc: &ID2D1DeviceContext, bmp: &ID2D1Bitmap1, dst: RectF) -> Resul
             bmp,
             Some(&rect_d2d(snapped)),
             1.0,
-            D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+            D2D1_INTERPOLATION_MODE_LINEAR,
             None,
             None,
         );
@@ -498,10 +561,13 @@ pub fn draw_bar(
                 non_empty_count += 1;
             }
             "workspaces" => {
-                let ink = WorkspaceInk::layout(monitor, compact, inner_w, scale, pal);
-                fixed_h += ink.bounds.h;
-                workspace = Some(ink);
-                non_empty_count += 1;
+                if let Some(ink) = monitor.and_then(|m| WorkspaceInk::layout(m, compact, inner_w, scale, pal)) {
+                    fixed_h += ink.bounds.h;
+                    workspace = Some(ink);
+                    non_empty_count += 1;
+                } else {
+                    ws_trail.reset();
+                }
             }
             "active_window" => {
                 active_win_present = true;
@@ -553,6 +619,7 @@ pub fn draw_bar(
         0.0
     };
 
+    let _brushes = BrushScope::enter(dc);
     unsafe {
         dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
         dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
@@ -589,17 +656,17 @@ pub fn draw_bar(
                 y += r.h + mod_spacing;
             }
             "workspaces" => {
-                let Some(ink) = workspace.as_mut() else { continue };
+                let (Some(ink), Some(m)) = (workspace.as_mut(), monitor) else { continue };
                 let ws_pill_h = ink.bounds.h;
                 let pill = RectF::new(left_x, y, inner_w, ws_pill_h);
                 let bg = brush(dc, pill_bg)?;
                 unsafe { dc.FillRoundedRectangle(&rrect(pill, inner_w * 0.5), &bg) };
 
-                let active = monitor.map_or(0, |m| m.active_workspace_idx.min(m.workspaces.len() - 1));
+                let active = m.active_workspace_idx.min(m.workspaces.len() - 1);
                 ink.place(pill, active, ws_trail, snap.config.bar.workspace_trail);
                 ink.draw_base(dc, fonts, pal, layers.is_none().then_some(active))?;
                 for (i, rect) in ink.slots().enumerate() {
-                    let name = monitor.map_or_else(|| (i + 1).to_string(), |m| m.workspaces[i].name.clone());
+                    let name = m.workspaces[i].name.clone();
                     highlight(out_hits.len(), rect, pal.primary);
                     out_hits.push(HitRegion {
                         rect: RectF::new(0., rect.y, bar_w_px, rect.h),
@@ -848,9 +915,79 @@ mod media_scene;
 mod playback;
 pub use playback::PlaybackMotion;
 pub use panels::{
-    draw_notifications_panel, draw_osd_panel, draw_popout_panel, draw_session_panel, bluetooth_rows, notification_max_scroll,
-    notification_panel_height, popout_size, wifi_rows, Hover, PopoutContent,
+    bluetooth_rows, notification_max_scroll, notification_panel_height, popout_size, wifi_rows, Hover, PopoutContent,
 };
+
+#[allow(clippy::too_many_arguments)]
+pub fn draw_popout_panel(
+    dc: &ID2D1DeviceContext,
+    offset: POINT,
+    fonts: &FontEngine,
+    cache: &RenderCache,
+    snap: &RenderSnapshot<'_>,
+    kind: PopoutKind,
+    w: f32,
+    h: f32,
+    scale: f32,
+    hover_tray: Option<usize>,
+    switch: f32,
+    hover: Hover,
+    hits: &mut Vec<PanelHitRegion>,
+) -> Result<()> {
+    let _brushes = BrushScope::enter(dc);
+    panels::draw_popout_panel(dc, offset, fonts, cache, snap, kind, w, h, scale, hover_tray, switch, hover, hits)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn draw_session_panel(
+    dc: &ID2D1DeviceContext,
+    offset: POINT,
+    fonts: &FontEngine,
+    snap: &RenderSnapshot<'_>,
+    w: f32,
+    h: f32,
+    scale: f32,
+    switch: f32,
+    hover: Hover,
+    hits: &mut Vec<PanelHitRegion>,
+) -> Result<()> {
+    let _brushes = BrushScope::enter(dc);
+    panels::draw_session_panel(dc, offset, fonts, snap, w, h, scale, switch, hover, hits)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn draw_osd_panel(
+    dc: &ID2D1DeviceContext,
+    offset: POINT,
+    fonts: &FontEngine,
+    snap: &RenderSnapshot<'_>,
+    kind: OsdKind,
+    w: f32,
+    h: f32,
+    scale: f32,
+) -> Result<()> {
+    let _brushes = BrushScope::enter(dc);
+    panels::draw_osd_panel(dc, offset, fonts, snap, kind, w, h, scale)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn draw_notifications_panel(
+    dc: &ID2D1DeviceContext,
+    offset: POINT,
+    fonts: &FontEngine,
+    snap: &RenderSnapshot<'_>,
+    toast: Option<&NotificationItem>,
+    expanded: &[String],
+    first: usize,
+    w: f32,
+    h: f32,
+    scale: f32,
+    hover: Hover,
+    hits: &mut Vec<PanelHitRegion>,
+) -> Result<()> {
+    let _brushes = BrushScope::enter(dc);
+    panels::draw_notifications_panel(dc, offset, fonts, snap, toast, expanded, first, w, h, scale, hover, hits)
+}
 
 use super::dashboard::{Dashboard, HEADER_TABS, SETTINGS_TAB};
 
@@ -873,6 +1010,7 @@ pub fn draw_dashboard_panel(
     out_hits: &mut Vec<PanelHitRegion>,
 ) -> Result<()> {
     out_hits.clear();
+    let _brushes = BrushScope::enter(dc);
     let pal = snap.palette;
     let frame = dashboard.frame();
     let (w, h) = dashboard.size();
@@ -1033,7 +1171,9 @@ pub fn draw_dashboard_panel(
         let cal_x = dt_rect.right() + gap;
         let cal_w = (res_x - cal_x - gap).max(dp(180.0));
         let cal_rect = RectF::new(cal_x, row1_y, cal_w, row1_h);
-        fill_m3_card(dc, cal_rect, dp(20.0), card_bg, card_rim, scale)?;
+        if cal_rect.right() + 2. > left {
+            fill_m3_card(dc, cal_rect, dp(20.0), card_bg, card_rim, scale)?;
+        }
         draw_calendar_card(dc, fonts, pal, cal_rect, scale, cal_month_offset, hovered_panel_idx, out_hits, left)?;
 
         // Now playing with timeline progress around the cover.
@@ -1277,26 +1417,41 @@ fn draw_rounded_bgra_bitmap(
     draw_rounded_bitmap(dc, &upload_bitmap(dc, w, h, bgra)?, dst, rad)
 }
 
-fn draw_rounded_bitmap(dc: &ID2D1DeviceContext, bitmap: &ID2D1Bitmap1, dst: RectF, rad: f32) -> Result<()> {
-    let factory = unsafe { dc.GetFactory()? };
-    let clip_geom = unsafe { factory.CreateRoundedRectangleGeometry(&rrect(dst, rad))? };
-    let mut params = D2D1_LAYER_PARAMETERS1 {
-        contentBounds: rect_d2d(dst),
-        geometricMask: std::mem::ManuallyDrop::new(Some(clip_geom.into())),
-        maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-        maskTransform: Matrix3x2::identity(),
-        opacity: 1.0,
-        opacityBrush: std::mem::ManuallyDrop::new(None),
-        layerOptions: D2D1_LAYER_OPTIONS1_NONE,
+fn bitmap_brush(
+    dc: &ID2D1DeviceContext,
+    bitmap: &ID2D1Bitmap1,
+    dst: RectF,
+) -> Result<ID2D1BitmapBrush1> {
+    let snapped = RectF::new(
+        dst.x.round(),
+        dst.y.round(),
+        dst.w.round().max(1.0),
+        dst.h.round().max(1.0),
+    );
+    let sz = unsafe { bitmap.GetSize() };
+    let bmp_props = D2D1_BITMAP_BRUSH_PROPERTIES1 {
+        extendModeX: D2D1_EXTEND_MODE_CLAMP,
+        extendModeY: D2D1_EXTEND_MODE_CLAMP,
+        interpolationMode: D2D1_INTERPOLATION_MODE_LINEAR,
     };
-    unsafe { dc.PushLayer(&params, None) };
-    let res = draw_bitmap(dc, bitmap, dst);
-    unsafe {
-        dc.PopLayer();
-        // The binding uses ManuallyDrop for COM fields in this C struct.
-        std::mem::ManuallyDrop::drop(&mut params.geometricMask);
-    }
-    res
+    let brush_props = D2D1_BRUSH_PROPERTIES {
+        opacity: 1.0,
+        transform: Matrix3x2 {
+            M11: snapped.w / sz.width.max(1.0),
+            M12: 0.0,
+            M21: 0.0,
+            M22: snapped.h / sz.height.max(1.0),
+            M31: snapped.x,
+            M32: snapped.y,
+        },
+    };
+    unsafe { dc.CreateBitmapBrush(bitmap, Some(&bmp_props), Some(&brush_props)) }
+}
+
+fn draw_rounded_bitmap(dc: &ID2D1DeviceContext, bitmap: &ID2D1Bitmap1, dst: RectF, rad: f32) -> Result<()> {
+    let br = bitmap_brush(dc, bitmap, dst)?;
+    unsafe { dc.FillRoundedRectangle(&rrect(dst, rad), &br) };
+    Ok(())
 }
 
 // Submit the original vertices in batches instead of calling COM for every edge.
@@ -1367,23 +1522,10 @@ fn draw_scalloped_bgra_bitmap(
     cy: f32,
     max_r: f32,
 ) -> Result<()> {
-    let mut params = D2D1_LAYER_PARAMETERS1 {
-        contentBounds: rect_d2d(RectF::new(cx - max_r, cy - max_r, max_r * 2.0, max_r * 2.0)),
-        geometricMask: std::mem::ManuallyDrop::new(Some(clip_geom.into())),
-        maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-        maskTransform: Matrix3x2::identity(),
-        opacity: 1.0,
-        opacityBrush: std::mem::ManuallyDrop::new(None),
-        layerOptions: D2D1_LAYER_OPTIONS1_NONE,
-    };
-    unsafe { dc.PushLayer(&params, None) };
-    let res = draw_bitmap(dc, bitmap, RectF::new(cx - max_r, cy - max_r, max_r * 2.0, max_r * 2.0));
-    unsafe {
-        dc.PopLayer();
-        // The binding uses ManuallyDrop for COM fields in this C struct.
-        std::mem::ManuallyDrop::drop(&mut params.geometricMask);
-    }
-    res
+    let dst = RectF::new(cx - max_r, cy - max_r, max_r * 2.0, max_r * 2.0);
+    let br = bitmap_brush(dc, bitmap, dst)?;
+    unsafe { dc.FillGeometry(&clip_geom, &br, None) };
+    Ok(())
 }
 
 fn media_timeline_elapsed(timeline: &MediaTimeline) -> f64 {
@@ -1536,31 +1678,15 @@ fn draw_circular_bgra_bitmap(
     cy: f32,
     r: f32,
 ) -> Result<()> {
-    let factory = unsafe { dc.GetFactory()? };
-    let clip_geom = unsafe {
-        factory.CreateEllipseGeometry(&D2D1_ELLIPSE {
-            point: Vector2::new(cx, cy),
-            radiusX: r,
-            radiusY: r,
-        })?
+    let dst = RectF::new(cx - r, cy - r, r * 2.0, r * 2.0);
+    let br = bitmap_brush(dc, bitmap, dst)?;
+    let ellipse = D2D1_ELLIPSE {
+        point: Vector2::new(cx, cy),
+        radiusX: r,
+        radiusY: r,
     };
-    let mut params = D2D1_LAYER_PARAMETERS1 {
-        contentBounds: rect_d2d(RectF::new(cx - r, cy - r, r * 2.0, r * 2.0)),
-        geometricMask: std::mem::ManuallyDrop::new(Some(clip_geom.into())),
-        maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-        maskTransform: Matrix3x2::identity(),
-        opacity: 1.0,
-        opacityBrush: std::mem::ManuallyDrop::new(None),
-        layerOptions: D2D1_LAYER_OPTIONS1_NONE,
-    };
-    unsafe { dc.PushLayer(&params, None) };
-    let res = draw_bitmap(dc, bitmap, RectF::new(cx - r, cy - r, r * 2.0, r * 2.0));
-    unsafe {
-        dc.PopLayer();
-        // The binding uses ManuallyDrop for COM fields in this C struct.
-        std::mem::ManuallyDrop::drop(&mut params.geometricMask);
-    }
-    res
+    unsafe { dc.FillEllipse(&ellipse, &br) };
+    Ok(())
 }
 
 const MONTHS: [&str; 12] = [

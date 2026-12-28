@@ -746,7 +746,7 @@ fn draw_synced_viewport(
 ) -> Result<()> {
     let dp = |v: f32| v * scale;
     let active_ink = brush(dc, pal.on_surface)?;
-    let dim_ink = brush(dc, pal.on_surface_variant)?;
+    let hover_ink = brush(dc, pal.on_surface.with_alpha(0.95))?;
     let active_bg = brush(dc, pal.primary.with_alpha(0.11))?;
     let hover_bg = brush(dc, pal.primary.with_alpha(0.08))?;
 
@@ -787,7 +787,6 @@ fn draw_synced_viewport(
                 let bar = RectF::new(vp.x + dp(6.0), top + dp(8.0), dp(3.0), (box_h - dp(16.0)).max(dp(10.0)));
                 dc.FillRoundedRectangle(&rrect(bar, dp(1.5)), accent_br);
                 let ink = if instrumental { accent_br } else { &active_ink };
-                ink.SetOpacity(1.0);
                 dc.DrawTextLayout(Vector2::new(text_x, top + active_pad_v), &layout, ink, D2D1_DRAW_TEXT_OPTIONS_CLIP);
             }
             if seekable_here
@@ -828,14 +827,15 @@ fn draw_synced_viewport(
                 };
                 let row_cy = row_top + row_h * 0.5;
                 let edge_fade = ((row_cy - vp.y) / dp(42.0)).clamp(0.45, 1.0);
+                let line_ink = (!hovered)
+                    .then(|| brush(dc, pal.on_surface_variant.with_alpha(base_alpha * edge_fade)))
+                    .transpose()?;
                 unsafe {
-                    if hovered {
-                        dc.FillRoundedRectangle(&rrect(row, dp(10.0)), &hover_bg);
-                        active_ink.SetOpacity(0.95);
-                        dc.DrawTextLayout(Vector2::new(text_x, row_top + row_pad_v), &layout, &active_ink, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                    if let Some(dim) = &line_ink {
+                        dc.DrawTextLayout(Vector2::new(text_x, row_top + row_pad_v), &layout, dim, D2D1_DRAW_TEXT_OPTIONS_CLIP);
                     } else {
-                        dim_ink.SetOpacity(base_alpha * edge_fade);
-                        dc.DrawTextLayout(Vector2::new(text_x, row_top + row_pad_v), &layout, &dim_ink, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                        dc.FillRoundedRectangle(&rrect(row, dp(10.0)), &hover_bg);
+                        dc.DrawTextLayout(Vector2::new(text_x, row_top + row_pad_v), &layout, &hover_ink, D2D1_DRAW_TEXT_OPTIONS_CLIP);
                     }
                 }
                 if let Some(hit_rect) = hit {
@@ -855,13 +855,12 @@ fn draw_synced_viewport(
             let box_h = text_h + active_pad_v * 2.0;
             let top = vp.y + dp(6.0);
             let pill = RectF::new(vp.x + dp(2.0), top, vp.w - dp(4.0), box_h);
+            let intro_ink = brush(dc, pal.primary.with_alpha(0.90))?;
             unsafe {
                 dc.FillRoundedRectangle(&rrect(pill, dp(12.0)), &active_bg);
                 let bar = RectF::new(vp.x + dp(6.0), top + dp(8.0), dp(3.0), (box_h - dp(16.0)).max(dp(10.0)));
                 dc.FillRoundedRectangle(&rrect(bar, dp(1.5)), accent_br);
-                accent_br.SetOpacity(0.90);
-                dc.DrawTextLayout(Vector2::new(text_x, top + active_pad_v), &layout, accent_br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
-                accent_br.SetOpacity(1.0);
+                dc.DrawTextLayout(Vector2::new(text_x, top + active_pad_v), &layout, &intro_ink, D2D1_DRAW_TEXT_OPTIONS_CLIP);
             }
             (top + box_h, 0)
         }
@@ -896,14 +895,15 @@ fn draw_synced_viewport(
         };
         let row_cy = cursor_top + row_h * 0.5;
         let edge_fade = ((vp.bottom() - row_cy) / dp(42.0)).clamp(0.45, 1.0);
+        let line_ink = (!hovered)
+            .then(|| brush(dc, pal.on_surface_variant.with_alpha(base_alpha * edge_fade)))
+            .transpose()?;
         unsafe {
-            if hovered {
-                dc.FillRoundedRectangle(&rrect(row, dp(10.0)), &hover_bg);
-                active_ink.SetOpacity(0.95);
-                dc.DrawTextLayout(Vector2::new(text_x, cursor_top + row_pad_v), &layout, &active_ink, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            if let Some(dim) = &line_ink {
+                dc.DrawTextLayout(Vector2::new(text_x, cursor_top + row_pad_v), &layout, dim, D2D1_DRAW_TEXT_OPTIONS_CLIP);
             } else {
-                dim_ink.SetOpacity(base_alpha * edge_fade);
-                dc.DrawTextLayout(Vector2::new(text_x, cursor_top + row_pad_v), &layout, &dim_ink, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                dc.FillRoundedRectangle(&rrect(row, dp(10.0)), &hover_bg);
+                dc.DrawTextLayout(Vector2::new(text_x, cursor_top + row_pad_v), &layout, &hover_ink, D2D1_DRAW_TEXT_OPTIONS_CLIP);
             }
         }
         if let Some(hit_rect) = hit {
@@ -928,7 +928,7 @@ fn draw_unsynced_viewport(
     lyrics_scroll: usize,
 ) -> Result<()> {
     let dp = |v: f32| v * scale;
-    let ink = brush(dc, pal.on_surface)?;
+    let ink = brush(dc, pal.on_surface.with_alpha(0.92))?;
     let fmt = fonts.create_format(
         FAMILY_SANS, dp(14.0), FontEngine::weight_normal(),
         DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, true,
@@ -956,7 +956,6 @@ fn draw_unsynced_viewport(
         }
         visible += 1;
         unsafe {
-            ink.SetOpacity(0.92);
             dc.DrawTextLayout(Vector2::new(text_x, y), &layout, &ink, D2D1_DRAW_TEXT_OPTIONS_CLIP);
         }
         y += text_h + dp(9.0);

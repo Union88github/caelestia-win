@@ -3,7 +3,7 @@
 //! directly in memory with zero disk I/O at runtime.
 
 use std::borrow::Cow;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ffi::c_void;
 
@@ -52,7 +52,8 @@ struct LayoutKey<'a> {
 }
 
 pub struct FontEngine {
-    layouts: RefCell<HashMap<LayoutKey<'static>, IDWriteTextLayout>>,
+    layouts: RefCell<HashMap<LayoutKey<'static>, (Cell<u64>, IDWriteTextLayout)>>,
+    clock: Cell<u64>,
     pub factory: IDWriteFactory5,
     pub collection: IDWriteFontCollection,
     _loader: IDWriteInMemoryFontFileLoader,
@@ -92,6 +93,7 @@ impl FontEngine {
             collection,
             _loader: loader,
             layouts: RefCell::new(HashMap::new()),
+            clock: Cell::new(0),
             format_cache: RefCell::new(HashMap::with_capacity(32)),
         })
     }
@@ -156,19 +158,57 @@ impl FontEngine {
             height: h.to_bits(),
             text: Cow::Borrowed(text),
         };
-        let mut cache = self.layouts.borrow_mut();
-        if let Some(run) = cache.get(&key) {
+        if let Some((last_used, run)) = self.layouts.borrow().get(&key) {
+            let tick = self.clock.get().wrapping_add(1);
+            self.clock.set(tick);
+            last_used.set(tick);
             return Ok(run.clone());
         }
-        let utf16: Vec<_> = text.encode_utf16().collect();
-        let run = unsafe { self.factory.CreateTextLayout(&utf16, fmt, w, h)? };
-        if text.len() <= 512 {
-            if cache.len() >= 512 {
-                cache.clear();
+        let mut stack = [0u16; 128];
+        let mut n = 0;
+        let mut overflow: Option<Vec<u16>> = None;
+        for unit in text.encode_utf16() {
+            if let Some(vec) = overflow.as_mut() {
+                vec.push(unit);
+            } else if n < stack.len() {
+                stack[n] = unit;
+                n += 1;
+            } else {
+                let mut vec = Vec::with_capacity(text.len());
+                vec.extend_from_slice(&stack);
+                vec.push(unit);
+                overflow = Some(vec);
             }
-            cache.insert(LayoutKey { text: Cow::Owned(text.to_owned()), ..key }, run.clone());
+        }
+        let utf16: &[u16] = overflow.as_deref().unwrap_or(&stack[..n]);
+        let run = unsafe { self.factory.CreateTextLayout(utf16, fmt, w, h)? };
+        if text.len() <= 512 {
+            let mut cache = self.layouts.borrow_mut();
+            if cache.len() >= 256 {
+                Self::evict_oldest(&mut cache, 128);
+            }
+            let tick = self.clock.get().wrapping_add(1);
+            self.clock.set(tick);
+            cache.insert(LayoutKey { text: Cow::Owned(text.to_owned()), ..key }, (Cell::new(tick), run.clone()));
         }
         Ok(run)
+    }
+
+    /// Trims cached text layouts to the 64 most recently used entries so hot bar
+    /// layouts stay warm while dashboard, lyrics and notification layouts release.
+    pub fn trim_idle(&self) {
+        let mut cache = self.layouts.borrow_mut();
+        Self::evict_oldest(&mut cache, 64);
+    }
+
+    fn evict_oldest(cache: &mut HashMap<LayoutKey<'static>, (Cell<u64>, IDWriteTextLayout)>, keep: usize) {
+        if cache.len() <= keep {
+            return;
+        }
+        let mut ticks: Vec<u64> = cache.values().map(|(t, _)| t.get()).collect();
+        let drop_count = cache.len() - keep;
+        let (_, &mut cutoff, _) = ticks.select_nth_unstable(drop_count - 1);
+        cache.retain(|_, (t, _)| t.get() > cutoff);
     }
 
     pub fn weight_normal() -> DWRITE_FONT_WEIGHT {
@@ -212,5 +252,61 @@ fn directwrite_reads_embedded_fonts_in_place() -> Result<()> {
         }
     }
     assert!(expected.iter().all(|ptr| ptr.is_null()));
+    Ok(())
+}
+
+#[test]
+fn layout_cache_evicts_oldest_and_trims_idle() -> Result<()> {
+    use windows::Win32::Graphics::DirectWrite::{
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
+    };
+    let fonts = FontEngine::new()?;
+    let fmt = fonts.create_format(
+        FAMILY_SANS,
+        14.0,
+        FontEngine::weight_normal(),
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        false,
+    )?;
+    let key_for = |text: &str| LayoutKey {
+        format: fmt.as_raw() as usize,
+        width: 120.0f32.to_bits(),
+        height: 24.0f32.to_bits(),
+        text: Cow::Owned(text.to_owned()),
+    };
+
+    // Fill to capacity (256), then touch the earliest entry before overflowing.
+    for i in 0..256 {
+        fonts.layout(&fmt, &format!("item-{i}"), 120.0, 24.0)?;
+    }
+    assert_eq!(fonts.layouts.borrow().len(), 256);
+    fonts.layout(&fmt, "item-0", 120.0, 24.0)?;
+    fonts.layout(&fmt, "item-256", 120.0, 24.0)?;
+
+    // Oldest half evicted (128 kept + 1 newly inserted = 129); hot item-0 survives.
+    {
+        let cache = fonts.layouts.borrow();
+        assert_eq!(cache.len(), 129);
+        assert!(cache.contains_key(&key_for("item-0")));
+        assert!(cache.contains_key(&key_for("item-256")));
+        assert!(!cache.contains_key(&key_for("item-1")));
+    }
+
+    // Long string (>128 UTF-16 code units) exercises the Vec fallback cleanly.
+    let long = "x".repeat(200);
+    fonts.layout(&fmt, &long, 120.0, 24.0)?;
+    assert!(fonts.layouts.borrow().contains_key(&key_for(&long)));
+
+    // Re-touch item-0 so it remains among the 64 most recently used on trim_idle().
+    fonts.layout(&fmt, "item-0", 120.0, 24.0)?;
+    fonts.trim_idle();
+    {
+        let cache = fonts.layouts.borrow();
+        assert_eq!(cache.len(), 64);
+        assert!(cache.contains_key(&key_for("item-0")));
+        assert!(cache.contains_key(&key_for(&long)));
+        assert!(!cache.contains_key(&key_for("item-150")));
+    }
     Ok(())
 }

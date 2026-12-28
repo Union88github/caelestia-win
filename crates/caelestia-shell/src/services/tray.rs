@@ -21,14 +21,15 @@ use windows::Win32::Graphics::Gdi::{
     SetStretchBltMode, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HALFTONE,
 };
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
-use windows::Win32::System::Diagnostics::ToolHelp::{
-    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
-};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::{
+    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+};
 use windows::Win32::UI::Shell::{SHAllocShared, SHFreeShared, SHLockShared, SHUnlockShared};
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-    DrawIconEx, FindWindowExW, GetForegroundWindow, GetMessageW, GetWindowThreadProcessId,
+    DrawIconEx, FindWindowExW, GetForegroundWindow, GetMessageW, GetShellWindow,
+    GetWindowThreadProcessId,
     IsHungAppWindow, IsWindow, PostMessageW, RegisterClassW, RegisterWindowMessageW,
     SendMessageTimeoutW, SetCursorPos, SetForegroundWindow, SetWindowPos, TranslateMessage, ASFW_ANY, CS_HREDRAW,
     CS_VREDRAW, DI_NORMAL, HICON, HWND_BROADCAST, HWND_TOPMOST, MSG, SMTO_ABORTIFHUNG,
@@ -101,24 +102,43 @@ fn map() -> &'static Mutex<HashMap<(usize, u32), TrayIconInfo>> {
     TRAY_MAP.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-pub(crate) fn find_explorer_tray(exclude: HWND) -> Option<HWND> {
-    let mut explorer_pids = Vec::new();
+fn is_explorer_process(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
     unsafe {
-        if let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) {
-            let mut pe: PROCESSENTRY32W = zeroed();
-            pe.dwSize = size_of::<PROCESSENTRY32W>() as u32;
-            if Process32FirstW(snap, &mut pe).is_ok() {
-                loop {
-                    let end = pe.szExeFile.iter().position(|&c| c == 0).unwrap_or(pe.szExeFile.len());
-                    if String::from_utf16_lossy(&pe.szExeFile[..end]).eq_ignore_ascii_case("explorer.exe") {
-                        explorer_pids.push(pe.th32ProcessID);
-                    }
-                    if Process32NextW(snap, &mut pe).is_err() {
-                        break;
-                    }
-                }
-            }
-            let _ = CloseHandle(snap);
+        let Ok(proc_h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return false;
+        };
+        let mut buf = [0u16; 260];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(
+            proc_h,
+            PROCESS_NAME_WIN32,
+            windows::core::PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        )
+        .is_ok();
+        let _ = CloseHandle(proc_h);
+        if !ok {
+            return false;
+        }
+        const SUFFIX: &[u8] = b"\\explorer.exe";
+        let path = &buf[..len as usize];
+        path.len() >= SUFFIX.len()
+            && path[path.len() - SUFFIX.len()..]
+                .iter()
+                .zip(SUFFIX)
+                .all(|(&a, &b)| a < 128 && (a as u8).to_ascii_lowercase() == b)
+    }
+}
+
+pub(crate) fn find_explorer_tray(exclude: HWND) -> Option<HWND> {
+    unsafe {
+        let mut shell_pid = 0u32;
+        let shell_hwnd = GetShellWindow();
+        if !shell_hwnd.is_invalid() {
+            GetWindowThreadProcessId(shell_hwnd, Some(&mut shell_pid));
         }
 
         let mut cur = HWND::default();
@@ -131,7 +151,11 @@ pub(crate) fn find_explorer_tray(exclude: HWND) -> Option<HWND> {
                     }
                     let mut pid = 0u32;
                     GetWindowThreadProcessId(h, Some(&mut pid));
-                    if explorer_pids.contains(&pid) {
+                    if shell_pid != 0 {
+                        if pid == shell_pid {
+                            return Some(h);
+                        }
+                    } else if is_explorer_process(pid) {
                         return Some(h);
                     }
                 }

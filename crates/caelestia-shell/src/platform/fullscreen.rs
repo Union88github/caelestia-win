@@ -1,43 +1,165 @@
 //! Probe the current desktop on the UI thread, after shell callbacks return.
 use std::mem::size_of;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use windows::Win32::Foundation::{HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Dwm::{
     DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
 };
-use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromWindow};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MONITORINFO, MONITOR_DEFAULTTONEAREST, MonitorFromWindow,
+};
+use windows::Win32::System::SystemInformation::GetTickCount64;
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::Shell::{QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, EnumWindows,
-    GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetForegroundWindow, GetWindowLongW, GetWindowRect,
-    GetWindowThreadProcessId, IsIconic, IsWindowVisible, WINEVENT_OUTOFCONTEXT,
-    WINEVENT_SKIPOWNPROCESS, WS_CAPTION, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
-    WS_MAXIMIZE,
+    CHILDID_SELF, EVENT_OBJECT_CLOAKED, EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE,
+    EVENT_OBJECT_SHOW, EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
+    EVENT_SYSTEM_MINIMIZESTART, EnumWindows, GA_ROOT, GWL_EXSTYLE, GWL_STYLE, GetAncestor,
+    GetClassNameW, GetForegroundWindow, GetWindowLongW, GetWindowRect, GetWindowThreadProcessId,
+    IsIconic, IsWindowVisible, OBJID_WINDOW, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
+    WS_CAPTION, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_MAXIMIZE,
 };
 use windows::core::BOOL;
 
 use super::monitors::MonitorDesc;
 
-pub struct FullscreenWatcher([HWINEVENTHOOK; 2]);
+const NON_COVERING_PROBE_INTERVAL_MS: u64 = 90;
+
+static FULLSCREEN_ACTIVE: AtomicBool = AtomicBool::new(false);
+static LAST_NON_COVERING_PROBE_MS: AtomicU64 = AtomicU64::new(0);
+
+pub fn set_fullscreen_active(active: bool) {
+    let prev = FULLSCREEN_ACTIVE.swap(active, Ordering::Relaxed);
+    if !prev && active {
+        LAST_NON_COVERING_PROBE_MS.store(0, Ordering::Relaxed);
+    }
+}
+
+fn rect_covers(rect: RECT, monitor: RECT) -> bool {
+    rect.right > rect.left
+        && rect.bottom > rect.top
+        && monitor.right > monitor.left
+        && monitor.bottom > monitor.top
+        && rect.left <= monitor.left
+        && rect.top <= monitor.top
+        && rect.right >= monitor.right
+        && rect.bottom >= monitor.bottom
+}
+
+fn window_covers_its_monitor(hwnd: HWND) -> bool {
+    let mut rect = RECT::default();
+    unsafe {
+        if !IsWindowVisible(hwnd).as_bool() {
+            return false;
+        }
+        if DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            (&mut rect as *mut RECT).cast(),
+            size_of::<RECT>() as u32,
+        )
+        .is_err()
+            && GetWindowRect(hwnd, &mut rect).is_err()
+        {
+            return false;
+        }
+        if rect.right <= rect.left || rect.bottom <= rect.top {
+            return false;
+        }
+        let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        if hmon.is_invalid() {
+            return false;
+        }
+        let mut mi = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(hmon, &mut mi).as_bool() {
+            return false;
+        }
+        rect_covers(rect, mi.rcMonitor)
+    }
+}
+
+pub struct FullscreenWatcher([HWINEVENTHOOK; 5]);
 
 impl FullscreenWatcher {
     pub fn new() -> Self {
         unsafe extern "system" fn changed(
             _: HWINEVENTHOOK,
-            _: u32,
-            _: HWND,
-            _: i32,
-            _: i32,
+            event: u32,
+            hwnd: HWND,
+            id_object: i32,
+            id_child: i32,
             _: u32,
             _: u32,
         ) {
-            crate::push_ui(crate::UiMsg::FullscreenProbe);
+            match event {
+                EVENT_SYSTEM_FOREGROUND
+                | EVENT_SYSTEM_MINIMIZESTART
+                | EVENT_SYSTEM_MINIMIZEEND => {
+                    crate::push_ui(crate::UiMsg::FullscreenProbe);
+                }
+                EVENT_OBJECT_LOCATIONCHANGE
+                | EVENT_OBJECT_SHOW
+                | EVENT_OBJECT_HIDE
+                | EVENT_OBJECT_CLOAKED
+                | EVENT_OBJECT_UNCLOAKED => {
+                    if id_object != OBJID_WINDOW.0
+                        || id_child != CHILDID_SELF as i32
+                        || hwnd.is_invalid()
+                    {
+                        return;
+                    }
+                    if unsafe { GetAncestor(hwnd, GA_ROOT) } != hwnd {
+                        return;
+                    }
+                    match event {
+                        EVENT_OBJECT_HIDE | EVENT_OBJECT_CLOAKED => {
+                            if FULLSCREEN_ACTIVE.load(Ordering::Relaxed) {
+                                crate::push_ui(crate::UiMsg::FullscreenProbe);
+                            }
+                        }
+                        EVENT_OBJECT_LOCATIONCHANGE
+                        | EVENT_OBJECT_SHOW
+                        | EVENT_OBJECT_UNCLOAKED => {
+                            if window_covers_its_monitor(hwnd) {
+                                crate::push_ui(crate::UiMsg::FullscreenProbe);
+                            } else if FULLSCREEN_ACTIVE.load(Ordering::Relaxed) {
+                                if event == EVENT_OBJECT_LOCATIONCHANGE {
+                                    let now = unsafe { GetTickCount64() };
+                                    let prev = LAST_NON_COVERING_PROBE_MS.load(Ordering::Relaxed);
+                                    if now.saturating_sub(prev) >= NON_COVERING_PROBE_INTERVAL_MS
+                                        && LAST_NON_COVERING_PROBE_MS
+                                            .compare_exchange(
+                                                prev,
+                                                now,
+                                                Ordering::Relaxed,
+                                                Ordering::Relaxed,
+                                            )
+                                            .is_ok()
+                                    {
+                                        crate::push_ui(crate::UiMsg::FullscreenProbe);
+                                    }
+                                } else {
+                                    crate::push_ui(crate::UiMsg::FullscreenProbe);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
         }
 
         Self(
             [
                 (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
                 (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND),
+                (EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE),
+                (EVENT_OBJECT_SHOW, EVENT_OBJECT_HIDE),
+                (EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED),
             ]
             .map(|(first, last)| {
                 let hook = unsafe {
@@ -100,11 +222,20 @@ impl WindowCandidate {
     }
 
     fn intersects(&self, monitor: RECT) -> bool {
-        self.rect.left < monitor.right
+        self.rect.right > self.rect.left
+            && self.rect.bottom > self.rect.top
+            && self.rect.left < monitor.right
             && self.rect.right > monitor.left
             && self.rect.top < monitor.bottom
             && self.rect.bottom > monitor.top
     }
+}
+
+pub fn work_area_is_inset(monitor: RECT, work: RECT) -> bool {
+    work.left.saturating_sub(monitor.left) >= 4
+        || work.top.saturating_sub(monitor.top) >= 4
+        || monitor.right.saturating_sub(work.right) >= 4
+        || monitor.bottom.saturating_sub(work.bottom) >= 4
 }
 
 pub fn is_fullscreen_window_for_monitor(
@@ -112,6 +243,7 @@ pub fn is_fullscreen_window_for_monitor(
     own_pid: u32,
     monitor_hmon: isize,
     monitor_rect: RECT,
+    monitor_work: RECT,
     d3d_exclusive_active: bool,
 ) -> bool {
     if !win.eligible(own_pid) {
@@ -120,15 +252,13 @@ pub fn is_fullscreen_window_for_monitor(
     if d3d_exclusive_active && win.monitor_hmon == monitor_hmon {
         return true;
     }
-    !win.is_maximized_titled
-        && win.rect.left <= monitor_rect.left
-        && win.rect.top <= monitor_rect.top
-        && win.rect.right >= monitor_rect.right
-        && win.rect.bottom >= monitor_rect.bottom
+    (!win.is_maximized_titled || work_area_is_inset(monitor_rect, monitor_work))
+        && rect_covers(win.rect, monitor_rect)
 }
 
 pub fn resolve_monitor_fullscreen(
     monitors: &[RECT],
+    monitor_works: &[RECT],
     monitor_hmons: &[isize],
     foreground: Option<&WindowCandidate>,
     top_per_monitor: &[Option<WindowCandidate>],
@@ -141,6 +271,7 @@ pub fn resolve_monitor_fullscreen(
         .zip(monitor_hmons)
         .enumerate()
         .map(|(i, (&rect, &hmon))| {
+            let work = monitor_works.get(i).copied().unwrap_or(rect);
             // The D3D signal is global. Only the foreground app can claim it.
             if let Some(fg) =
                 foreground.filter(|w| w.foreground_on(rect, hmon, d3d_exclusive_active))
@@ -150,6 +281,7 @@ pub fn resolve_monitor_fullscreen(
                     own_pid,
                     hmon,
                     rect,
+                    work,
                     d3d_exclusive_active,
                 );
             }
@@ -157,7 +289,7 @@ pub fn resolve_monitor_fullscreen(
                 .get(i)
                 .and_then(Option::as_ref)
                 .is_some_and(|win| {
-                    is_fullscreen_window_for_monitor(win, own_pid, hmon, rect, false)
+                    is_fullscreen_window_for_monitor(win, own_pid, hmon, rect, work, false)
                 })
         })
         .collect()
@@ -217,8 +349,7 @@ fn candidate(hwnd: HWND, own_pid: u32) -> Option<WindowCandidate> {
             cloaked: cloaked != 0,
             monitor_hmon: MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST).0 as isize,
             is_shell_or_desktop: shell_class(&String::from_utf16_lossy(&class[..len])),
-            is_tool_or_transparent_overlay: ex & WS_EX_TRANSPARENT.0 != 0
-                || (ex & WS_EX_TOOLWINDOW.0 != 0 && ex & WS_EX_NOACTIVATE.0 != 0),
+            is_tool_or_transparent_overlay: ex & (WS_EX_TRANSPARENT.0 | WS_EX_TOOLWINDOW.0) != 0,
             is_maximized_titled: style & WS_MAXIMIZE.0 != 0 && style & WS_CAPTION.0 == WS_CAPTION.0,
         };
         win.eligible(own_pid).then_some(win)
@@ -250,6 +381,7 @@ pub fn detect_fullscreen_monitors(monitors: &[MonitorDesc]) -> Vec<bool> {
         unsafe { SHQueryUserNotificationState() }.ok() == Some(QUNS_RUNNING_D3D_FULL_SCREEN);
     let fg = candidate(unsafe { GetForegroundWindow() }, own_pid);
     let rects: Vec<_> = monitors.iter().map(|m| m.rect).collect();
+    let works: Vec<_> = monitors.iter().map(|m| m.work).collect();
     let hmons: Vec<_> = monitors.iter().map(|m| m.hmon).collect();
     let mut top: Vec<_> = monitors
         .iter()
@@ -265,7 +397,7 @@ pub fn detect_fullscreen_monitors(monitors: &[MonitorDesc]) -> Vec<bool> {
             let _ = EnumWindows(Some(visit), LPARAM(&mut scan as *mut _ as isize));
         }
     }
-    resolve_monitor_fullscreen(&rects, &hmons, fg.as_ref(), &top, own_pid, exclusive)
+    resolve_monitor_fullscreen(&rects, &works, &hmons, fg.as_ref(), &top, own_pid, exclusive)
 }
 
 #[cfg(test)]
@@ -312,6 +444,7 @@ mod tests {
         assert_eq!(
             resolve_monitor_fullscreen(
                 &[PRIMARY, SECONDARY],
+                &[PRIMARY, SECONDARY],
                 &[10, 20],
                 Some(&fg),
                 &[None, Some(other)],
@@ -321,7 +454,7 @@ mod tests {
             [true, false]
         );
         assert!(!is_fullscreen_window_for_monitor(
-            &fg, 1, 10, PRIMARY, false
+            &fg, 1, 10, PRIMARY, PRIMARY, false
         ));
     }
 
@@ -337,6 +470,7 @@ mod tests {
         };
         assert_eq!(
             resolve_monitor_fullscreen(
+                &[PRIMARY, SECONDARY],
                 &[PRIMARY, SECONDARY],
                 &[10, 20],
                 Some(&fg),
@@ -358,11 +492,27 @@ mod tests {
             ..game()
         };
         assert_eq!(
-            resolve_monitor_fullscreen(&[PRIMARY], &[10], Some(&fg), &[Some(game())], 1, false),
+            resolve_monitor_fullscreen(
+                &[PRIMARY],
+                &[PRIMARY],
+                &[10],
+                Some(&fg),
+                &[Some(game())],
+                1,
+                false
+            ),
             [false]
         );
         assert_eq!(
-            resolve_monitor_fullscreen(&[PRIMARY], &[10], Some(&game()), &[None], 1, false),
+            resolve_monitor_fullscreen(
+                &[PRIMARY],
+                &[PRIMARY],
+                &[10],
+                Some(&game()),
+                &[None],
+                1,
+                false
+            ),
             [true]
         );
     }
@@ -405,10 +555,18 @@ mod tests {
             },
         ] {
             assert!(!is_fullscreen_window_for_monitor(
-                &win, 1, 10, PRIMARY, true
+                &win, 1, 10, PRIMARY, PRIMARY, true
             ));
             assert_eq!(
-                resolve_monitor_fullscreen(&[PRIMARY], &[10], Some(&win), &[Some(win)], 1, false),
+                resolve_monitor_fullscreen(
+                    &[PRIMARY],
+                    &[PRIMARY],
+                    &[10],
+                    Some(&win),
+                    &[Some(win)],
+                    1,
+                    false
+                ),
                 [false]
             );
         }
@@ -421,8 +579,116 @@ mod tests {
             ..game()
         };
         assert!(!is_fullscreen_window_for_monitor(
-            &win, 1, 10, PRIMARY, false
+            &win, 1, 10, PRIMARY, PRIMARY, false
         ));
-        assert!(is_fullscreen_window_for_monitor(&win, 1, 10, PRIMARY, true));
+        assert!(is_fullscreen_window_for_monitor(
+            &win, 1, 10, PRIMARY, PRIMARY, true
+        ));
+    }
+
+    #[test]
+    fn zero_area_window_does_not_intersect_or_block_fullscreen() {
+        let zero = WindowCandidate {
+            rect: RECT {
+                left: 100,
+                top: 100,
+                right: 100,
+                bottom: 100,
+            },
+            ..game()
+        };
+        assert!(!zero.intersects(PRIMARY));
+        assert_eq!(
+            resolve_monitor_fullscreen(
+                &[PRIMARY],
+                &[PRIMARY],
+                &[10],
+                Some(&zero),
+                &[Some(game())],
+                1,
+                false
+            ),
+            [true]
+        );
+        assert_eq!(
+            resolve_monitor_fullscreen(
+                &[PRIMARY],
+                &[PRIMARY],
+                &[10],
+                Some(&zero),
+                &[None],
+                1,
+                false
+            ),
+            [false]
+        );
+    }
+
+    #[test]
+    fn maximized_titled_covering_monitor_with_inset_work_area_is_fullscreen() {
+        let inset_left = RECT { left: 48, ..PRIMARY };
+        let inset_top = RECT { top: 4, ..PRIMARY };
+        let inset_right = RECT {
+            right: PRIMARY.right - 4,
+            ..PRIMARY
+        };
+        let inset_bottom = RECT {
+            bottom: PRIMARY.bottom - 48,
+            ..PRIMARY
+        };
+        for work in [inset_left, inset_top, inset_right, inset_bottom] {
+            assert!(work_area_is_inset(PRIMARY, work));
+            let fullscreen_video = WindowCandidate {
+                is_maximized_titled: true,
+                rect: PRIMARY,
+                ..game()
+            };
+            assert!(is_fullscreen_window_for_monitor(
+                &fullscreen_video,
+                1,
+                10,
+                PRIMARY,
+                work,
+                false
+            ));
+            let normal_maximized = WindowCandidate {
+                is_maximized_titled: true,
+                rect: work,
+                ..game()
+            };
+            assert!(!is_fullscreen_window_for_monitor(
+                &normal_maximized,
+                1,
+                10,
+                PRIMARY,
+                work,
+                false
+            ));
+        }
+    }
+
+    #[test]
+    fn maximized_titled_without_inset_work_area_is_not_fullscreen() {
+        let tiny_inset = RECT {
+            left: PRIMARY.left + 3,
+            top: PRIMARY.top + 3,
+            right: PRIMARY.right - 3,
+            bottom: PRIMARY.bottom - 3,
+        };
+        assert!(!work_area_is_inset(PRIMARY, PRIMARY));
+        assert!(!work_area_is_inset(PRIMARY, tiny_inset));
+        let win = WindowCandidate {
+            is_maximized_titled: true,
+            rect: PRIMARY,
+            ..game()
+        };
+        for work in [PRIMARY, tiny_inset] {
+            assert!(!is_fullscreen_window_for_monitor(
+                &win, 1, 10, PRIMARY, work, false
+            ));
+            assert!(is_fullscreen_window_for_monitor(
+                &win, 1, 10, PRIMARY, work, true
+            ));
+        }
     }
 }

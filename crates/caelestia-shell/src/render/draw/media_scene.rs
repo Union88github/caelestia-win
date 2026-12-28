@@ -1,17 +1,29 @@
 //! The Media page's transparent pixel art and album visualizer.
 use super::*;
-use windows::core::Interface;
+use windows::core::{HRESULT, Interface};
+use windows::Win32::Foundation::{E_NOTIMPL, S_FALSE, S_OK, STG_E_ACCESSDENIED, STG_E_INVALIDFUNCTION, STG_E_INVALIDPOINTER, STG_E_SEEKERROR};
 use windows::Win32::Graphics::Direct2D::{
     D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, ID2D1Brush,
 };
-use std::{cell::RefCell, sync::Mutex, time::Instant};
+use std::{
+    cell::RefCell,
+    ffi::c_void,
+    sync::{
+        Mutex, OnceLock,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Instant,
+};
 use windows::Win32::{
     Graphics::Imaging::{
         CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICBitmapDecoder, IWICImagingFactory,
         WICConvertBitmapSource, WICDecodeMetadataCacheOnLoad,
     },
-    System::Com::{CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize},
-    UI::Shell::SHCreateMemStream,
+    System::Com::{
+        CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
+        ISequentialStream, ISequentialStream_Impl, IStream, IStream_Impl, LOCKTYPE, STATFLAG, STATSTG, STGC,
+        STGTY_STREAM, STREAM_SEEK, STREAM_SEEK_CUR, STREAM_SEEK_END, STREAM_SEEK_SET,
+    },
 };
 
 // This asset is encoded as complete transparent frames, all held for 40 ms.
@@ -19,8 +31,152 @@ use windows::Win32::{
 const GIF: &[u8] = include_bytes!("../../../../../assets/media-companion.gif");
 const FRAME_MS: u64 = 40;
 
+// Zero-copy read-only COM stream over a static byte slice (avoids SHCreateMemStream's heap copy).
+#[windows::core::implement(IStream, ISequentialStream)]
+struct StaticSliceStream {
+    data: &'static [u8],
+    pos: AtomicUsize,
+}
+
+impl StaticSliceStream {
+    fn new(data: &'static [u8]) -> IStream {
+        Self { data, pos: AtomicUsize::new(0) }.into()
+    }
+}
+
+impl ISequentialStream_Impl for StaticSliceStream_Impl {
+    fn Read(&self, pv: *mut c_void, cb: u32, pcbread: *mut u32) -> HRESULT {
+        if cb > 0 && pv.is_null() {
+            return STG_E_INVALIDPOINTER;
+        }
+        let pos = self.pos.load(Ordering::Relaxed);
+        let avail = self.data.len().saturating_sub(pos);
+        let copied = (cb as usize).min(avail);
+        if copied > 0 {
+            unsafe {
+                std::ptr::copy_nonoverlapping(self.data.as_ptr().add(pos), pv.cast::<u8>(), copied);
+            }
+            self.pos.store(pos + copied, Ordering::Relaxed);
+        }
+        if !pcbread.is_null() {
+            unsafe { *pcbread = copied as u32 };
+        }
+        if copied < cb as usize { S_FALSE } else { S_OK }
+    }
+
+    fn Write(&self, _pv: *const c_void, _cb: u32, _pcbwritten: *mut u32) -> HRESULT {
+        STG_E_ACCESSDENIED
+    }
+}
+
+impl IStream_Impl for StaticSliceStream_Impl {
+    fn Seek(&self, dlibmove: i64, dworigin: STREAM_SEEK, plibnewposition: *mut u64) -> Result<()> {
+        let base = match dworigin {
+            STREAM_SEEK_SET => 0i128,
+            STREAM_SEEK_CUR => self.pos.load(Ordering::Relaxed) as i128,
+            STREAM_SEEK_END => self.data.len() as i128,
+            _ => return Err(STG_E_INVALIDFUNCTION.into()),
+        };
+        let next = base + i128::from(dlibmove);
+        if next < 0 {
+            return Err(STG_E_INVALIDFUNCTION.into());
+        }
+        let next = usize::try_from(next).map_err(|_| windows::core::Error::from(STG_E_SEEKERROR))?;
+        self.pos.store(next, Ordering::Relaxed);
+        if !plibnewposition.is_null() {
+            unsafe { *plibnewposition = next as u64 };
+        }
+        Ok(())
+    }
+
+    fn SetSize(&self, _libnewsize: u64) -> Result<()> {
+        Err(STG_E_ACCESSDENIED.into())
+    }
+
+    fn CopyTo(
+        &self,
+        _pstm: windows::core::Ref<'_, IStream>,
+        _cb: u64,
+        _pcbread: *mut u64,
+        _pcbwritten: *mut u64,
+    ) -> Result<()> {
+        Err(E_NOTIMPL.into())
+    }
+
+    fn Commit(&self, _grfcommitflags: &STGC) -> Result<()> {
+        Err(E_NOTIMPL.into())
+    }
+
+    fn Revert(&self) -> Result<()> {
+        Err(E_NOTIMPL.into())
+    }
+
+    fn LockRegion(&self, _liboffset: u64, _cb: u64, _dwlocktype: &LOCKTYPE) -> Result<()> {
+        Err(E_NOTIMPL.into())
+    }
+
+    fn UnlockRegion(&self, _liboffset: u64, _cb: u64, _dwlocktype: u32) -> Result<()> {
+        Err(E_NOTIMPL.into())
+    }
+
+    fn Stat(&self, pstatstg: *mut STATSTG, _grfstatflag: &STATFLAG) -> Result<()> {
+        if pstatstg.is_null() {
+            return Err(STG_E_INVALIDPOINTER.into());
+        }
+        unsafe {
+            *pstatstg = STATSTG {
+                r#type: STGTY_STREAM.0 as u32,
+                cbSize: self.data.len() as u64,
+                ..Default::default()
+            };
+        }
+        Ok(())
+    }
+
+    fn Clone(&self) -> Result<IStream> {
+        Ok(StaticSliceStream {
+            data: self.data,
+            pos: AtomicUsize::new(self.pos.load(Ordering::Relaxed)),
+        }
+        .into())
+    }
+}
+
+struct RayTrig {
+    spectrum: [[(f32, f32, f32); 2]; SPECTRUM_BANDS],
+    fallback: [(f32, f32, f32); SPECTRUM_BANDS * 2],
+}
+
+fn ray_trig() -> &'static RayTrig {
+    static TABLE: OnceLock<RayTrig> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        let step = std::f32::consts::PI / SPECTRUM_BANDS as f32;
+        let spectrum = std::array::from_fn(|band| {
+            let delta = (band as f32 + 0.5) * step;
+            [-1.0f32, 1.0].map(|side| {
+                let ang = -std::f32::consts::FRAC_PI_2 + side * delta;
+                let (sin, cos) = ang.sin_cos();
+                (ang, sin, cos)
+            })
+        });
+        let bars = SPECTRUM_BANDS * 2;
+        let fallback = std::array::from_fn(|bi| {
+            let ang = (bi as f32 / bars as f32) * std::f32::consts::TAU - std::f32::consts::FRAC_PI_2;
+            let (sin, cos) = ang.sin_cos();
+            (ang, sin, cos)
+        });
+        RayTrig { spectrum, fallback }
+    })
+}
+
 /// Decoded backdrop waiting for the Media tab to upload it.
 static BACKDROP: Mutex<Option<(u32, u32, Vec<u8>)>> = Mutex::new(None);
+
+pub(super) fn clear_backdrop() {
+    if let Ok(mut slot) = BACKDROP.lock() {
+        *slot = None;
+    }
+}
 
 fn decode_backdrop() -> Option<(u32, u32, Vec<u8>)> {
     let bytes = include_bytes!("../../../../../assets/media-harbor.png");
@@ -42,7 +198,7 @@ pub(super) struct Companion {
 impl Companion {
     fn new(dc: &ID2D1DeviceContext) -> Result<Self> {
         unsafe {
-            let stream = SHCreateMemStream(Some(GIF)).ok_or(windows::Win32::Foundation::E_OUTOFMEMORY)?;
+            let stream = StaticSliceStream::new(GIF);
             let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
             let decoder = wic.CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnLoad)?;
             let count = decoder.GetFrameCount()?;
@@ -246,18 +402,15 @@ pub(super) fn draw(
     let cap_style = cache.round_stroke(dc)?;
     let ray_w = dp(2.6);
 
+    let trig = ray_trig();
     if has_spectrum {
         // 52 mirrored rays: bass at 12 o'clock descending symmetrically down both sides to 6 o'clock.
-        let step = std::f32::consts::PI / SPECTRUM_BANDS as f32;
         for band in 0..SPECTRUM_BANDS {
             let raw = snap.spectrum[band * snap.spectrum.len() / SPECTRUM_BANDS];
             let level = if raw.is_finite() { raw.clamp(0.0, 1.0) } else { 0.0 };
             let len = dp(3.0) + max_bar_len * level;
-            let delta = (band as f32 + 0.5) * step;
-            for side in [-1.0f32, 1.0] {
-                let ang = -std::f32::consts::FRAC_PI_2 + side * delta;
+            for &(ang, sin, cos) in &trig.spectrum[band] {
                 let contour_r = art_r * (1.0 + 0.085 * (9.0 * (ang - cover_rot)).cos()) + dp(5.0);
-                let (sin, cos) = ang.sin_cos();
                 let p0 = Vector2::new(left_cx + contour_r * cos, left_cy + contour_r * sin);
                 let p1 = Vector2::new(left_cx + (contour_r + len) * cos, left_cy + (contour_r + len) * sin);
                 unsafe {
@@ -266,14 +419,12 @@ pub(super) fn draw(
             }
         }
     } else {
-        let bars = SPECTRUM_BANDS * 2;
         let live_energy = if snap.media.playing {
             (0.28 + audio_peak * 1.15).clamp(0.25, 1.0)
         } else {
             0.08
         };
-        for bi in 0..bars {
-            let ang = (bi as f32 / bars as f32) * std::f32::consts::TAU - std::f32::consts::FRAC_PI_2;
+        for (bi, &(ang, sin, cos)) in trig.fallback.iter().enumerate() {
             let contour_r = art_r * (1.0 + 0.085 * (9.0 * (ang - cover_rot)).cos()) + dp(5.0);
             let wave = if snap.media.playing {
                 let f1 = (viz_phase * 4.2 + bi as f32 * 0.55).sin() * 0.5 + 0.5;
@@ -285,7 +436,6 @@ pub(super) fn draw(
                 0.10
             };
             let len = dp(3.0) + max_bar_len * wave;
-            let (sin, cos) = ang.sin_cos();
             let p0 = Vector2::new(left_cx + contour_r * cos, left_cy + contour_r * sin);
             let p1 = Vector2::new(left_cx + (contour_r + len) * cos, left_cy + (contour_r + len) * sin);
             unsafe {
