@@ -1428,7 +1428,14 @@ impl ShellApp {
             let _ = std::thread::Builder::new()
                 .name("profile-decode".into())
                 .spawn(|| {
+                    let com_ok = unsafe {
+                        CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED)
+                    }
+                    .is_ok();
                     let _ = render::draw::profile_pixels();
+                    if com_ok {
+                        unsafe { windows::Win32::System::Com::CoUninitialize() };
+                    }
                 });
         });
         let init_ram_pct = if self.gauges.ram_total_gb > 0.1 {
@@ -1624,6 +1631,7 @@ impl ShellApp {
         let tint = self.palette.surface.with_alpha(self.config.appearance.surface_opacity);
         let blur = self.config.appearance.blur_sigma_dp;
         let hide = self.config.interaction.hide_on_fullscreen;
+        let mut entered_fullscreen = false;
         for h in &mut self.hosts {
             let _ = h.tree.set_tint(tint);
             if blur != old.appearance.blur_sigma_dp {
@@ -1632,9 +1640,14 @@ impl ShellApp {
                 }
                 h.clip_dirty = true;
             }
-            h.apply_fullscreen(hide);
+            if h.apply_fullscreen(hide) && h.is_fullscreen {
+                entered_fullscreen = true;
+            }
             h.bar_dirty = true;
             h.panel_dirty = true;
+        }
+        if entered_fullscreen && self.hosts.iter().all(MonitorHost::panels_closed) {
+            self.gpu_trim_at.get_or_insert_with(|| Instant::now() + GPU_TRIM_DELAY);
         }
         if old.hotkeys != self.config.hotkeys {
             if let Some(h) = self.hosts.first() {

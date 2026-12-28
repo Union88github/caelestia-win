@@ -746,6 +746,8 @@ impl MonitorVisualTree {
             if let Some(ink) = &layers.workspace {
                 Self::paint_surface(&self.ink_surface, |dc, off| ink.paint(dc, off, fonts))?;
             } else {
+                let _ = self.indicator.clip.StopAnimation(&HSTRING::from("Offset"));
+                let _ = self.indicator.clip.StopAnimation(&HSTRING::from("Size"));
                 self.indicator.visual.SetIsVisible(false)?;
                 self.indicator_target = None;
             }
@@ -769,6 +771,10 @@ impl MonitorVisualTree {
             settled.step(1.);
             let target = rect(&settled);
             if self.indicator_target != Some(target) {
+                if !trail.is_active() {
+                    let _ = self.indicator.clip.StopAnimation(&HSTRING::from("Offset"));
+                    let _ = self.indicator.clip.StopAnimation(&HSTRING::from("Size"));
+                }
                 self.indicator.reveal(rect(trail))?;
                 let radius = r.w * 0.5;
                 self.indicator.clip.SetCornerRadius(Vector2::new(radius, radius))?;
