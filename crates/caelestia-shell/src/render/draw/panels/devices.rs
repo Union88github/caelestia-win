@@ -529,6 +529,7 @@ mod tests {
             brightness_pct: 0.6,
             wifi_radio: Some(true),
             keep_awake: false,
+            startup_enabled: false,
             wifi: &wifi_empty,
             bluetooth_devices: &[],
             lyrics: None,

@@ -47,16 +47,16 @@ The portable build is unsigned. The [release page](https://github.com/braces157/
 
 ## Start with Windows
 
-Open PowerShell in the extracted folder or the source checkout. Run the first command once to enable startup for your account.
+Turn on **Start with Windows** in the Settings page (click your avatar on the dashboard), or run from PowerShell in the extracted folder:
 
 ```powershell
-.\scripts\install-startup.ps1
-.\scripts\install-startup.ps1 -Status
+.\caelestia-shell.exe --install-startup
+.\caelestia-shell.exe --startup-status
 ```
 
-Caelestia starts at Windows sign-in, including on battery. The script creates a standard-user logon task and falls back to a Startup shortcut if registration fails. It leaves other bars and their startup settings alone. Run the installer again if you move the folder.
+Caelestia registers a per-user Windows Startup entry (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run`) so it launches at sign-in at normal priority, including on battery, and appears in Task Manager's Startup apps. It leaves other bars and their startup settings alone. Enable it again if you move the folder.
 
-To disable automatic startup, run `.\scripts\install-startup.ps1 -Uninstall`. This leaves the current session running.
+To disable automatic startup, turn off the switch in Settings or run `.\caelestia-shell.exe --uninstall-startup`. This leaves the current session running. (If you upgraded from v0.2.0 or earlier and previously ran `install-startup.ps1`, you can also delete the old `Caelestia Win - ...` task in Task Scheduler.)
 
 ## Controls
 

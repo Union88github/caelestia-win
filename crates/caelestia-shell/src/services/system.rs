@@ -51,8 +51,8 @@ use windows::Win32::System::Performance::{
 };
 use windows::Win32::System::Power::{
     GetSystemPowerStatus, HPOWERNOTIFY, POWERBROADCAST_SETTING, RegisterPowerSettingNotification,
-    SYSTEM_POWER_STATUS, SetThreadExecutionState, ES_CONTINUOUS, ES_DISPLAY_REQUIRED,
-    ES_SYSTEM_REQUIRED, EXECUTION_STATE,
+    SYSTEM_POWER_STATUS, SetSuspendState, SetThreadExecutionState, ES_CONTINUOUS,
+    ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED, EXECUTION_STATE,
 };
 use windows::Win32::System::Shutdown::{
     ExitWindowsEx, LockWorkStation, EWX_FORCEIFHUNG, EWX_LOGOFF, EWX_POWEROFF, EWX_REBOOT,
@@ -1029,10 +1029,8 @@ pub fn perform_session_action(action: &str) {
                 let _ = LockWorkStation();
             }
             "sleep" => {
-                // Suspend via rundll32 powrprof.dll,SetSuspendState 0,1,0
-                let _ = std::process::Command::new("rundll32.exe")
-                    .args(["powrprof.dll,SetSuspendState", "0,1,0"])
-                    .spawn();
+                // Direct powrprof.dll call avoids spawning rundll32.exe.
+                let _ = SetSuspendState(false, false, false);
             }
             "logout" => {
                 let _ = ExitWindowsEx(EWX_LOGOFF | EWX_FORCEIFHUNG, SHTDN_REASON_MAJOR_OTHER);

@@ -9,9 +9,7 @@ try {
     $out = New-Item -ItemType Directory -Force -Path 'target\dist'
     $stage = New-Item -ItemType Directory -Path (Join-Path $out.FullName ([guid]::NewGuid().ToString('N')))
     $bin = New-Item -ItemType Directory -Path (Join-Path $stage.FullName 'caelestia-win')
-    $scripts = New-Item -ItemType Directory -Path (Join-Path $bin.FullName 'scripts')
     Copy-Item -LiteralPath $exe.FullName -Destination (Join-Path $bin.FullName 'caelestia-shell.exe')
-    Copy-Item -LiteralPath 'scripts\install-startup.ps1' -Destination $scripts.FullName
     Copy-Item -LiteralPath 'LICENSE','THIRD_PARTY.md' -Destination $bin.FullName
     Copy-Item -LiteralPath 'licenses' -Destination $bin.FullName -Recurse
     $packages = cargo metadata --locked --format-version 1 --filter-platform x86_64-pc-windows-msvc
@@ -33,5 +31,8 @@ try {
     "$hash  caelestia-win-x64.zip" | Set-Content -LiteralPath "$zip.sha256" -Encoding ASCII
     Write-Output "Created $zip"
 } finally {
+    if ($stage -and (Test-Path -LiteralPath $stage.FullName)) {
+        Remove-Item -LiteralPath $stage.FullName -Recurse -Force -ErrorAction SilentlyContinue
+    }
     Pop-Location
 }

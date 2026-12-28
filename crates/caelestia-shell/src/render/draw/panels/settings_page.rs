@@ -88,7 +88,7 @@ impl<'a> Ctx<'a> {
         label: &str,
         subtitle: Option<&str>,
         on: bool,
-        action: Setting,
+        action: PanelClickAction,
         hits: &mut Vec<PanelHitRegion>,
     ) -> Result<()> {
         let idx = hits.len();
@@ -132,7 +132,7 @@ impl<'a> Ctx<'a> {
         } else {
             self.ui.text(r(row.x, row.y, text_w, row.h), label, 12.5, p.on_surface, DWRITE_TEXT_ALIGNMENT_LEADING, true)?;
         }
-        hits.push(PanelHitRegion { rect: self.ui.px(hit), action: PanelClickAction::Setting(action) });
+        hits.push(PanelHitRegion { rect: self.ui.px(hit), action });
         Ok(())
     }
 
@@ -227,7 +227,7 @@ pub fn draw_settings(
 
     draw_look(&ctx, col(0), cfg, hits)?;
     draw_bar_card(&ctx, col(1), cfg, hits)?;
-    draw_behavior(&ctx, col(2), cfg, hits)?;
+    draw_behavior(&ctx, col(2), cfg, snap.startup_enabled, hits)?;
     Ok(())
 }
 
@@ -290,7 +290,7 @@ fn draw_look(ctx: &Ctx<'_>, card: RectF, cfg: &ShellConfig, hits: &mut Vec<Panel
         "Wallpaper colors",
         Some("From desktop wallpaper"),
         wallpaper_on,
-        Setting::WallpaperColors(!wallpaper_on),
+        PanelClickAction::Setting(Setting::WallpaperColors(!wallpaper_on)),
         hits,
     )?;
     y += 46. + extra;
@@ -314,7 +314,7 @@ fn draw_look(ctx: &Ctx<'_>, card: RectF, cfg: &ShellConfig, hits: &mut Vec<Panel
         "Frosted glass",
         Some("Blur behind bar and panels"),
         frosted,
-        Setting::Frosted(!frosted),
+        PanelClickAction::Setting(Setting::Frosted(!frosted)),
         hits,
     )?;
     Ok(())
@@ -387,7 +387,7 @@ fn draw_bar_card(ctx: &Ctx<'_>, card: RectF, cfg: &ShellConfig, hits: &mut Vec<P
         "Status icons",
         Some("Show on 2nd screen"),
         compact_status,
-        Setting::CompactStatus(!compact_status),
+        PanelClickAction::Setting(Setting::CompactStatus(!compact_status)),
         hits,
     )?;
     y += first_h + row_gap;
@@ -398,20 +398,26 @@ fn draw_bar_card(ctx: &Ctx<'_>, card: RectF, cfg: &ShellConfig, hits: &mut Vec<P
         ("Workspace trail", cfg.bar.workspace_trail, Setting::WorkspaceTrail(!cfg.bar.workspace_trail)),
     ];
     for (label, on, action) in toggles {
-        ctx.toggle(r(x, y, w, other_h), label, None, on, action, hits)?;
+        ctx.toggle(r(x, y, w, other_h), label, None, on, PanelClickAction::Setting(action), hits)?;
         y += other_h + row_gap;
     }
     Ok(())
 }
 
-fn draw_behavior(ctx: &Ctx<'_>, card: RectF, cfg: &ShellConfig, hits: &mut Vec<PanelHitRegion>) -> Result<()> {
+fn draw_behavior(
+    ctx: &Ctx<'_>,
+    card: RectF,
+    cfg: &ShellConfig,
+    startup_enabled: bool,
+    hits: &mut Vec<PanelHitRegion>,
+) -> Result<()> {
     let p = ctx.ui.p;
     let (x, mut y, w) = ctx.card(card, "tune", "Behavior")?;
 
     let btn_h = 38.;
     let btn_y = card.bottom() - 14. - btn_h;
-    let space = btn_y - y - 12.;
-    let extra = ((space - 224.) / 4.).clamp(0., 12.);
+    let space = btn_y - y - 10.;
+    let extra = ((space - 232.) / 5.).clamp(0., 10.);
 
     let inter = &cfg.interaction;
     let items = [
@@ -420,22 +426,32 @@ fn draw_behavior(ctx: &Ctx<'_>, card: RectF, cfg: &ShellConfig, hits: &mut Vec<P
         ("Hide on fullscreen", "Step aside for games & video", inter.hide_on_fullscreen, Setting::HideOnFullscreen(!inter.hide_on_fullscreen)),
     ];
     for (label, sub, on, action) in items {
-        ctx.toggle(r(x, y, w, 44.), label, Some(sub), on, action, hits)?;
-        y += 46. + extra * 0.7;
+        ctx.toggle(r(x, y, w, 40.), label, Some(sub), on, PanelClickAction::Setting(action), hits)?;
+        y += 42. + extra * 0.7;
     }
 
-    y += 4. + extra * 0.4;
+    y += 2. + extra * 0.4;
     ctx.ui.line(x, y, w)?;
-    y += 10. + extra * 0.6;
+    y += 8. + extra * 0.5;
+
+    ctx.toggle(
+        r(x, y, w, 40.),
+        "Start with Windows",
+        Some("Launch at sign-in"),
+        startup_enabled,
+        PanelClickAction::ToggleStartup,
+        hits,
+    )?;
+    y += 42. + extra * 0.6;
 
     let lyrics = cfg.media.lyrics;
-    let lyrics_h = (btn_y - 12. - y).clamp(48., 56.);
+    let lyrics_h = (btn_y - 10. - y).clamp(44., 52.);
     ctx.toggle(
         r(x, y, w, lyrics_h),
         "Synced lyrics",
         Some("Sends song names to lrclib.net"),
         lyrics,
-        Setting::Lyrics(!lyrics),
+        PanelClickAction::Setting(Setting::Lyrics(!lyrics)),
         hits,
     )?;
 

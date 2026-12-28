@@ -1023,6 +1023,7 @@ mod tests {
             brightness_pct: 0.6,
             wifi_radio: Some(true),
             keep_awake: true,
+            startup_enabled: false,
             wifi: &Default::default(),
             bluetooth_devices: &[],
             lyrics: None,
