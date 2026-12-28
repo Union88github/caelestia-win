@@ -43,7 +43,7 @@ use windows::Win32::Networking::WinHttp::{
     WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE,
 };
 use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
-use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED};
 use windows::Win32::System::Power::{
     GetSystemPowerStatus, HPOWERNOTIFY, POWERBROADCAST_SETTING, RegisterPowerSettingNotification,
@@ -58,7 +58,9 @@ use windows::Win32::System::SystemInformation::{
     GetTickCount64, GlobalMemoryStatusEx, MEMORYSTATUSEX,
 };
 use windows::Win32::System::SystemServices::GUID_VIDEO_CURRENT_MONITOR_BRIGHTNESS;
-use windows::Win32::System::Threading::GetSystemTimes;
+use windows::Win32::System::Threading::{
+    GetActiveProcessorCount, GetActiveProcessorGroupCount, GetSystemTimes,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CAPITAL, VK_NUMLOCK, VK_SCROLL};
 use windows::Win32::UI::WindowsAndMessaging::DEVICE_NOTIFY_WINDOW_HANDLE;
 
@@ -594,13 +596,158 @@ struct NetSampleState {
     prev_in: u64,
     prev_out: u64,
     prev_at: Instant,
+    needs_baseline: bool,
     down_bps: f32,
     up_bps: f32,
     down_hist: Vec<f32>,
     up_hist: Vec<f32>,
 }
 
+impl NetSampleState {
+    fn new(cur_in: u64, cur_out: u64, now: Instant) -> Self {
+        Self {
+            prev_in: cur_in,
+            prev_out: cur_out,
+            prev_at: now,
+            needs_baseline: false,
+            down_bps: 0.0,
+            up_bps: 0.0,
+            down_hist: Vec::with_capacity(28),
+            up_hist: Vec::with_capacity(28),
+        }
+    }
+
+    fn update(&mut self, cur_in: u64, cur_out: u64, now: Instant, record_point: bool) {
+        if !record_point || self.needs_baseline {
+            self.prev_in = cur_in;
+            self.prev_out = cur_out;
+            self.prev_at = now;
+            self.needs_baseline = false;
+            return;
+        }
+        let dt = now.duration_since(self.prev_at).as_secs_f32();
+        if dt >= 0.2 {
+            let din = cur_in.saturating_sub(self.prev_in) as f32 / dt;
+            let dout = cur_out.saturating_sub(self.prev_out) as f32 / dt;
+            self.prev_in = cur_in;
+            self.prev_out = cur_out;
+            self.prev_at = now;
+            self.down_bps = din;
+            self.up_bps = dout;
+            self.down_hist.push(din);
+            self.up_hist.push(dout);
+            if self.down_hist.len() > 24 {
+                self.down_hist.remove(0);
+            }
+            if self.up_hist.len() > 24 {
+                self.up_hist.remove(0);
+            }
+        }
+    }
+}
+
 static NET_THROUGHPUT: OnceLock<Mutex<NetSampleState>> = OnceLock::new();
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct SystemProcessorPerformanceInfo {
+    idle_time: i64,
+    kernel_time: i64,
+    user_time: i64,
+    dpc_time: i64,
+    interrupt_time: i64,
+    interrupt_count: u32,
+    _pad: u32,
+}
+
+type NtQuerySystemInformationExFn = unsafe extern "system" fn(
+    i32,
+    *const c_void,
+    u32,
+    *mut c_void,
+    u32,
+    *mut u32,
+) -> i32;
+
+fn nt_query_system_information_ex() -> Option<NtQuerySystemInformationExFn> {
+    static FN: OnceLock<Option<NtQuerySystemInformationExFn>> = OnceLock::new();
+    *FN.get_or_init(|| unsafe {
+        let dll = GetModuleHandleW(w!("ntdll.dll"))
+            .or_else(|_| LoadLibraryW(w!("ntdll.dll")))
+            .ok()?;
+        let proc = GetProcAddress(dll, s!("NtQuerySystemInformationEx"))?;
+        Some(std::mem::transmute::<_, NtQuerySystemInformationExFn>(proc))
+    })
+}
+
+fn sum_processor_times(infos: &[SystemProcessorPerformanceInfo]) -> (u64, u64, u64) {
+    let mut idle = 0u64;
+    let mut kernel = 0u64;
+    let mut user = 0u64;
+    for info in infos {
+        idle = idle.saturating_add(info.idle_time.max(0) as u64);
+        kernel = kernel.saturating_add(info.kernel_time.max(0) as u64);
+        user = user.saturating_add(info.user_time.max(0) as u64);
+    }
+    (idle, kernel, user)
+}
+
+/// Reads total `(idle, kernel, user)` 100ns CPU ticks across all active processor groups.
+/// Uses `GetSystemTimes` on single-group systems (<=64 logical processors) and aggregates
+/// `SystemProcessorPerformanceInformation` across all groups via `NtQuerySystemInformationEx`
+/// on multi-group hosts (>64 logical processors) without loading PDH.
+fn read_system_cpu_times() -> Option<(u64, u64, u64)> {
+    unsafe {
+        let groups = GetActiveProcessorGroupCount();
+        if groups > 1
+            && let Some(query_ex) = nt_query_system_information_ex()
+        {
+            const SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION: i32 = 8;
+            let mut total_idle = 0u64;
+            let mut total_kernel = 0u64;
+            let mut total_user = 0u64;
+            let mut ok_all = true;
+            for group in 0..groups {
+                let count = GetActiveProcessorCount(group) as usize;
+                if count == 0 {
+                    continue;
+                }
+                let mut buf = vec![SystemProcessorPerformanceInfo::default(); count];
+                let mut ret_len = 0u32;
+                let status = query_ex(
+                    SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION,
+                    &group as *const u16 as *const c_void,
+                    size_of::<u16>() as u32,
+                    buf.as_mut_ptr().cast(),
+                    (buf.len() * size_of::<SystemProcessorPerformanceInfo>()) as u32,
+                    &mut ret_len,
+                );
+                if status < 0 {
+                    ok_all = false;
+                    break;
+                }
+                let n = (ret_len as usize / size_of::<SystemProcessorPerformanceInfo>()).min(buf.len());
+                let (i, k, u) = sum_processor_times(&buf[..n]);
+                total_idle = total_idle.saturating_add(i);
+                total_kernel = total_kernel.saturating_add(k);
+                total_user = total_user.saturating_add(u);
+            }
+            if ok_all {
+                return Some((total_idle, total_kernel, total_user));
+            }
+        }
+
+        let (mut idle, mut kernel, mut user) = (zeroed(), zeroed(), zeroed());
+        if GetSystemTimes(Some(&mut idle), Some(&mut kernel), Some(&mut user)).is_ok() {
+            let to_u64 = |ft: windows::Win32::Foundation::FILETIME| {
+                ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64)
+            };
+            Some((to_u64(idle), to_u64(kernel), to_u64(user)))
+        } else {
+            None
+        }
+    }
+}
 
 fn read_total_net_octets() -> (u64, u64) {
     unsafe {
@@ -631,38 +778,9 @@ fn read_total_net_octets() -> (u64, u64) {
 fn sample_network_throughput(record_point: bool) -> (f32, f32, Vec<f32>, Vec<f32>) {
     let (cur_in, cur_out) = read_total_net_octets();
     let now = Instant::now();
-    let lock = NET_THROUGHPUT.get_or_init(|| {
-        Mutex::new(NetSampleState {
-            prev_in: cur_in,
-            prev_out: cur_out,
-            prev_at: now,
-            down_bps: 0.0,
-            up_bps: 0.0,
-            down_hist: Vec::with_capacity(28),
-            up_hist: Vec::with_capacity(28),
-        })
-    });
+    let lock = NET_THROUGHPUT.get_or_init(|| Mutex::new(NetSampleState::new(cur_in, cur_out, now)));
     if let Ok(mut st) = lock.lock() {
-        let dt = now.duration_since(st.prev_at).as_secs_f32();
-        if dt >= 0.2 {
-            let din = cur_in.saturating_sub(st.prev_in) as f32 / dt;
-            let dout = cur_out.saturating_sub(st.prev_out) as f32 / dt;
-            st.prev_in = cur_in;
-            st.prev_out = cur_out;
-            st.prev_at = now;
-            st.down_bps = din;
-            st.up_bps = dout;
-            if record_point {
-                st.down_hist.push(din);
-                st.up_hist.push(dout);
-                if st.down_hist.len() > 24 {
-                    st.down_hist.remove(0);
-                }
-                if st.up_hist.len() > 24 {
-                    st.up_hist.remove(0);
-                }
-            }
-        }
+        st.update(cur_in, cur_out, now, record_point);
         (st.down_bps, st.up_bps, st.down_hist.clone(), st.up_hist.clone())
     } else {
         (0.0, 0.0, Vec::new(), Vec::new())
@@ -670,30 +788,25 @@ fn sample_network_throughput(record_point: bool) -> (f32, f32, Vec<f32>, Vec<f32
 }
 
 /// Resets the baseline right when the dashboard opens so the follow-up reading reflects
-/// live CPU right now rather than a stale multi-minute average since the previous open.
-pub fn prime_cpu_tracker() {
-    unsafe {
-        let (mut idle, mut kernel, mut user) = (zeroed(), zeroed(), zeroed());
-        if GetSystemTimes(Some(&mut idle), Some(&mut kernel), Some(&mut user)).is_ok() {
-            let to_u64 = |ft: windows::Win32::Foundation::FILETIME| {
-                ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64)
-            };
-            let cur = (to_u64(idle), to_u64(kernel), to_u64(user));
-            let lock = PREV_CPU_TIMES.get_or_init(|| Mutex::new(cur));
-            if let Ok(mut prev) = lock.lock() {
-                *prev = cur;
-            }
+/// live CPU (and network, when `include_network` is true) rather than a stale off-tab average.
+pub fn prime_cpu_tracker(include_network: bool) {
+    if let Some(cur) = read_system_cpu_times() {
+        let lock = PREV_CPU_TIMES.get_or_init(|| Mutex::new(cur));
+        if let Ok(mut prev) = lock.lock() {
+            *prev = cur;
         }
     }
-    // Also refresh baseline network octets so first delta after dashboard opens is live!
-    let _ = sample_network_throughput(false);
+    if include_network {
+        let _ = sample_network_throughput(false);
+    }
 }
 
 fn cached_network_throughput() -> (f32, f32, Vec<f32>, Vec<f32>) {
     let Some(lock) = NET_THROUGHPUT.get() else {
         return (0.0, 0.0, Vec::new(), Vec::new());
     };
-    if let Ok(st) = lock.lock() {
+    if let Ok(mut st) = lock.lock() {
+        st.needs_baseline = true;
         (st.down_bps, st.up_bps, st.down_hist.clone(), st.up_hist.clone())
     } else {
         (0.0, 0.0, Vec::new(), Vec::new())
@@ -706,24 +819,17 @@ pub fn sample_sys_gauges() -> SysGaugesState {
 
 pub fn sample_sys_gauges_with_network(include_network: bool) -> SysGaugesState {
     let mut cpu_pct = LAST_CPU_PCT.get_or_init(|| Mutex::new(0.0)).lock().map(|g| *g).unwrap_or(0.0);
-    unsafe {
-        let (mut idle, mut kernel, mut user) = (zeroed(), zeroed(), zeroed());
-        if GetSystemTimes(Some(&mut idle), Some(&mut kernel), Some(&mut user)).is_ok() {
-            let to_u64 = |ft: windows::Win32::Foundation::FILETIME| {
-                ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64)
-            };
-            let (i, k, u) = (to_u64(idle), to_u64(kernel), to_u64(user));
-            let lock = PREV_CPU_TIMES.get_or_init(|| Mutex::new((i, k, u)));
-            if let Ok(mut prev) = lock.lock() {
-                let di = i.saturating_sub(prev.0);
-                let dk = k.saturating_sub(prev.1);
-                let du = u.saturating_sub(prev.2);
-                let total = dk + du;
-                if total > 0 {
-                    cpu_pct = (((total.saturating_sub(di)) as f64 / total as f64) * 100.0) as f32;
-                }
-                *prev = (i, k, u);
+    if let Some((i, k, u)) = read_system_cpu_times() {
+        let lock = PREV_CPU_TIMES.get_or_init(|| Mutex::new((i, k, u)));
+        if let Ok(mut prev) = lock.lock() {
+            let di = i.saturating_sub(prev.0);
+            let dk = k.saturating_sub(prev.1);
+            let du = u.saturating_sub(prev.2);
+            let total = dk + du;
+            if total > 0 {
+                cpu_pct = (((total.saturating_sub(di)) as f64 / total as f64) * 100.0) as f32;
             }
+            *prev = (i, k, u);
         }
     }
     let cpu_pct = cpu_pct.clamp(0.0, 100.0);
@@ -1303,5 +1409,45 @@ pub(crate) fn winhttp_get(host: &str, path: &str, https: bool) -> Option<String>
         } else {
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod gauge_tests {
+    use super::*;
+
+    #[test]
+    fn resuming_network_sampling_resets_baseline_without_recording_off_tab_average() {
+        let t0 = Instant::now();
+        let mut st = NetSampleState::new(1_000, 500, t0);
+        // Active sample 1s later: 2000 B/s down, 1000 B/s up.
+        st.update(3_000, 1_500, t0 + Duration::from_secs(1), true);
+        assert_eq!(st.down_hist.len(), 1);
+        assert!((st.down_bps - 2_000.0).abs() < 1.0);
+
+        // Simulate inactive Overview phase marking baseline stale, while 99 MB transfers off-tab.
+        st.needs_baseline = true;
+        st.update(99_003_000, 1_500, t0 + Duration::from_secs(100), true);
+        // Resuming must reset the baseline and NOT push the ~990 KB/s off-tab average!
+        assert!(!st.needs_baseline);
+        assert_eq!(st.down_hist.len(), 1);
+        assert_eq!(st.prev_in, 99_003_000);
+
+        // Next active sample 1s later with 0 bytes transferred records 0 B/s cleanly.
+        st.update(99_003_000, 1_500, t0 + Duration::from_secs(101), true);
+        assert_eq!(st.down_hist.len(), 2);
+        assert_eq!(st.down_bps, 0.0);
+        assert_eq!(*st.down_hist.last().unwrap(), 0.0);
+    }
+
+    #[test]
+    fn processor_performance_info_matches_windows_abi_and_sums_groups() {
+        assert_eq!(size_of::<SystemProcessorPerformanceInfo>(), 48);
+        let group0 = [
+            SystemProcessorPerformanceInfo { idle_time: 100, kernel_time: 150, user_time: 50, ..Default::default() },
+            SystemProcessorPerformanceInfo { idle_time: 80, kernel_time: 120, user_time: 80, ..Default::default() },
+        ];
+        let (i, k, u) = sum_processor_times(&group0);
+        assert_eq!((i, k, u), (180, 270, 130));
     }
 }

@@ -1134,7 +1134,7 @@ impl ShellApp {
             .spawn(move || {
                 while let Ok((prime, include_network)) = requests.recv() {
                     if prime {
-                        prime_cpu_tracker();
+                        prime_cpu_tracker(include_network);
                         std::thread::sleep(Duration::from_millis(240));
                     }
                     gauge_tx.send(ShellEvent::SysGaugesUpdated(sample_sys_gauges_with_network(include_network)));
@@ -2590,7 +2590,7 @@ impl ShellApp {
                                 hm.panel_dirty = true;
                             }
                             if entered_perf {
-                                let _ = self.gauge_request.try_send((false, true));
+                                let _ = self.gauge_request.try_send((true, true));
                                 self.last_gauge_sample = Instant::now();
                             }
                             if entered_settings {
