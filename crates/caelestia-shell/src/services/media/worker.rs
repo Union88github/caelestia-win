@@ -14,12 +14,18 @@ pub(super) enum Update {
     Alive,
     Timeline(Option<MediaTimeline>),
     Media(MediaState),
-    /// Effective manual pin state to preserve across worker restarts.
-    Pin(Option<PersistedPin>),
+    /// Effective manual pin state tagged with the startup handshake `epoch`.
+    Pin { epoch: u64, pin: Option<PersistedPin> },
 }
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(super) enum WorkerCommand {
+    /// Initial handshake sent first on every worker startup/restart.
+    Init {
+        epoch: u64,
+        preferred_players: Vec<String>,
+        pin: Option<PersistedPin>,
+    },
     PlayPause,
     Next,
     Prev,
@@ -27,7 +33,6 @@ pub(super) enum WorkerCommand {
     SelectSession { app_id: String, occurrence: usize },
     CycleSession { delta: i8 },
     SetPreferredPlayers(Vec<String>),
-    RestorePin(PersistedPin),
 }
 
 const MAX_COMMAND: usize = 64 * 1024;
@@ -57,6 +62,9 @@ fn read_command(mut input: impl Read) -> io::Result<WorkerCommand> {
 
 fn decode_command(cmd: WorkerCommand) -> Option<MediaCommand> {
     Some(match cmd {
+        WorkerCommand::Init { epoch, preferred_players, pin } => {
+            MediaCommand::Init { epoch, preferred_players, pin }
+        }
         WorkerCommand::PlayPause => MediaCommand::PlayPause,
         WorkerCommand::Next => MediaCommand::Next,
         WorkerCommand::Prev => MediaCommand::Prev,
@@ -69,7 +77,6 @@ fn decode_command(cmd: WorkerCommand) -> Option<MediaCommand> {
         }
         WorkerCommand::CycleSession { delta } => MediaCommand::CycleSession(delta),
         WorkerCommand::SetPreferredPlayers(players) => MediaCommand::SetPreferredPlayers(players),
-        WorkerCommand::RestorePin(pin) => MediaCommand::RestorePin(pin),
     })
 }
 
@@ -167,10 +174,12 @@ pub fn run_worker() {
 struct ControllerState {
     connected: bool,
     session_id: u64,
+    /// Monotonic handshake epoch; pin updates from older or uninitialized epochs are ignored.
+    pin_epoch: u64,
+    init_pending: bool,
     preferred_players: Vec<String>,
     prefs_dirty: bool,
     persisted_pin: Option<PersistedPin>,
-    pin_dirty: bool,
     commands: VecDeque<WorkerCommand>,
 }
 
@@ -186,9 +195,11 @@ impl MediaController {
             && st.connected
             && st.commands.len() < MAX_QUEUED_COMMANDS
         {
-            if matches!(cmd, WorkerCommand::SelectSession { .. } | WorkerCommand::CycleSession { .. }) {
-                // An explicit user choice supersedes any pending restart restore.
-                st.pin_dirty = false;
+            if matches!(cmd, WorkerCommand::SelectSession { .. } | WorkerCommand::CycleSession { .. })
+                && st.init_pending
+            {
+                // An explicit user choice before Init is sent supersedes the previous persisted pin.
+                st.persisted_pin = None;
             }
             st.commands.push_back(cmd);
             self.wake.notify_one();
@@ -215,7 +226,9 @@ impl MediaController {
     pub fn set_preferred_players(&self, players: Vec<String>) {
         if let Ok(mut st) = self.state.lock() {
             st.preferred_players = players;
-            st.prefs_dirty = true;
+            if !st.init_pending {
+                st.prefs_dirty = true;
+            }
             if st.connected {
                 self.wake.notify_one();
             }
@@ -223,22 +236,26 @@ impl MediaController {
     }
 
     /// Pops the next command to deliver to the active worker session (`my_session`).
-    /// Coalesced preference and pin restores are always prioritized ahead of best-effort commands.
+    /// The startup `Init` handshake is always sent first, followed by coalesced preference
+    /// updates ahead of best-effort transport commands.
     fn next_for_writer(&self, my_session: u64) -> Option<WorkerCommand> {
         let mut st = self.state.lock().unwrap();
         loop {
             if !st.connected || st.session_id != my_session {
                 return None;
             }
+            if st.init_pending {
+                st.init_pending = false;
+                st.prefs_dirty = false;
+                return Some(WorkerCommand::Init {
+                    epoch: st.pin_epoch,
+                    preferred_players: st.preferred_players.clone(),
+                    pin: st.persisted_pin.clone(),
+                });
+            }
             if st.prefs_dirty {
                 st.prefs_dirty = false;
                 return Some(WorkerCommand::SetPreferredPlayers(st.preferred_players.clone()));
-            }
-            if st.pin_dirty {
-                st.pin_dirty = false;
-                if let Some(pin) = st.persisted_pin.clone() {
-                    return Some(WorkerCommand::RestorePin(pin));
-                }
             }
             if let Some(cmd) = st.commands.pop_front() {
                 return Some(cmd);
@@ -250,9 +267,10 @@ impl MediaController {
     fn connect_session(&self) -> u64 {
         let mut st = self.state.lock().unwrap();
         st.session_id = st.session_id.wrapping_add(1);
+        st.pin_epoch = st.pin_epoch.wrapping_add(1);
         st.connected = true;
-        st.prefs_dirty = true;
-        st.pin_dirty = st.persisted_pin.is_some();
+        st.init_pending = true;
+        st.prefs_dirty = false;
         st.commands.clear();
         self.wake.notify_all();
         st.session_id
@@ -262,13 +280,20 @@ impl MediaController {
         let mut st = self.state.lock().unwrap();
         if st.session_id == my_session {
             st.connected = false;
+            st.init_pending = false;
             st.commands.clear();
         }
         self.wake.notify_all();
     }
 
-    fn update_persisted_pin(&self, pin: Option<PersistedPin>) {
-        if let Ok(mut st) = self.state.lock() {
+    /// Records the worker's effective pin only once it matches the current startup handshake epoch,
+    /// so an early pre-handshake `Pin(None)` can never wipe out a saved pin waiting to be restored.
+    fn update_persisted_pin(&self, my_session: u64, epoch: u64, pin: Option<PersistedPin>) {
+        if let Ok(mut st) = self.state.lock()
+            && st.session_id == my_session
+            && !st.init_pending
+            && epoch == st.pin_epoch
+        {
             st.persisted_pin = pin;
         }
     }
@@ -305,7 +330,7 @@ fn supervise(sender: &EventSender, controller: &MediaController) -> io::Result<(
             Update::Alive => (),
             Update::Media(state) => sender.send(ShellEvent::MediaUpdated(state)),
             Update::Timeline(t) => sender.send(ShellEvent::TimelineUpdated(t)),
-            Update::Pin(pin) => controller.update_persisted_pin(pin),
+            Update::Pin { epoch, pin } => controller.update_persisted_pin(my_session, epoch, pin),
         }
     }
     controller.disconnect_session(my_session);
@@ -322,7 +347,6 @@ pub fn spawn_media_service(preferred_players: Vec<String>, sender: EventSender) 
     let controller = MediaController {
         state: Arc::new(Mutex::new(ControllerState {
             preferred_players,
-            prefs_dirty: true,
             ..Default::default()
         })),
         wake: Arc::new(Condvar::new()),
@@ -371,6 +395,7 @@ mod tests {
         for update in [
             Update::Media(state.clone()),
             Update::Alive,
+            Update::Pin { epoch: 1, pin: None },
             Update::Timeline(None),
             Update::Media(state),
             Update::Media(MediaState::default()),
@@ -380,7 +405,7 @@ mod tests {
             lengths.push(bytes.len() - start);
         }
         // The same art is not sent twice, even with other frames in between.
-        assert!(lengths[0] > ART_BYTES && lengths[3] < 1024, "{lengths:?}");
+        assert!(lengths[0] > ART_BYTES && lengths[4] < 1024, "{lengths:?}");
         let mut input = bytes.as_slice();
         let mut cache = None;
         let Update::Media(first) = read_update(&mut input, &mut cache).unwrap() else {
@@ -391,6 +416,10 @@ mod tests {
         assert!(matches!(
             read_update(&mut input, &mut cache),
             Ok(Update::Alive)
+        ));
+        assert!(matches!(
+            read_update(&mut input, &mut cache),
+            Ok(Update::Pin { epoch: 1, pin: None })
         ));
         assert!(matches!(
             read_update(&mut input, &mut cache),
@@ -431,10 +460,14 @@ mod tests {
         let ctl = MediaController::default();
         ctl.next();
         let sess = ctl.connect_session();
-        // Initial preferred_players sync is delivered first; disconnected `next()` was dropped.
+        // Initial Init handshake is delivered first; disconnected `next()` was dropped.
         assert_eq!(
             ctl.next_for_writer(sess),
-            Some(WorkerCommand::SetPreferredPlayers(vec![]))
+            Some(WorkerCommand::Init {
+                epoch: 1,
+                preferred_players: vec![],
+                pin: None,
+            })
         );
         ctl.prev();
         ctl.play_pause();
@@ -445,14 +478,18 @@ mod tests {
     }
 
     #[test]
-    fn preference_updates_survive_queue_saturation_and_restart_sync() {
+    fn startup_handshake_preserves_saved_pin_against_early_pin_none_and_queue_saturation() {
         let ctl = MediaController::default();
-        // Preference update before connect is delivered atomically on connect.
+        // Preference update before connect is delivered atomically in Init.
         ctl.set_preferred_players(vec!["spotify".into()]);
         let sess = ctl.connect_session();
         assert_eq!(
             ctl.next_for_writer(sess),
-            Some(WorkerCommand::SetPreferredPlayers(vec!["spotify".into()]))
+            Some(WorkerCommand::Init {
+                epoch: 1,
+                preferred_players: vec!["spotify".into()],
+                pin: None,
+            })
         );
 
         // Fill the best-effort command queue to capacity.
@@ -468,36 +505,75 @@ mod tests {
         );
         assert_eq!(ctl.next_for_writer(sess), Some(WorkerCommand::Next));
 
-        // Persisted pin is restored on worker restart after preferences.
-        ctl.update_persisted_pin(Some(PersistedPin {
+        // Worker reports a manual pin for epoch 1.
+        let saved_pin = PersistedPin {
             app_id: "Chrome".into(),
             title: "Lo-fi Stream".into(),
-        }));
+        };
+        ctl.update_persisted_pin(sess, 1, Some(saved_pin.clone()));
+
+        // Worker restarts (session 2, epoch 2).
         ctl.disconnect_session(sess);
         let sess2 = ctl.connect_session();
+
+        // Race scenario: replacement worker publishes Pin(None) BEFORE writer sends Init!
+        // Both uninitialized (epoch 0), stale (epoch 1), and premature (epoch 2 while init_pending)
+        // updates must NOT clear the saved pin.
+        ctl.update_persisted_pin(sess2, 0, None);
+        ctl.update_persisted_pin(sess2, 1, None);
+        ctl.update_persisted_pin(sess2, 2, None);
+
+        // Writer still receives the intact saved pin in the Init handshake!
         assert_eq!(
             ctl.next_for_writer(sess2),
-            Some(WorkerCommand::SetPreferredPlayers(vec!["vlc".into()]))
+            Some(WorkerCommand::Init {
+                epoch: 2,
+                preferred_players: vec!["vlc".into()],
+                pin: Some(saved_pin.clone()),
+            })
         );
-        assert_eq!(
-            ctl.next_for_writer(sess2),
-            Some(WorkerCommand::RestorePin(PersistedPin {
-                app_id: "Chrome".into(),
-                title: "Lo-fi Stream".into(),
-            }))
-        );
+
+        // A stale epoch update after Init is also ignored, while a matching epoch 2 clear succeeds.
+        ctl.update_persisted_pin(sess2, 1, None);
         ctl.disconnect_session(sess2);
+        let sess3 = ctl.connect_session();
+        assert_eq!(
+            ctl.next_for_writer(sess3),
+            Some(WorkerCommand::Init {
+                epoch: 3,
+                preferred_players: vec!["vlc".into()],
+                pin: Some(saved_pin),
+            })
+        );
+
+        // Once epoch 3 completes restoration and reports None (e.g. pinned app closed), it clears.
+        ctl.update_persisted_pin(sess3, 3, None);
+        ctl.disconnect_session(sess3);
+        let sess4 = ctl.connect_session();
+        assert_eq!(
+            ctl.next_for_writer(sess4),
+            Some(WorkerCommand::Init {
+                epoch: 4,
+                preferred_players: vec!["vlc".into()],
+                pin: None,
+            })
+        );
+        ctl.disconnect_session(sess4);
     }
 
     #[test]
     fn commands_survive_the_command_pipe() {
         let ctl = MediaController::default();
         let sess = ctl.connect_session();
-        // Consume initial preferences sync.
-        assert_eq!(
-            ctl.next_for_writer(sess),
-            Some(WorkerCommand::SetPreferredPlayers(vec![]))
-        );
+        // Consume initial Init handshake.
+        let init = ctl.next_for_writer(sess).unwrap();
+        let mut init_buf = Vec::new();
+        write_command(&mut init_buf, &init).unwrap();
+        assert!(matches!(
+            decode_command(read_command(init_buf.as_slice()).unwrap()),
+            Some(MediaCommand::Init { epoch: 1, ref preferred_players, pin: None }) if preferred_players.is_empty()
+        ));
+
         for wanted in [0., 0.25, 1.] {
             ctl.seek(wanted);
             let mut buf = Vec::new();
@@ -532,13 +608,22 @@ mod tests {
             Some(MediaCommand::CycleSession(1))
         ));
 
-        // RestorePin roundtrips cleanly too.
+        // Init with a persisted pin roundtrips cleanly too.
         let mut pin_buf = Vec::new();
         let pin = PersistedPin { app_id: "Chrome".into(), title: "Track".into() };
-        write_command(&mut pin_buf, &WorkerCommand::RestorePin(pin.clone())).unwrap();
+        write_command(
+            &mut pin_buf,
+            &WorkerCommand::Init {
+                epoch: 7,
+                preferred_players: vec!["spotify".into()],
+                pin: Some(pin.clone()),
+            },
+        )
+        .unwrap();
         assert!(matches!(
             decode_command(read_command(pin_buf.as_slice()).unwrap()),
-            Some(MediaCommand::RestorePin(got)) if got == pin
+            Some(MediaCommand::Init { epoch: 7, preferred_players, pin: Some(got) })
+                if preferred_players == ["spotify"] && got == pin
         ));
 
         // Invalid / oversized frames are rejected cleanly.

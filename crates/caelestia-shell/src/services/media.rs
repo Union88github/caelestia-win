@@ -42,6 +42,12 @@ pub struct PersistedPin {
 }
 
 pub enum MediaCommand {
+    /// Initial handshake from the supervisor with preferences and any saved pin.
+    Init {
+        epoch: u64,
+        preferred_players: Vec<String>,
+        pin: Option<PersistedPin>,
+    },
     Refresh,
     Timeline,
     RebindSessions,
@@ -57,8 +63,6 @@ pub enum MediaCommand {
     CycleSession(i8),
     /// Update priority order from config (earlier matches win).
     SetPreferredPlayers(Vec<String>),
-    /// Restore a pin persisted by the supervisor after a worker restart.
-    RestorePin(PersistedPin),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -501,9 +505,10 @@ fn smtc_thread(tx: Sender<MediaCommand>, rx: Receiver<MediaCommand>) {
     let mut tracked: Vec<TrackedSession> = Vec::new();
     let mut next_occurrence: HashMap<String, usize> = HashMap::new();
     let mut has_enumerated = false;
+    let mut init_epoch: Option<u64> = None;
     let mut selected_key: Option<SessionKey> = None;
     let mut current_sessions: Vec<MediaSessionInfo> = Vec::new();
-    let mut last_published_pin: Option<Option<PersistedPin>> = None;
+    let mut last_published_pin: Option<(u64, Option<PersistedPin>)> = None;
     let mut rate = 0.;
     let mut last_art_key = String::new();
     let mut cached_art: Option<SharedBitmap> = None;
@@ -562,6 +567,7 @@ fn smtc_thread(tx: Sender<MediaCommand>, rx: Receiver<MediaCommand>) {
                              reevaluate: &mut bool,
                              refresh: &mut bool,
                              has_enumerated: &mut bool,
+                             init_epoch: Option<u64>,
                              tracked: &mut Vec<TrackedSession>,
                              next_occurrence: &mut HashMap<String, usize>,
                              selected_key: &mut Option<SessionKey>,
@@ -580,7 +586,7 @@ fn smtc_thread(tx: Sender<MediaCommand>, rx: Receiver<MediaCommand>) {
                 *rebind = false;
                 *reevaluate = true;
             }
-            if *reevaluate && *has_enumerated {
+            if *reevaluate && *has_enumerated && init_epoch.is_some() {
                 let candidates = snapshot_candidates(&manager, tracked);
                 let outcome = selector.resolve_with_titles(&candidates, |key| {
                     tracked
@@ -599,6 +605,14 @@ fn smtc_thread(tx: Sender<MediaCommand>, rx: Receiver<MediaCommand>) {
 
         for cmd in std::iter::once(cmd).chain(rx.try_iter()) {
             match cmd {
+                MediaCommand::Init { epoch, preferred_players, pin } => {
+                    init_epoch = Some(epoch);
+                    selector.set_preferred_players(preferred_players);
+                    if let Some(pin) = pin {
+                        selector.set_pending_restore(pin);
+                    }
+                    reevaluate = true;
+                }
                 MediaCommand::RebindSessions => {
                     rebind = true;
                 }
@@ -609,10 +623,6 @@ fn smtc_thread(tx: Sender<MediaCommand>, rx: Receiver<MediaCommand>) {
                     selector.set_preferred_players(players);
                     reevaluate = true;
                 }
-                MediaCommand::RestorePin(pin) => {
-                    selector.set_pending_restore(pin);
-                    reevaluate = true;
-                }
                 MediaCommand::SelectSession { app_id, occurrence } => {
                     if rebind {
                         flush_pending(
@@ -620,6 +630,7 @@ fn smtc_thread(tx: Sender<MediaCommand>, rx: Receiver<MediaCommand>) {
                             &mut reevaluate,
                             &mut refresh,
                             &mut has_enumerated,
+                            init_epoch,
                             &mut tracked,
                             &mut next_occurrence,
                             &mut selected_key,
@@ -641,6 +652,7 @@ fn smtc_thread(tx: Sender<MediaCommand>, rx: Receiver<MediaCommand>) {
                             &mut reevaluate,
                             &mut refresh,
                             &mut has_enumerated,
+                            init_epoch,
                             &mut tracked,
                             &mut next_occurrence,
                             &mut selected_key,
@@ -661,6 +673,7 @@ fn smtc_thread(tx: Sender<MediaCommand>, rx: Receiver<MediaCommand>) {
                         &mut reevaluate,
                         &mut refresh,
                         &mut has_enumerated,
+                        init_epoch,
                         &mut tracked,
                         &mut next_occurrence,
                         &mut selected_key,
@@ -683,6 +696,7 @@ fn smtc_thread(tx: Sender<MediaCommand>, rx: Receiver<MediaCommand>) {
                         &mut reevaluate,
                         &mut refresh,
                         &mut has_enumerated,
+                        init_epoch,
                         &mut tracked,
                         &mut next_occurrence,
                         &mut selected_key,
@@ -705,6 +719,7 @@ fn smtc_thread(tx: Sender<MediaCommand>, rx: Receiver<MediaCommand>) {
                         &mut reevaluate,
                         &mut refresh,
                         &mut has_enumerated,
+                        init_epoch,
                         &mut tracked,
                         &mut next_occurrence,
                         &mut selected_key,
@@ -727,6 +742,7 @@ fn smtc_thread(tx: Sender<MediaCommand>, rx: Receiver<MediaCommand>) {
                         &mut reevaluate,
                         &mut refresh,
                         &mut has_enumerated,
+                        init_epoch,
                         &mut tracked,
                         &mut next_occurrence,
                         &mut selected_key,
@@ -756,6 +772,7 @@ fn smtc_thread(tx: Sender<MediaCommand>, rx: Receiver<MediaCommand>) {
             &mut reevaluate,
             &mut refresh,
             &mut has_enumerated,
+            init_epoch,
             &mut tracked,
             &mut next_occurrence,
             &mut selected_key,
@@ -768,7 +785,7 @@ fn smtc_thread(tx: Sender<MediaCommand>, rx: Receiver<MediaCommand>) {
             .as_ref()
             .and_then(|k| tracked.iter().find(|t| &t.key == k));
 
-        if refresh {
+        if refresh && let Some(epoch) = init_epoch {
             let state = if let Some(t) = selected {
                 let s = &t.session;
                 let app_id = t.key.app_id.clone();
@@ -833,12 +850,13 @@ fn smtc_thread(tx: Sender<MediaCommand>, rx: Receiver<MediaCommand>) {
                 app_id: k.app_id.clone(),
                 title: state.title.clone(),
             });
-            if last_published_pin.as_ref() != Some(&effective_pin) {
-                last_published_pin = Some(effective_pin.clone());
-                worker::publish(Update::Pin(effective_pin), &mut sent_art);
+            let tagged_pin = (epoch, effective_pin.clone());
+            if last_published_pin.as_ref() != Some(&tagged_pin) {
+                last_published_pin = Some(tagged_pin);
+                worker::publish(Update::Pin { epoch, pin: effective_pin }, &mut sent_art);
             }
             worker::publish(Update::Media(state), &mut sent_art);
-        } else if timeline {
+        } else if timeline && init_epoch.is_some() {
             let timeline = selected.and_then(|t| read_timeline(&t.session, rate));
             worker::publish(Update::Timeline(timeline), &mut sent_art);
         }
