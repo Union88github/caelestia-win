@@ -1,9 +1,5 @@
 //! Compact weather tile and full five-day forecast.
 use super::*;
-fn blend(a: Rgba, b: Rgba, t: f32) -> Rgba {
-    let mix = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
-    Rgba::from_rgb(mix(a.r, b.r), mix(a.g, b.g), mix(a.b, b.b))
-}
 
 fn ridge(ui: &Panel, points: &[(f32, f32)], color: Rgba) -> Result<()> {
     let path = unsafe { ui.dc.GetFactory()?.CreatePathGeometry()? };
@@ -30,11 +26,11 @@ fn landscape(ui: &Panel, weather: &WeatherState, cache: &RenderCache) -> Result<
     let wet = weather.wmo_code >= 45;
     let accent = if wet { Rgba::from_rgb(132, 173, 208) } else { p.primary };
     let ink = Rgba::from_rgb(24, 22, 46);
-    let sky = blend(ink, accent, if night { 0.10 } else { 0.22 });
-    let glow = if night || wet { blend(ink, accent, 0.7) } else { blend(Rgba::from_rgb(249, 161, 125), accent, 0.42) };
+    let sky = mix(ink, accent, if night { 0.10 } else { 0.22 });
+    let glow = if night || wet { mix(ink, accent, 0.7) } else { mix(Rgba::from_rgb(249, 161, 125), accent, 0.42) };
     let stops = [
         D2D1_GRADIENT_STOP { position: 0., color: col(sky) },
-        D2D1_GRADIENT_STOP { position: 0.52, color: col(blend(sky, glow, 0.25)) },
+        D2D1_GRADIENT_STOP { position: 0.52, color: col(mix(sky, glow, 0.25)) },
         D2D1_GRADIENT_STOP { position: 1., color: col(glow) },
     ];
     let b = ui.bounds;
@@ -59,7 +55,7 @@ fn landscape(ui: &Panel, weather: &WeatherState, cache: &RenderCache) -> Result<
         ui.fill(r(cx - rad, cy - rad, 2. * rad, 2. * rad), rad, light.with_alpha(alpha))?;
     }
     if night {
-        ui.fill(r(cx - radius * 0.50, cy - radius * 1.25, radius * 1.8, radius * 1.8), radius, blend(sky, glow, 0.24))?;
+        ui.fill(r(cx - radius * 0.50, cy - radius * 1.25, radius * 1.8, radius * 1.8), radius, mix(sky, glow, 0.24))?;
         for (x, y) in [(0.56, 0.18), (0.64, 0.32), (0.94, 0.14), (0.72, 0.11), (0.91, 0.49), (0.63, 0.54)] {
             ui.fill(r(x * w, y * h, 2., 2.), 1., light.with_alpha(0.7))?;
         }
@@ -67,14 +63,15 @@ fn landscape(ui: &Panel, weather: &WeatherState, cache: &RenderCache) -> Result<
     if weather.wmo_code > 0 {
         for (x, y, k) in [(0.72, 0.5, 0.86), (0.93, 0.32, 0.58)] {
             let rad = radius * k;
+            let cloud_col = mix(glow, light, 0.65);
             for (dx, dy, f) in [(-0.82, 0., 0.47), (0., -0.21, 0.74), (0.8, 0., 0.5)] {
                 ui.fill(
                     r(w * x + rad * (dx - f), h * y + rad * (dy - f), 2. * rad * f, rad * (f - dy + 0.50)),
                     rad * f,
-                    blend(glow, light, 0.65),
+                    cloud_col,
                 )?;
             }
-            ui.fill(r(w * x - 1.25 * rad, h * y, 2.51 * rad, rad * 0.53), rad * 0.26, blend(glow, light, 0.65))?;
+            ui.fill(r(w * x - 1.25 * rad, h * y, 2.51 * rad, rad * 0.53), rad * 0.26, cloud_col)?;
         }
     }
     ridge(
@@ -90,7 +87,7 @@ fn landscape(ui: &Panel, weather: &WeatherState, cache: &RenderCache) -> Result<
             (0.90, 0.60),
             (1., 0.56),
         ],
-        blend(sky, glow, 0.42),
+        mix(sky, glow, 0.42),
     )?;
     ridge(
         ui,
@@ -105,33 +102,36 @@ fn landscape(ui: &Panel, weather: &WeatherState, cache: &RenderCache) -> Result<
             (0.91, 0.64),
             (1., 0.72),
         ],
-        blend(sky, glow, 0.18),
+        mix(sky, glow, 0.18),
     )?;
     ridge(
         ui,
         &[(0., 0.81), (0.17, 0.85), (0.43, 0.92), (0.52, 0.87), (0.67, 0.83), (0.81, 0.74), (0.93, 0.76), (1., 0.69)],
         sky,
     )?;
-    let mut forest = Vec::with_capacity(192);
-    for i in 0..64 {
-        let x = i as f32 / 64.;
-        let base = 0.81 + 0.16 * (x * 3.2).sin();
-        let height = 0.018 + 0.084 * ((i * 37 % 17) as f32 / 17.) * (2. * x - 1.).abs();
-        forest.extend([(x, base), (x + 0.007, base - height), (x + 0.016, base)]);
-    }
-    ridge(ui, &forest, ink)?;
+    static FOREST: std::sync::OnceLock<[(f32, f32); 192]> = std::sync::OnceLock::new();
+    let forest = FOREST.get_or_init(|| {
+        std::array::from_fn(|idx| {
+            let i = idx / 3;
+            let x = i as f32 / 64.;
+            let base = 0.81 + 0.16 * (x * 3.2).sin();
+            match idx % 3 {
+                0 => (x, base),
+                1 => {
+                    let height = 0.018 + 0.084 * ((i * 37 % 17) as f32 / 17.) * (2. * x - 1.).abs();
+                    (x + 0.007, base - height)
+                }
+                _ => (x + 0.016, base),
+            }
+        })
+    });
+    ridge(ui, forest, ink)?;
     let pad = 16.;
     let white = Rgba::from_rgb(255, 250, 255);
     ui.icon(r(pad - 2., pad, 18., 20.), "location_on", 16., white)?;
     ui.text(r(pad + 21., pad, w * 0.55, 20.), &weather.city, 12.5, white, DWRITE_TEXT_ALIGNMENT_LEADING, true)?;
-    ui.text(
-        r(pad - 2., 36., w * 0.56, 36.),
-        &format!("{:.0}°C", weather.temp_c),
-        30.,
-        white,
-        DWRITE_TEXT_ALIGNMENT_LEADING,
-        true,
-    )?;
+    let temp = stack_fmt!(12, "{:.0}°C", weather.temp_c);
+    ui.text(r(pad - 2., 36., w * 0.56, 36.), temp.as_str(), 30., white, DWRITE_TEXT_ALIGNMENT_LEADING, true)?;
     ui.text(r(pad, 69., w * 0.58, 22.), &weather.description, 12., white, DWRITE_TEXT_ALIGNMENT_LEADING, false)
 }
 
@@ -232,13 +232,14 @@ fn current(ui: &Panel, data: &WeatherState, cache: &RenderCache) -> Result<()> {
         false,
     )?;
 
-    let temp = (data.temp_c.round() as i32).to_string();
+    let temp_buf = stack_fmt!(12, "{}", data.temp_c.round() as i32);
+    let temp = temp_buf.as_str();
     let base = (h * 0.41).min(w * 0.32);
-    let size = base * ((w * 0.5) / (ui.text_width(&temp, base)? + base * 0.42)).min(1.);
-    let digits = ui.text_width(&temp, size)?;
+    let size = base * ((w * 0.5) / (ui.text_width(temp, base)? + base * 0.42)).min(1.);
+    let digits = ui.text_width(temp, size)?;
     let y = h * 0.47;
     let x = pad - size * 0.04;
-    ui.text(r(x, y - size * 0.7, digits + 3., size * 1.4), &temp, size, white, DWRITE_TEXT_ALIGNMENT_LEADING, false)?;
+    ui.text(r(x, y - size * 0.7, digits + 3., size * 1.4), temp, size, white, DWRITE_TEXT_ALIGNMENT_LEADING, false)?;
     ui.text(
         r(x + digits + 3., y - size * 0.47, size * 0.56, size * 0.52),
         "°C",
@@ -253,7 +254,7 @@ fn current(ui: &Panel, data: &WeatherState, cache: &RenderCache) -> Result<()> {
         _ => wmo_icon(data.wmo_code),
     };
     let y = h * 0.79 - 15.;
-    ui.symbol(r(pad, y, 24., 30.), icon, 23., blend(ui.p.tertiary, white, 0.28))?;
+    ui.symbol(r(pad, y, 24., 30.), icon, 23., mix(ui.p.tertiary, white, 0.28))?;
     ui.text(
         r(pad + 32., y, w - 2. * pad - 32., 30.),
         &data.description,
@@ -286,11 +287,12 @@ pub(in crate::render::draw) fn draw_weather(
     let divider = p.outline.with_alpha(0.25);
     ui.fill(r(left, 0., 1. / scale, h), 0., divider)?;
     ui.line(0., hero_h, left)?;
-    let metrics = [
-        ("thermostat", "Feels like", format!("{}°C", data.feels_like_c.round() as i32)),
-        ("water_drop", "Humidity", format!("{}%", data.humidity_pct)),
-        ("air", "Wind", format!("{:.0} km/h", data.wind_kph)),
-    ];
+    let (b0, b1, b2) = (
+        stack_fmt!(12, "{}°C", data.feels_like_c.round() as i32),
+        stack_fmt!(8, "{}%", data.humidity_pct),
+        stack_fmt!(16, "{:.0} km/h", data.wind_kph),
+    );
+    let metrics = [("thermostat", "Feels like", b0.as_str()), ("water_drop", "Humidity", b1.as_str()), ("air", "Wind", b2.as_str())];
     let span = (left - 18.) / 3.;
     let cy = (h + hero_h) * 0.5;
     for (i, (icon, label, value)) in metrics.into_iter().enumerate() {
@@ -299,8 +301,8 @@ pub(in crate::render::draw) fn draw_weather(
             ui.fill(r(x, cy - 39., 1. / scale, 78.), 0., divider)?;
         }
         ui.symbol(r(x, cy - 43., span, 24.), icon, 19., p.primary)?;
-        let size = (22. * (span - 10.) / ui.text_width(&value, 22.)?).min(22.);
-        ui.text(r(x, cy - 10., span, 31.), &value, size, p.on_surface, DWRITE_TEXT_ALIGNMENT_CENTER, true)?;
+        let size = (22. * (span - 10.) / ui.text_width(value, 22.)?).min(22.);
+        ui.text(r(x, cy - 10., span, 31.), value, size, p.on_surface, DWRITE_TEXT_ALIGNMENT_CENTER, true)?;
         ui.text(r(x, cy + 23., span, 21.), label, 12., p.on_surface_variant, DWRITE_TEXT_ALIGNMENT_CENTER, false)?;
     }
 
@@ -332,6 +334,7 @@ pub(in crate::render::draw) fn draw_weather(
     ] {
         ui.text(r(at, row_top - 28., col_w, 21.), label, 11.5, p.on_surface_variant, align, false)?;
     }
+    let bar_grad = gradient(dc, cache, Vector2::new(0., 0.), Vector2::new(1., 0.), p.primary, p.tertiary)?;
     for (i, day) in days.iter().enumerate() {
         let y = row_top + i as f32 * row;
         ui.line(x, y, width)?;
@@ -346,37 +349,19 @@ pub(in crate::render::draw) fn draw_weather(
         )?;
         ui.symbol(r(icon_x - 13., y, 26., row), wmo_icon(day.wmo_code), 20., p.primary)?;
         ui.symbol(r(rain_x - 6., y, 12., row), "water_drop", 12., p.on_surface_variant)?;
-        ui.text(
-            r(rain_x + 9., y, 37., row),
-            &format!("{}%", day.rain_prob_pct),
-            13.,
-            p.on_surface,
-            DWRITE_TEXT_ALIGNMENT_LEADING,
-            false,
-        )?;
-        ui.text(
-            r(low_x - 20., y, 40., row),
-            &format!("{}°", day.temp_min_c.round() as i32),
-            14.,
-            p.on_surface_variant,
-            DWRITE_TEXT_ALIGNMENT_CENTER,
-            false,
-        )?;
-        ui.text(
-            r(right - 39., y, 39., row),
-            &format!("{}°", day.temp_max_c.round() as i32),
-            14.,
-            p.on_surface,
-            DWRITE_TEXT_ALIGNMENT_TRAILING,
-            true,
-        )?;
+        ui.text(r(rain_x + 9., y, 37., row), stack_fmt!(8, "{}%", day.rain_prob_pct).as_str(), 13., p.on_surface, DWRITE_TEXT_ALIGNMENT_LEADING, false)?;
+        ui.text(r(low_x - 20., y, 40., row), stack_fmt!(8, "{}°", day.temp_min_c.round() as i32).as_str(), 14., p.on_surface_variant, DWRITE_TEXT_ALIGNMENT_CENTER, false)?;
+        ui.text(r(right - 39., y, 39., row), stack_fmt!(8, "{}°", day.temp_max_c.round() as i32).as_str(), 14., p.on_surface, DWRITE_TEXT_ALIGNMENT_TRAILING, true)?;
 
         let (offset, length) = temperature_range(low, high, day.temp_min_c, day.temp_max_c, span);
         let track = r(start, y + row * 0.5 - 2.25, span, 4.5);
         ui.fill(track, 2.25, p.surface_container_highest)?;
         let bar = ui.px(r(track.x + offset, track.y, length, track.h));
-        let colors = gradient(dc, cache, Vector2::new(bar.x, bar.y), Vector2::new(bar.right(), bar.y), p.primary, p.tertiary)?;
-        unsafe { dc.FillRoundedRectangle(&rrect(bar, bar.h * 0.5), &colors) };
+        unsafe {
+            bar_grad.SetStartPoint(Vector2::new(bar.x, bar.y));
+            bar_grad.SetEndPoint(Vector2::new(bar.right(), bar.y));
+            dc.FillRoundedRectangle(&rrect(bar, bar.h * 0.5), &bar_grad);
+        }
     }
     Ok(())
 }

@@ -50,6 +50,73 @@ pub struct MediaSessionInfo {
     pub selected: bool,
 }
 
+enum PlayerMatch {
+    Token(&'static str),
+    Prefix(&'static str),
+    Seq(&'static [&'static str]),
+}
+
+const PLAYER_NAMES: &[(&[PlayerMatch], &str)] = &[
+    (&[PlayerMatch::Prefix("spotify")], "Spotify"),
+    (&[PlayerMatch::Prefix("applemusic"), PlayerMatch::Seq(&["apple", "music"])], "Apple Music"),
+    (&[PlayerMatch::Prefix("youtubemusic"), PlayerMatch::Seq(&["youtube", "music"])], "YouTube Music"),
+    (&[PlayerMatch::Token("tidal")], "TIDAL"),
+    (&[PlayerMatch::Token("musicbee")], "MusicBee"),
+    (&[PlayerMatch::Token("foobar2000")], "foobar2000"),
+    (&[PlayerMatch::Token("zunemusic"), PlayerMatch::Seq(&["microsoft", "media", "player"])], "Media Player"),
+    (&[PlayerMatch::Token("vlc")], "VLC"),
+    (&[PlayerMatch::Token("discord")], "Discord"),
+    (&[PlayerMatch::Token("chrome"), PlayerMatch::Prefix("googlechrome")], "Chrome"),
+    (&[PlayerMatch::Token("msedge"), PlayerMatch::Prefix("microsoftedge")], "Edge"),
+    (&[PlayerMatch::Token("firefox")], "Firefox"),
+    (&[PlayerMatch::Token("brave")], "Brave"),
+    (&[PlayerMatch::Token("vivaldi")], "Vivaldi"),
+    (&[PlayerMatch::Token("opera"), PlayerMatch::Token("operagx"), PlayerMatch::Token("operabrowser")], "Opera"),
+    (&[PlayerMatch::Token("zen"), PlayerMatch::Token("zenbrowser")], "Zen"),
+    (&[PlayerMatch::Token("arc"), PlayerMatch::Token("arcbrowser")], "Arc"),
+];
+
+fn strip_exe(s: &str) -> &str {
+    if s.len() >= 4 && s.as_bytes()[s.len() - 4..].eq_ignore_ascii_case(b".exe") {
+        &s[..s.len() - 4]
+    } else {
+        s
+    }
+}
+
+/// Iterates ASCII-alphanumeric tokens across up to two leaf segments without allocating.
+fn leaf_tokens<'a>(first: &'a str, second: Option<&'a str>) -> impl Iterator<Item = &'a str> + Clone {
+    let split = |s: &'a str| s.split(|c: char| !c.is_ascii_alphanumeric()).filter(|t| !t.is_empty());
+    split(first).chain(second.into_iter().flat_map(split))
+}
+
+fn match_player_rule(first: &str, second: Option<&str>, matcher: &PlayerMatch) -> bool {
+    let tokens = leaf_tokens(first, second);
+    match *matcher {
+        PlayerMatch::Token(target) => tokens.clone().any(|t| t.eq_ignore_ascii_case(target)),
+        PlayerMatch::Prefix(prefix) => {
+            let pb = prefix.as_bytes();
+            tokens.clone().any(|t| t.len() >= pb.len() && t.as_bytes()[..pb.len()].eq_ignore_ascii_case(pb))
+        }
+        PlayerMatch::Seq(seq) => {
+            let mut matched = 0usize;
+            for tok in tokens {
+                if tok.eq_ignore_ascii_case(seq[matched]) {
+                    matched += 1;
+                    if matched == seq.len() {
+                        return true;
+                    }
+                } else if tok.eq_ignore_ascii_case(seq[0]) {
+                    matched = 1;
+                } else {
+                    matched = 0;
+                }
+            }
+            false
+        }
+    }
+}
+
 /// Converts a Windows SMTC `SourceAppUserModelId` into a short readable player name.
 pub fn player_display_name(app_id: &str) -> String {
     let trimmed = app_id.trim();
@@ -59,80 +126,17 @@ pub fn player_display_name(app_id: &str) -> String {
 
     // Match known players only against the executable / package leaf, never parent directories.
     let base = trimmed.rsplit(['\\', '/']).next().unwrap_or(trimmed);
-    let leaf_no_exe = base
-        .strip_suffix(".exe")
-        .or_else(|| base.strip_suffix(".EXE"))
-        .unwrap_or(base);
-    let cleaned_leaf = if let Some((pkg, app)) = leaf_no_exe.split_once('!') {
-        let pkg_base = pkg.split('_').next().unwrap_or(pkg);
-        format!("{pkg_base}.{app}")
+    let leaf_no_exe = strip_exe(base);
+    let (tok_a, tok_b) = if let Some((pkg, app)) = leaf_no_exe.split_once('!') {
+        (pkg.split('_').next().unwrap_or(pkg), Some(app))
     } else {
-        leaf_no_exe.split('_').next().unwrap_or(leaf_no_exe).to_string()
-    };
-    let tokens: Vec<String> = cleaned_leaf
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .filter(|t| !t.is_empty())
-        .map(|t| t.to_ascii_lowercase())
-        .collect();
-
-    let has_token = |target: &str| tokens.iter().any(|t| t == target);
-    let has_prefix = |prefix: &str| tokens.iter().any(|t| t.starts_with(prefix));
-    let has_seq = |seq: &[&str]| {
-        tokens
-            .windows(seq.len())
-            .any(|w| w.iter().zip(seq).all(|(a, b)| a == b))
+        (leaf_no_exe.split('_').next().unwrap_or(leaf_no_exe), None)
     };
 
-    if has_prefix("spotify") {
-        return "Spotify".into();
-    }
-    if has_prefix("applemusic") || has_seq(&["apple", "music"]) {
-        return "Apple Music".into();
-    }
-    if has_prefix("youtubemusic") || has_seq(&["youtube", "music"]) {
-        return "YouTube Music".into();
-    }
-    if has_token("tidal") {
-        return "TIDAL".into();
-    }
-    if has_token("musicbee") {
-        return "MusicBee".into();
-    }
-    if has_token("foobar2000") {
-        return "foobar2000".into();
-    }
-    if has_token("zunemusic") || has_seq(&["microsoft", "media", "player"]) {
-        return "Media Player".into();
-    }
-    if has_token("vlc") {
-        return "VLC".into();
-    }
-    if has_token("discord") {
-        return "Discord".into();
-    }
-    if has_token("chrome") || has_prefix("googlechrome") {
-        return "Chrome".into();
-    }
-    if has_token("msedge") || has_prefix("microsoftedge") {
-        return "Edge".into();
-    }
-    if has_token("firefox") {
-        return "Firefox".into();
-    }
-    if has_token("brave") {
-        return "Brave".into();
-    }
-    if has_token("vivaldi") {
-        return "Vivaldi".into();
-    }
-    if has_token("opera") || has_token("operagx") || has_token("operabrowser") {
-        return "Opera".into();
-    }
-    if has_token("zen") || has_token("zenbrowser") {
-        return "Zen".into();
-    }
-    if has_token("arc") || has_token("arcbrowser") {
-        return "Arc".into();
+    for &(matchers, display) in PLAYER_NAMES {
+        if matchers.iter().any(|m| match_player_rule(tok_a, tok_b, m)) {
+            return display.into();
+        }
     }
 
     // Handle UWP AUMIDs (`Pkg_hash!AppId`) and reverse-DNS IDs.
@@ -146,11 +150,7 @@ pub fn player_display_name(app_id: &str) -> String {
     } else {
         base.split('_').next().unwrap_or(base)
     };
-    let no_exe = candidate
-        .strip_suffix(".exe")
-        .or_else(|| candidate.strip_suffix(".EXE"))
-        .unwrap_or(candidate);
-    let short = no_exe.rsplit('.').next().unwrap_or(no_exe).trim();
+    let short = strip_exe(candidate).rsplit('.').next().unwrap_or(candidate).trim();
     if short.is_empty() {
         return "Media".into();
     }
@@ -227,51 +227,28 @@ impl<'de> serde::Deserialize<'de> for MediaTimeline {
     {
         let wire: MediaTimelineWire = serde::Deserialize::deserialize(deserializer)?;
         let sampled_at = std::time::Instant::now();
-        let duration = if wire.duration.is_finite() && wire.duration > 0.0 {
-            wire.duration
-        } else {
-            0.0
-        };
+        let duration = if wire.duration.is_finite() && wire.duration > 0.0 { wire.duration } else { 0.0 };
         let rate = if wire.rate.is_finite() { wire.rate } else { 0.0 };
-        let position = if wire.position.is_finite() { wire.position } else { 0.0 };
-        let age = if wire.sampled_age_secs.is_finite() {
-            wire.sampled_age_secs.max(0.0)
-        } else {
-            0.0
-        };
-        let position = if duration > 0.0 {
-            let advanced = position + rate * age;
-            if advanced.is_nan() {
-                0.0
-            } else {
-                advanced.clamp(0.0, duration)
-            }
-        } else {
-            0.0
-        };
-        Ok(Self {
-            position,
-            duration,
-            rate,
-            sampled_at,
-        })
+        let position = sanitize_timeline(wire.position, duration, rate, wire.sampled_age_secs);
+        Ok(Self { position, duration, rate, sampled_at })
     }
 }
 
 impl MediaTimeline {
     pub fn elapsed(&self) -> f64 {
-        if !self.duration.is_finite() || self.duration <= 0.0 {
-            return 0.0;
-        }
-        let position = if self.position.is_finite() { self.position } else { 0.0 };
-        let rate = if self.rate.is_finite() { self.rate } else { 0.0 };
-        let advanced = position + rate * self.sampled_at.elapsed().as_secs_f64();
-        if advanced.is_nan() {
-            0.0
-        } else {
-            advanced.clamp(0.0, self.duration)
-        }
+        sanitize_timeline(self.position, self.duration, self.rate, self.sampled_at.elapsed().as_secs_f64())
     }
+}
+
+fn sanitize_timeline(position: f64, duration: f64, rate: f64, age: f64) -> f64 {
+    if !duration.is_finite() || duration <= 0.0 {
+        return 0.0;
+    }
+    let pos = if position.is_finite() { position } else { 0.0 };
+    let r = if rate.is_finite() { rate } else { 0.0 };
+    let a = if age.is_finite() { age.max(0.0) } else { 0.0 };
+    let adv = pos + r * a;
+    if adv.is_nan() { 0.0 } else { adv.clamp(0.0, duration) }
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -412,6 +389,7 @@ pub enum PopoutKind {
     Bluetooth,
     Battery,
     TrayOverflow,
+    Notifications,
 }
 
 #[derive(Clone, Debug)]
@@ -488,53 +466,12 @@ mod tests {
 
     #[test]
     fn timeline_elapsed_handles_zero_negative_and_non_finite_values() {
-        let zero = MediaTimeline {
-            position: 5.0,
-            duration: 0.0,
-            rate: 1.0,
-            sampled_at: Instant::now(),
-        };
-        assert_eq!(zero.elapsed(), 0.0);
-
-        let negative = MediaTimeline {
-            position: 5.0,
-            duration: -5.0,
-            rate: 1.0,
-            sampled_at: Instant::now(),
-        };
-        assert_eq!(negative.elapsed(), 0.0);
-
-        let all_nan = MediaTimeline {
-            position: f64::NAN,
-            duration: f64::NAN,
-            rate: f64::NAN,
-            sampled_at: Instant::now(),
-        };
-        assert_eq!(all_nan.elapsed(), 0.0);
-
-        let nan_position = MediaTimeline {
-            position: f64::NAN,
-            duration: 10.0,
-            rate: 1.0,
-            sampled_at: Instant::now(),
-        };
-        assert!(nan_position.elapsed().is_finite());
-
-        let nan_rate = MediaTimeline {
-            position: 1.0,
-            duration: 10.0,
-            rate: f64::NAN,
-            sampled_at: Instant::now(),
-        };
-        assert!(nan_rate.elapsed().is_finite());
-
-        let infinite_duration = MediaTimeline {
-            position: 1.0,
-            duration: f64::INFINITY,
-            rate: 1.0,
-            sampled_at: Instant::now(),
-        };
-        assert_eq!(infinite_duration.elapsed(), 0.0);
+        let now = Instant::now();
+        for (pos, dur, rate) in [(5.0, 0.0, 1.0), (5.0, -5.0, 1.0), (f64::NAN, f64::NAN, f64::NAN), (1.0, f64::INFINITY, 1.0)] {
+            assert_eq!((MediaTimeline { position: pos, duration: dur, rate, sampled_at: now }).elapsed(), 0.0);
+        }
+        assert!((MediaTimeline { position: f64::NAN, duration: 10.0, rate: 1.0, sampled_at: now }).elapsed().is_finite());
+        assert!((MediaTimeline { position: 1.0, duration: 10.0, rate: f64::NAN, sampled_at: now }).elapsed().is_finite());
     }
 
     #[test]

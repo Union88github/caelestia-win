@@ -27,17 +27,19 @@ use windows::UI::Color;
 use windows::UI::Composition::Desktop::DesktopWindowTarget;
 use windows::UI::Composition::{
     CompositionColorBrush, CompositionDrawingSurface, CompositionEffectBrush,
-    CompositionEffectSourceParameter, CompositionGraphicsDevice,
+    CompositionEffectSourceParameter, CompositionGeometry, CompositionGraphicsDevice,
     CompositionPath, CompositionPathGeometry, CompositionStretch, CompositionSurfaceBrush,
     Compositor, ContainerVisual, SpriteVisual,
 };
 use windows::Win32::Foundation::{D2DERR_RECREATE_TARGET, HWND, POINT, RECT};
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED, D2D1_FILL_MODE_ALTERNATE, D2D_SIZE_F,
+    D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED, D2D1_FILL_MODE_ALTERNATE,
+    D2D_SIZE_F,
 };
 use windows::Win32::Graphics::Direct2D::{
     CLSID_D2D1GaussianBlur, D2D1CreateFactory, ID2D1Device, ID2D1DeviceContext, ID2D1Factory1,
-    ID2D1Geometry, ID2D1PathGeometry, D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_SMALL, D2D1_DEBUG_LEVEL_NONE,
+    ID2D1Geometry, ID2D1PathGeometry, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ARC_SEGMENT,
+    D2D1_ARC_SIZE_SMALL, D2D1_DEBUG_LEVEL_NONE,
     D2D1_FACTORY_OPTIONS, D2D1_FACTORY_TYPE_SINGLE_THREADED,
     D2D1_GAUSSIANBLUR_OPTIMIZATION_SPEED, D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION,
     D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE,
@@ -61,7 +63,7 @@ use windows::Win32::System::WinRT::Graphics::Direct2D::{
     IGraphicsEffectD2D1Interop_Impl, GRAPHICS_EFFECT_PROPERTY_MAPPING,
     GRAPHICS_EFFECT_PROPERTY_MAPPING_DIRECT,
 };
-use windows_numerics::Vector2;
+use windows_numerics::{Vector2, Vector3};
 
 use caelestia_core::color::Rgba;
 use caelestia_core::geometry::{build_frame_path, FrameGeometrySpec, PathCmd, RectF};
@@ -80,114 +82,57 @@ struct GaussianBlurEffect {
 impl GaussianBlurEffect {
     fn new(sigma: f32) -> Result<Self> {
         let param = CompositionEffectSourceParameter::Create(&HSTRING::from("backdrop"))?;
-        Ok(Self {
-            name: RefCell::new(HSTRING::from("CaelestiaBlur")),
-            sigma,
-            source: param.cast()?,
-        })
+        Ok(Self { name: RefCell::new(HSTRING::from("CaelestiaBlur")), sigma, source: param.cast()? })
     }
 }
-
 impl IGraphicsEffect_Impl for GaussianBlurEffect_Impl {
-    fn Name(&self) -> Result<HSTRING> {
-        Ok(self.name.borrow().clone())
-    }
-    fn SetName(&self, name: &HSTRING) -> Result<()> {
-        *self.name.borrow_mut() = name.clone();
+    fn Name(&self) -> Result<HSTRING> { Ok(self.name.borrow().clone()) }
+    fn SetName(&self, name: &HSTRING) -> Result<()> { *self.name.borrow_mut() = name.clone(); Ok(()) }
+}
+impl IGraphicsEffectSource_Impl for GaussianBlurEffect_Impl {}
+impl IGraphicsEffectD2D1Interop_Impl for GaussianBlurEffect_Impl {
+    fn GetEffectId(&self) -> Result<GUID> { Ok(CLSID_D2D1GaussianBlur) }
+    fn GetNamedPropertyMapping(
+        &self, name: &PCWSTR, index: *mut u32, mapping: *mut GRAPHICS_EFFECT_PROPERTY_MAPPING,
+    ) -> Result<()> {
+        if unsafe { name.to_string()? } != "BlurAmount" {
+            return Err(HRESULT(0x8007_0057u32 as i32).into());
+        }
+        unsafe {
+            *index = D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION.0 as u32;
+            *mapping = GRAPHICS_EFFECT_PROPERTY_MAPPING_DIRECT;
+        }
         Ok(())
     }
-}
-
-impl IGraphicsEffectSource_Impl for GaussianBlurEffect_Impl {}
-
-impl IGraphicsEffectD2D1Interop_Impl for GaussianBlurEffect_Impl {
-    fn GetEffectId(&self) -> Result<GUID> {
-        Ok(CLSID_D2D1GaussianBlur)
-    }
-
-    fn GetNamedPropertyMapping(
-        &self,
-        name: &PCWSTR,
-        index: *mut u32,
-        mapping: *mut GRAPHICS_EFFECT_PROPERTY_MAPPING,
-    ) -> Result<()> {
-        if unsafe { name.to_string()? } == "BlurAmount" {
-            unsafe {
-                *index = D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION.0 as u32;
-                *mapping = GRAPHICS_EFFECT_PROPERTY_MAPPING_DIRECT;
-            }
-            Ok(())
-        } else {
-            Err(HRESULT(0x8007_0057u32 as i32).into())
-        }
-    }
-
-    fn GetPropertyCount(&self) -> Result<u32> {
-        Ok(3)
-    }
-
+    fn GetPropertyCount(&self) -> Result<u32> { Ok(3) }
     fn GetProperty(&self, index: u32) -> Result<IPropertyValue> {
-        let val = match index {
-            0 => PropertyValue::CreateSingle(self.sigma)?,
-            1 => PropertyValue::CreateUInt32(D2D1_GAUSSIANBLUR_OPTIMIZATION_SPEED.0 as u32)?,
-            2 => PropertyValue::CreateUInt32(1u32)?, // D2D1_BORDER_MODE_HARD
-            _ => return Err(HRESULT(0x8007_0057u32 as i32).into()),
-        };
-        val.cast()
-    }
-
-    fn GetSource(&self, index: u32) -> Result<IGraphicsEffectSource> {
-        if index == 0 {
-            Ok(self.source.clone())
-        } else {
-            Err(HRESULT(0x8007_0057u32 as i32).into())
+        match index {
+            0 => PropertyValue::CreateSingle(self.sigma)?.cast(),
+            1 => PropertyValue::CreateUInt32(D2D1_GAUSSIANBLUR_OPTIMIZATION_SPEED.0 as u32)?.cast(),
+            2 => PropertyValue::CreateUInt32(1u32)?.cast(), // D2D1_BORDER_MODE_HARD
+            _ => Err(HRESULT(0x8007_0057u32 as i32).into()),
         }
     }
-
-    fn GetSourceCount(&self) -> Result<u32> {
-        Ok(1)
+    fn GetSource(&self, index: u32) -> Result<IGraphicsEffectSource> {
+        if index == 0 { Ok(self.source.clone()) } else { Err(HRESULT(0x8007_0057u32 as i32).into()) }
     }
+    fn GetSourceCount(&self) -> Result<u32> { Ok(1) }
 }
 
 #[implement(IGeometrySource2D, IGeometrySource2DInterop)]
-struct D2DGeometrySource {
-    geometry: ID2D1Geometry,
-}
-
+struct D2DGeometrySource { geometry: ID2D1Geometry }
 impl IGeometrySource2D_Impl for D2DGeometrySource_Impl {}
-
 impl IGeometrySource2DInterop_Impl for D2DGeometrySource_Impl {
-    fn GetGeometry(&self) -> Result<ID2D1Geometry> {
-        Ok(self.geometry.clone())
-    }
-
+    fn GetGeometry(&self) -> Result<ID2D1Geometry> { Ok(self.geometry.clone()) }
     fn TryGetGeometryUsingFactory(
-        &self,
-        _factory: windows_core::Ref<'_, windows::Win32::Graphics::Direct2D::ID2D1Factory>,
-    ) -> Result<ID2D1Geometry> {
-        Ok(self.geometry.clone())
-    }
-}
-
-// ============================================================================
-// Windows 11 DWM HostBackdrop policy enablement (Phase 0 discovery!)
-// ============================================================================
-
-#[repr(C)]
-struct AccentPolicy {
-    accent_state: u32,
-    accent_flags: u32,
-    gradient_color: u32,
-    animation_id: u32,
+        &self, _f: windows_core::Ref<'_, windows::Win32::Graphics::Direct2D::ID2D1Factory>,
+    ) -> Result<ID2D1Geometry> { Ok(self.geometry.clone()) }
 }
 
 #[repr(C)]
-struct WindowCompositionAttribData {
-    attrib: u32,
-    pv_data: *mut c_void,
-    cb_data: usize,
-}
-
+struct AccentPolicy { accent_state: u32, accent_flags: u32, gradient_color: u32, animation_id: u32 }
+#[repr(C)]
+struct WindowCompositionAttribData { attrib: u32, pv_data: *mut c_void, cb_data: usize }
 type SetWindowCompositionAttributeFn =
     unsafe extern "system" fn(HWND, *mut WindowCompositionAttribData) -> i32;
 
@@ -198,7 +143,10 @@ pub fn enable_host_backdrop(hwnd: HWND) -> bool {
             .or_else(|_| LoadLibraryW(w!("user32.dll")))
             .ok()?;
         let p = GetProcAddress(dll, s!("SetWindowCompositionAttribute"))?;
-        Some(std::mem::transmute::<_, SetWindowCompositionAttributeFn>(p))
+        Some(std::mem::transmute::<
+            unsafe extern "system" fn() -> isize,
+            SetWindowCompositionAttributeFn,
+        >(p))
     }) else {
         return false;
     };
@@ -300,30 +248,30 @@ impl GraphicsEngine {
     }
 
     pub fn adapter_name(&self) -> String {
+        let decode_desc = |buf: &[u16]| {
+            let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+            String::from_utf16_lossy(&buf[..end]).trim().to_string()
+        };
         unsafe {
             if let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() {
                 let mut i = 0u32;
                 while let Ok(adapter) = factory.EnumAdapters1(i) {
                     i += 1;
-                    if let Ok(desc) = adapter.GetDesc1() {
-                        if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0 {
-                            continue;
-                        }
-                        let end = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
-                        let name = String::from_utf16_lossy(&desc.Description[..end]).trim().to_string();
+                    if let Ok(desc) = adapter.GetDesc1()
+                        && (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) == 0
+                    {
+                        let name = decode_desc(&desc.Description);
                         if !name.is_empty() {
                             return name;
                         }
                     }
                 }
             }
-            if let Ok(dxgi_dev) = self.d3d_device.cast::<IDXGIDevice>() {
-                if let Ok(adapter) = dxgi_dev.GetAdapter() {
-                    if let Ok(desc) = adapter.GetDesc() {
-                        let end = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
-                        return String::from_utf16_lossy(&desc.Description[..end]).trim().to_string();
-                    }
-                }
+            if let Ok(dxgi_dev) = self.d3d_device.cast::<IDXGIDevice>()
+                && let Ok(adapter) = dxgi_dev.GetAdapter()
+                && let Ok(desc) = adapter.GetDesc()
+            {
+                return decode_desc(&desc.Description);
             }
         }
         "Hardware GPU".into()
@@ -396,15 +344,21 @@ struct Capsule {
 }
 
 impl Capsule {
-    fn new(compositor: &Compositor, root: &ContainerVisual) -> Result<Self> {
-        let visual = compositor.CreateSpriteVisual()?;
-        let clip = compositor.CreateRoundedRectangleGeometry()?;
-        visual.SetClip(&compositor.CreateGeometricClipWithGeometry(&clip)?)?;
+    fn create(c: &Compositor, root: &ContainerVisual, below: Option<&SpriteVisual>) -> Result<Self> {
+        let visual = c.CreateSpriteVisual()?;
+        let clip = c.CreateRoundedRectangleGeometry()?;
+        visual.SetClip(&c.CreateGeometricClipWithGeometry(&clip)?)?;
         visual.SetIsVisible(false)?;
-        root.Children()?.InsertAtTop(&visual)?;
+        match below {
+            Some(sibling) => root.Children()?.InsertBelow(&visual, sibling)?,
+            None => root.Children()?.InsertAtTop(&visual)?,
+        }
         Ok(Self { visual, clip })
     }
-
+    fn new(c: &Compositor, root: &ContainerVisual) -> Result<Self> { Self::create(c, root, None) }
+    fn new_below(c: &Compositor, root: &ContainerVisual, sibling: &SpriteVisual) -> Result<Self> {
+        Self::create(c, root, Some(sibling))
+    }
     fn reveal(&self, r: RectF) -> Result<()> {
         let radius = r.w.min(r.h) * 0.5;
         self.clip.SetOffset(Vector2::new(r.x, r.y))?;
@@ -459,10 +413,45 @@ impl Bleed {
     }
 }
 
-fn blur_brush(gfx: &GraphicsEngine, sigma: f32) -> Result<CompositionEffectBrush> {
+pub(crate) fn blur_brush(gfx: &GraphicsEngine, sigma: f32) -> Result<CompositionEffectBrush> {
     let effect: IGraphicsEffect = GaussianBlurEffect::new(sigma)?.into();
     let brush = gfx.compositor.CreateEffectFactory(&effect)?.CreateBrush()?;
     brush.SetSourceParameter(&HSTRING::from("backdrop"), &gfx.compositor.CreateHostBackdropBrush()?)?;
+    Ok(brush)
+}
+
+fn rounded_geom(c: &Compositor, w: f32, h: f32, r: f32) -> Result<CompositionRoundedRectangleGeometry> {
+    let g = c.CreateRoundedRectangleGeometry()?;
+    g.SetSize(Vector2::new(w, h))?;
+    g.SetCornerRadius(Vector2::new(r, r))?;
+    Ok(g)
+}
+
+fn create_surface(gfx: &GraphicsEngine, w: i32, h: i32) -> Result<CompositionDrawingSurface> {
+    gfx.gfx_device.CreateDrawingSurface2(
+        SizeInt32 { Width: w.max(1), Height: h.max(1) },
+        DirectXPixelFormat::B8G8R8A8UIntNormalized,
+        DirectXAlphaMode::Premultiplied,
+    )
+}
+
+fn create_layer(
+    gfx: &GraphicsEngine, w: i32, h: i32, visible: bool,
+) -> Result<(CompositionDrawingSurface, CompositionSurfaceBrush, SpriteVisual)> {
+    let surface = create_surface(gfx, w, h)?;
+    let brush = top_left_surface_brush(&gfx.compositor, &surface)?;
+    let visual = gfx.compositor.CreateSpriteVisual()?;
+    visual.SetSize(Vector2::new(w.max(1) as f32, h.max(1) as f32))?;
+    visual.SetBrush(&brush)?;
+    visual.SetIsVisible(visible)?;
+    Ok((surface, brush, visual))
+}
+
+fn top_left_surface_brush(c: &Compositor, surface: &CompositionDrawingSurface) -> Result<CompositionSurfaceBrush> {
+    let brush = c.CreateSurfaceBrushWithSurface(surface)?;
+    brush.SetStretch(CompositionStretch::None)?;
+    brush.SetHorizontalAlignmentRatio(0.0)?;
+    brush.SetVerticalAlignmentRatio(0.0)?;
     Ok(brush)
 }
 
@@ -476,12 +465,23 @@ struct Glass {
 impl Glass {
     fn new(gfx: &GraphicsEngine, root: &ContainerVisual, blur_brush: &CompositionEffectBrush,
            tint_brush: &CompositionColorBrush, bleed: Bleed,
-           path: Option<&CompositionPathGeometry>) -> Result<Self> {
-        let c = &gfx.compositor;
+           clip: Option<&CompositionGeometry>) -> Result<Self> {
+        Self::create(&gfx.compositor, root, None, blur_brush, tint_brush, bleed, clip)
+    }
+
+    fn create(
+        c: &Compositor,
+        root: &ContainerVisual,
+        below: Option<&SpriteVisual>,
+        blur_brush: &CompositionEffectBrush,
+        tint_brush: &CompositionColorBrush,
+        bleed: Bleed,
+        clip: Option<&CompositionGeometry>,
+    ) -> Result<Self> {
         let group = c.CreateContainerVisual()?;
         // The blur is larger than the piece, so something has to cut it back.
-        match path {
-            Some(path) => group.SetClip(&c.CreateGeometricClipWithGeometry(path)?)?,
+        match clip {
+            Some(geom) => group.SetClip(&c.CreateGeometricClipWithGeometry(geom)?)?,
             None => group.SetClip(&c.CreateInsetClip()?)?,
         }
         let blur = c.CreateSpriteVisual()?;
@@ -489,7 +489,10 @@ impl Glass {
         tint.SetBrush(tint_brush)?;
         group.Children()?.InsertAtTop(&blur)?;
         group.Children()?.InsertAtTop(&tint)?;
-        root.Children()?.InsertAtTop(&group)?;
+        match below {
+            Some(sibling) => root.Children()?.InsertBelow(&group, sibling)?,
+            None => root.Children()?.InsertAtTop(&group)?,
+        }
         let mut glass = Self { group, blur, tint, bleed };
         glass.set_blur(blur_brush, bleed)?;
         Ok(glass)
@@ -503,14 +506,40 @@ impl Glass {
         self.blur.SetIsVisible(bleed.margin > 0.)
     }
 
-    fn place(&self, r: RectF) -> Result<()> {
+    fn set_blur_keep_vis(&mut self, blur_brush: &CompositionEffectBrush, bleed: Bleed, rect: RectF) -> Result<()> {
+        let was_visible = self.group.IsVisible()?;
+        self.set_blur(blur_brush, bleed)?;
+        self.place(rect)?;
+        if !was_visible {
+            self.group.SetIsVisible(false)?;
+        }
+        Ok(())
+    }
+
+    fn shift_keep_vis(&self, rect: &mut RectF, dx: f32, dy: f32) -> Result<()> {
+        let shifted = RectF::new(rect.x + dx, rect.y + dy, rect.w, rect.h);
+        let was_visible = self.group.IsVisible()?;
+        self.place(shifted)?;
+        if !was_visible {
+            self.group.SetIsVisible(false)?;
+        }
+        *rect = shifted;
+        Ok(())
+    }
+
+    fn place_parts(&self, r: RectF) -> Result<Vector2> {
         let size = Vector2::new(r.w, r.h);
         let sample = self.bleed.around(r);
-        self.group.SetOffset(windows_numerics::Vector3::new(r.x, r.y, 0.))?;
         self.group.SetSize(size)?;
-        self.blur.SetOffset(windows_numerics::Vector3::new(sample.x - r.x, sample.y - r.y, 0.))?;
+        self.blur.SetOffset(Vector3::new(sample.x - r.x, sample.y - r.y, 0.))?;
         self.blur.SetSize(Vector2::new(sample.w, sample.h))?;
         self.tint.SetSize(size)?;
+        Ok(size)
+    }
+
+    fn place(&self, r: RectF) -> Result<()> {
+        self.group.SetOffset(Vector3::new(r.x, r.y, 0.))?;
+        self.place_parts(r)?;
         self.group.SetIsVisible(true)
     }
 }
@@ -519,158 +548,150 @@ pub struct MonitorVisualTree {
     _target: DesktopWindowTarget,
     pub root: ContainerVisual,
     panel_glass: Glass,
-    /// The edge strips and corner tiles, with where each one sits.
+    /// The edge strips and corner tiles (or single floating island pill), with where each sits.
     frame_glass: Vec<(Glass, RectF)>,
+    /// Pooled per-pill rounded blur glass for borderless multi-pill styles.
+    pill_glass: Vec<(Glass, CompositionRoundedRectangleGeometry, RectF, f32)>,
+    blur_brush: CompositionEffectBrush,
+    island_round: Option<CompositionRoundedRectangleGeometry>,
     frame_path: CompositionPathGeometry,
+    panel_round: Option<CompositionRoundedRectangleGeometry>,
+    panel_visual_clip: Option<CompositionRoundedRectangleGeometry>,
+    panel_visual_geom_clip: Option<windows::UI::Composition::CompositionGeometricClip>,
+    last_clip: RefCell<Option<(FrameGeometrySpec, RectF)>>,
     panel_brush: CompositionSurfaceBrush,
     pub tint_brush: CompositionColorBrush,
     pub bar_visual: SpriteVisual,
     pub bar_surface: CompositionDrawingSurface,
     pub bar_size: (i32, i32),
+    viz_visual: SpriteVisual,
+    viz_surface: CompositionDrawingSurface,
+    viz_size: (i32, i32),
+    bar_origin: Vector2,
+    bar_horizontal: bool,
     layers: BarLayers,
     indicator: Capsule,
     indicator_target: Option<RectF>,
     ink_surface: CompositionDrawingSurface,
+    ink_size: (i32, i32),
     highlights: Vec<(Capsule, CompositionColorBrush)>,
+    highlights_below_bar: bool,
     pub panel_visual: SpriteVisual,
     pub panel_surface: CompositionDrawingSurface,
     pub panel_size: (i32, i32),
     panel_initialized: bool,
     slide: Option<slide::Slide>,
     tray_highlight: Capsule,
+    tray_highlight_brush: CompositionColorBrush,
 }
 
 impl MonitorVisualTree {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
-        gfx: &GraphicsEngine,
-        visual_hwnd: HWND,
-        mon_w: i32,
-        mon_h: i32,
-        bar_w: i32,
-        blur_sigma_px: f32,
-        tint: Rgba,
-        initial_spec: &FrameGeometrySpec,
+        gfx: &GraphicsEngine, visual_hwnd: HWND, mon_w: i32, mon_h: i32, bar_w: i32,
+        blur_sigma_px: f32, tint: Rgba, initial_spec: &FrameGeometrySpec, island_bar: Option<RectF>,
     ) -> Result<Self> {
         enable_host_backdrop(visual_hwnd);
-
-        let desktop_interop: ICompositorDesktopInterop = gfx.compositor.cast()?;
-        let target = unsafe { desktop_interop.CreateDesktopWindowTarget(visual_hwnd, true)? };
-
-        let root = gfx.compositor.CreateContainerVisual()?;
-        root.SetSize(Vector2::new(mon_w as f32, mon_h as f32))?;
+        let c = &gfx.compositor;
+        let target = unsafe { c.cast::<ICompositorDesktopInterop>()?.CreateDesktopWindowTarget(visual_hwnd, true)? };
+        let (w, h) = (mon_w as f32, mon_h as f32);
+        let root = c.CreateContainerVisual()?;
+        root.SetSize(Vector2::new(w, h))?;
         target.SetRoot(&root)?;
 
-        // Reuse the same effect and tint for every section of glass.
-        let d2d_path = gfx.build_d2d_path(initial_spec)?;
         let blur_brush = blur_brush(gfx, blur_sigma_px)?;
-
-        let tint_brush = gfx.compositor.CreateColorBrushWithColor(Color {
-            A: tint.a, R: tint.r, G: tint.g, B: tint.b,
-        })?;
-        let inner = initial_spec.inner_rect();
-        let top = initial_spec.border_t;
-        let (w, h) = (mon_w as f32, mon_h as f32);
+        let tint_brush = c.CreateColorBrushWithColor(Color { A: tint.a, R: tint.r, G: tint.g, B: tint.b })?;
         let bleed = Bleed::new(blur_sigma_px, Vector2::new(w, h));
         let mut frame_glass = Vec::with_capacity(8);
-        // Rectangular edges need no mask. Only the four small corner tiles
-        // and the moving panel need a geometric clip.
-        for r in [
-            RectF::new(0., 0., inner.x, h),
-            RectF::new(inner.right(), 0., top, h),
-            RectF::new(inner.x, 0., inner.w, top),
-            RectF::new(inner.x, h - top, inner.w, top),
-        ] {
-            if r.w > 0. && r.h > 0. {
-                let glass = Glass::new(gfx, &root, &blur_brush, &tint_brush, bleed, None)?;
-                glass.place(r)?;
-                frame_glass.push((glass, r));
-            }
-        }
-        let edge = initial_spec.inner_r.ceil().min(inner.w * 0.5).min(inner.h * 0.5);
-        if edge > 0. {
-            for x in [inner.x, w - top - edge] {
-                for y in [inner.y, h - top - edge] {
-                    let r = RectF::new(x, y, edge, edge);
-                    let path = gfx.compositor.CreatePathGeometryWithPath(&local_path(gfx, &d2d_path, r)?)?;
-                    let glass = Glass::new(gfx, &root, &blur_brush, &tint_brush, bleed, Some(&path))?;
-                    glass.place(r)?;
-                    frame_glass.push((glass, r));
+        let frame_path = c.CreatePathGeometry()?;
+        let (panel_glass, panel_round, island_round) = if let Some(pill) = island_bar {
+            let bar_round = rounded_geom(c, pill.w, pill.h, pill.w.min(pill.h) * 0.5)?;
+            let glass = Glass::new(gfx, &root, &blur_brush, &tint_brush, bleed, Some(&bar_round.cast()?))?;
+            glass.place(pill)?;
+            frame_glass.push((glass, pill));
+            let panel_round = c.CreateRoundedRectangleGeometry()?;
+            let pg = Glass::new(gfx, &root, &blur_brush, &tint_brush, bleed, Some(&panel_round.cast()?))?;
+            pg.group.SetIsVisible(false)?;
+            (pg, Some(panel_round), Some(bar_round))
+        } else {
+            let d2d_path = gfx.build_d2d_path(initial_spec)?;
+            let inner = initial_spec.inner_rect();
+            let top = initial_spec.border_t;
+            // Rectangular edges need no mask; only corners and the panel need a geometric clip.
+            for r in [
+                RectF::new(0., 0., inner.x, h), RectF::new(inner.right(), 0., top, h),
+                RectF::new(inner.x, 0., inner.w, top), RectF::new(inner.x, h - top, inner.w, top),
+            ] {
+                if r.w > 0. && r.h > 0. {
+                    let g = Glass::new(gfx, &root, &blur_brush, &tint_brush, bleed, None)?;
+                    g.place(r)?;
+                    frame_glass.push((g, r));
                 }
             }
-        }
-        let frame_path = gfx.compositor.CreatePathGeometry()?;
-        let panel_glass = Glass::new(gfx, &root, &blur_brush, &tint_brush, bleed, Some(&frame_path))?;
-        panel_glass.group.SetIsVisible(false)?;
+            let edge = initial_spec.inner_r.ceil().min(inner.w * 0.5).min(inner.h * 0.5);
+            if edge > 0. {
+                for x in [inner.x, w - top - edge] {
+                    for y in [inner.y, h - top - edge] {
+                        let r = RectF::new(x, y, edge, edge);
+                        let geom: CompositionGeometry = c.CreatePathGeometryWithPath(&local_path(gfx, &d2d_path, r)?)?.cast()?;
+                        let g = Glass::new(gfx, &root, &blur_brush, &tint_brush, bleed, Some(&geom))?;
+                        g.place(r)?;
+                        frame_glass.push((g, r));
+                    }
+                }
+            }
+            let pg = Glass::new(gfx, &root, &blur_brush, &tint_brush, bleed, Some(&frame_path.cast()?))?;
+            pg.group.SetIsVisible(false)?;
+            (pg, None, None)
+        };
 
-        // Tight left-bar surface (bar_w x mon_h ONLY!)
-        let bw = bar_w.max(1);
-        let bh = mon_h.max(1);
-        let bar_surface = gfx.gfx_device.CreateDrawingSurface2(
-            SizeInt32 { Width: bw, Height: bh },
-            DirectXPixelFormat::B8G8R8A8UIntNormalized,
-            DirectXAlphaMode::Premultiplied,
-        )?;
-        let bar_brush: CompositionSurfaceBrush = gfx.compositor.CreateSurfaceBrushWithSurface(&bar_surface)?;
-        bar_brush.SetStretch(CompositionStretch::None)?;
-        bar_brush.SetHorizontalAlignmentRatio(0.0)?;
-        bar_brush.SetVerticalAlignmentRatio(0.0)?;
-        let bar_visual = gfx.compositor.CreateSpriteVisual()?;
-        bar_visual.SetSize(Vector2::new(bw as f32, bh as f32))?;
-        bar_visual.SetBrush(&bar_brush)?;
-        root.Children()?.InsertAtTop(&bar_visual)?;
+        let (bw, bh) = (bar_w.max(1), mon_h.max(1));
+        let children = root.Children()?;
+        let (bar_surface, _, bar_visual) = create_layer(gfx, bw, bh, true)?;
+        children.InsertAtTop(&bar_visual)?;
+        let (viz_surface, _, viz_visual) = create_layer(gfx, 1, 1, false)?;
+        children.InsertAbove(&viz_visual, &bar_visual)?;
+        let indicator = Capsule::new(c, &root)?;
+        let ink_surface = create_surface(gfx, 1, 1)?;
+        indicator.visual.SetSize(Vector2::new(1.0, 1.0))?;
+        indicator.visual.SetBrush(&c.CreateSurfaceBrushWithSurface(&ink_surface)?)?;
 
-        let indicator = Capsule::new(&gfx.compositor, &root)?;
-        let ink_surface = gfx.gfx_device.CreateDrawingSurface2(
-            SizeInt32 { Width: bw, Height: bh },
-            DirectXPixelFormat::B8G8R8A8UIntNormalized,
-            DirectXAlphaMode::Premultiplied,
-        )?;
-        indicator.visual.SetSize(Vector2::new(bw as f32, bh as f32))?;
-        indicator.visual.SetBrush(&gfx.compositor.CreateSurfaceBrushWithSurface(&ink_surface)?)?;
-
-        // Allocate on first use and retain the largest panel while hidden.
-        let panel_surface = gfx.gfx_device.CreateDrawingSurface2(
-            SizeInt32 { Width: 1, Height: 1 },
-            DirectXPixelFormat::B8G8R8A8UIntNormalized,
-            DirectXAlphaMode::Premultiplied,
-        )?;
-        let panel_brush: CompositionSurfaceBrush = gfx.compositor.CreateSurfaceBrushWithSurface(&panel_surface)?;
-        panel_brush.SetStretch(CompositionStretch::None)?;
-        panel_brush.SetHorizontalAlignmentRatio(0.0)?;
-        panel_brush.SetVerticalAlignmentRatio(0.0)?;
-        let panel_visual = gfx.compositor.CreateSpriteVisual()?;
-        panel_visual.SetSize(Vector2::new(1.0, 1.0))?;
-        panel_visual.SetBrush(&panel_brush)?;
-        panel_visual.SetIsVisible(false)?;
-        root.Children()?.InsertAtTop(&panel_visual)?;
-        let tray_highlight = Capsule::new(&gfx.compositor, &root)?;
+        let (panel_surface, panel_brush, panel_visual) = create_layer(gfx, 1, 1, false)?;
+        let (panel_visual_clip, panel_visual_geom_clip) = if panel_round.is_some() {
+            let pvc = c.CreateRoundedRectangleGeometry()?;
+            let clip = c.CreateGeometricClipWithGeometry(&pvc)?;
+            panel_visual.SetClip(&clip)?;
+            (Some(pvc), Some(clip))
+        } else {
+            (None, None)
+        };
+        children.InsertAtTop(&panel_visual)?;
+        let tray_highlight = Capsule::new(c, &root)?;
+        let tray_highlight_brush = c.CreateColorBrush()?;
+        tray_highlight.visual.SetBrush(&tray_highlight_brush)?;
 
         Ok(Self {
-            _target: target,
-            root,
-            panel_glass,
-            frame_glass,
-            frame_path,
-            panel_brush,
-            tint_brush,
-            bar_visual,
-            bar_surface,
-            bar_size: (bw, bh),
-            layers: BarLayers::default(),
-            indicator,
-            indicator_target: None,
-            ink_surface,
-            highlights: Vec::new(),
-            panel_visual,
-            panel_surface,
-            panel_size: (1, 1),
-            panel_initialized: false,
-            slide: None,
-            tray_highlight,
+            _target: target, root, panel_glass, frame_glass, pill_glass: Vec::new(), blur_brush,
+            island_round, frame_path, panel_round, panel_visual_clip, panel_visual_geom_clip,
+            last_clip: RefCell::new(None), panel_brush, tint_brush, bar_visual, bar_surface,
+            bar_size: (bw, bh), viz_visual, viz_surface, viz_size: (1, 1),
+            bar_origin: Vector2::new(0.0, 0.0), bar_horizontal: false, layers: BarLayers::default(),
+            indicator, indicator_target: None, ink_surface, ink_size: (1, 1),
+            highlights: Vec::new(), highlights_below_bar: false, panel_visual, panel_surface,
+            panel_size: (1, 1), panel_initialized: false, slide: None, tray_highlight, tray_highlight_brush,
         })
     }
 
-    pub fn update_clip(&self, gfx: &GraphicsEngine, spec: &FrameGeometrySpec) -> Result<()> {
+    pub fn update_clip(&self, gfx: &GraphicsEngine, spec: &FrameGeometrySpec, panel_rect: Option<RectF>) -> Result<()> {
+        if let Some(round) = &self.panel_round {
+            let Some(bounds) = panel_rect.filter(|r| r.w >= 1. && r.h >= 1.) else {
+                return self.panel_glass.group.SetIsVisible(false);
+            };
+            let radius = spec.panel_r.min(bounds.w * 0.5).min(bounds.h * 0.5).max(0.);
+            round.SetSize(Vector2::new(bounds.w, bounds.h))?;
+            round.SetCornerRadius(Vector2::new(radius, radius))?;
+            return self.panel_glass.place(bounds);
+        }
         let inner = spec.inner_rect();
         let f = spec.fillet_r;
         let top = spec.top_dashboard;
@@ -693,21 +714,78 @@ impl MonitorVisualTree {
             return self.panel_glass.group.SetIsVisible(false);
         }
         let bounds = RectF::new(x, y, w, h);
+        if self.last_clip.borrow().as_ref().is_some_and(|(s, b)| s == spec && *b == bounds) {
+            return self.panel_glass.group.SetIsVisible(true);
+        }
         let frame = gfx.build_d2d_path(spec)?;
         self.frame_path.SetPath(&local_path(gfx, &frame, bounds)?)?;
+        *self.last_clip.borrow_mut() = Some((*spec, bounds));
         self.panel_glass.place(bounds)
     }
 
-    /// Changes the blur behind the frame and popups without rebuilding them.
-    /// The popup glass follows on the next `update_clip`.
     pub fn set_blur(&mut self, gfx: &GraphicsEngine, blur_sigma_px: f32) -> Result<()> {
         let brush = blur_brush(gfx, blur_sigma_px)?;
         let bleed = Bleed::new(blur_sigma_px, self.panel_glass.bleed.screen);
-        for (glass, rect) in &mut self.frame_glass {
-            glass.set_blur(&brush, bleed)?;
-            glass.place(*rect)?;
+        for (glass, rect) in &mut self.frame_glass { glass.set_blur_keep_vis(&brush, bleed, *rect)?; }
+        for (glass, _, rect, _) in &mut self.pill_glass { glass.set_blur_keep_vis(&brush, bleed, *rect)?; }
+        self.blur_brush = brush.clone();
+        if let Some((_, bounds)) = self.last_clip.borrow_mut().take() {
+            self.panel_glass.set_blur_keep_vis(&brush, bleed, bounds)
+        } else {
+            self.panel_glass.set_blur(&brush, bleed)
         }
-        self.panel_glass.set_blur(&brush, bleed)
+    }
+
+    /// Moves the bar surface, workspace indicator, and highlight capsules to `origin`.
+    pub fn set_bar_placement(&mut self, origin: Vector2, horizontal: bool) -> Result<()> {
+        let (dx, dy) = (origin.X - self.bar_origin.X, origin.Y - self.bar_origin.Y);
+        let orient_changed = self.bar_horizontal != horizontal;
+        self.bar_origin = origin;
+        self.bar_horizontal = horizontal;
+        let offset = Vector3::new(origin.X, origin.Y, 0.0);
+        self.bar_visual.SetOffset(offset)?;
+        if let Some(vr) = self.layers.visualizer_rect {
+            self.viz_visual.SetOffset(Vector3::new(origin.X + vr.x.floor(), origin.Y + vr.y.floor(), 0.0))?;
+        }
+        self.indicator.visual.SetOffset(offset)?;
+        for (h, _) in &self.highlights { h.visual.SetOffset(offset)?; }
+        if (dx != 0.0 || dy != 0.0) && self.panel_round.is_some() {
+            for (g, r) in &mut self.frame_glass { g.shift_keep_vis(r, dx, dy)?; }
+            for (g, _, r, _) in &mut self.pill_glass { g.shift_keep_vis(r, dx, dy)?; }
+        }
+        if orient_changed { self.indicator_target = None; }
+        Ok(())
+    }
+
+    /// Updates pooled per-pill rounded blur glass visuals in borderless mode.
+    pub fn sync_glass_pills(&mut self, pills: &[(RectF, f32)]) -> Result<()> {
+        if self.panel_round.is_none() { return Ok(()); }
+        let mut used = 0usize;
+        for &(local, radius) in pills {
+            let rect = RectF::new(local.x + self.bar_origin.X, local.y + self.bar_origin.Y, local.w, local.h);
+            if rect.w < 1.0 || rect.h < 1.0 { continue; }
+            let rad = radius.min(rect.w * 0.5).min(rect.h * 0.5).max(0.0);
+            if used == self.pill_glass.len() {
+                let c = self.root.Compositor()?;
+                let round = rounded_geom(&c, rect.w, rect.h, rad)?;
+                let glass = Glass::create(&c, &self.root, Some(&self.bar_visual), &self.blur_brush, &self.tint_brush, self.panel_glass.bleed, Some(&round.cast()?))?;
+                glass.place(rect)?;
+                self.pill_glass.push((glass, round, rect, rad));
+            } else {
+                let (glass, round, prev_rect, prev_rad) = &mut self.pill_glass[used];
+                if *prev_rect != rect || *prev_rad != rad {
+                    round.SetSize(Vector2::new(rect.w, rect.h))?;
+                    round.SetCornerRadius(Vector2::new(rad, rad))?;
+                    glass.place(rect)?;
+                    (*prev_rect, *prev_rad) = (rect, rad);
+                } else {
+                    glass.group.SetIsVisible(true)?;
+                }
+            }
+            used += 1;
+        }
+        for (g, _, _, _) in &self.pill_glass[used..] { g.group.SetIsVisible(false)?; }
+        Ok(())
     }
 
     pub fn set_tint(&self, tint: Rgba) -> Result<()> {
@@ -724,14 +802,59 @@ impl MonitorVisualTree {
         if self.bar_size != (w, h) {
             self.bar_surface.Resize(SizeInt32 { Width: w, Height: h })?;
             self.bar_visual.SetSize(Vector2::new(w as f32, h as f32))?;
-            self.ink_surface.Resize(SizeInt32 { Width: w, Height: h })?;
-            self.indicator.visual.SetSize(Vector2::new(w as f32, h as f32))?;
+            self.release_ink_surface()?;
             self.layers.workspace = None;
+            self.layers.visualizer_rect = None;
+            let _ = self.release_viz_surface();
             self.indicator_target = None;
             for (highlight, _) in &self.highlights {
                 highlight.visual.SetSize(self.bar_visual.Size()?)?;
             }
             self.bar_size = (w, h);
+        }
+        Ok(())
+    }
+
+    fn release_ink_surface(&mut self) -> Result<()> {
+        let _ = self.indicator.clip.StopAnimation(&HSTRING::from("Offset"));
+        let _ = self.indicator.clip.StopAnimation(&HSTRING::from("Size"));
+        self.indicator.visual.SetIsVisible(false)?;
+        self.indicator_target = None;
+        if self.ink_size != (1, 1) {
+            self.ink_surface.Resize(SizeInt32 { Width: 1, Height: 1 })?;
+            self.indicator.visual.SetSize(Vector2::new(1.0, 1.0))?;
+            self.ink_size = (1, 1);
+        }
+        Ok(())
+    }
+
+    fn ensure_ink_size(&mut self) -> Result<()> {
+        if self.ink_size != self.bar_size {
+            let (w, h) = self.bar_size;
+            self.ink_surface.Resize(SizeInt32 { Width: w, Height: h })?;
+            self.indicator.visual.SetSize(Vector2::new(w as f32, h as f32))?;
+            self.ink_size = (w, h);
+        }
+        Ok(())
+    }
+
+    /// Drops hidden pooled pill glass and highlight visuals and shrinks idle ink.
+    pub fn trim_idle_pools(&mut self) -> Result<()> {
+        let children = self.root.Children()?;
+        self.pill_glass.retain(|(g, _, _, _)| {
+            let keep = g.group.IsVisible().unwrap_or(true);
+            if !keep { let _ = children.Remove(&g.group); }
+            keep
+        });
+        self.pill_glass.shrink_to_fit();
+        self.highlights.retain(|(cap, _)| {
+            let keep = cap.visual.IsVisible().unwrap_or(true);
+            if !keep { let _ = children.Remove(&cap.visual); }
+            keep
+        });
+        self.highlights.shrink_to_fit();
+        if self.layers.workspace.is_none() {
+            self.release_ink_surface()?;
         }
         Ok(())
     }
@@ -742,18 +865,115 @@ impl MonitorVisualTree {
     {
         let mut layers = BarLayers::default();
         Self::paint_surface(&self.bar_surface, |dc, off| f(dc, off, &mut layers))?;
+        if self.panel_round.is_some() {
+            if !layers.glass_pills.is_empty() {
+                for (g, _) in &self.frame_glass { g.group.SetIsVisible(false)?; }
+                self.sync_glass_pills(&layers.glass_pills)?;
+            } else {
+                for (g, _, _, _) in &self.pill_glass { g.group.SetIsVisible(false)?; }
+                if let (Some(round), Some(lp)) = (&self.island_round, layers.island_capsule) {
+                    let pill = RectF::new(lp.x + self.bar_origin.X, lp.y + self.bar_origin.Y, lp.w, lp.h);
+                    if self.frame_glass.first().map(|(_, r)| *r) != Some(pill) {
+                        let rad = pill.w.min(pill.h) * 0.5;
+                        round.SetSize(Vector2::new(pill.w, pill.h))?;
+                        round.SetCornerRadius(Vector2::new(rad, rad))?;
+                        if let Some((g, r)) = self.frame_glass.first_mut() { g.place(pill)?; *r = pill; }
+                    } else if let Some((g, _)) = self.frame_glass.first() {
+                        g.group.SetIsVisible(true)?;
+                    }
+                } else {
+                    for (g, _) in &self.frame_glass { g.group.SetIsVisible(false)?; }
+                }
+            }
+        }
         if layers.workspace != self.layers.workspace {
             if let Some(ink) = &layers.workspace {
+                self.ensure_ink_size()?;
                 Self::paint_surface(&self.ink_surface, |dc, off| ink.paint(dc, off, fonts))?;
-            } else {
-                let _ = self.indicator.clip.StopAnimation(&HSTRING::from("Offset"));
-                let _ = self.indicator.clip.StopAnimation(&HSTRING::from("Size"));
-                self.indicator.visual.SetIsVisible(false)?;
+                // Force corner-radius and clip cross-size refresh on style changes.
                 self.indicator_target = None;
+            } else {
+                self.release_ink_surface()?;
+            }
+        }
+        if layers.visualizer_rect.is_none() {
+            let _ = self.release_viz_surface();
+        } else if let Some(vr) = layers.visualizer_rect {
+            self.viz_visual.SetOffset(Vector3::new(
+                self.bar_origin.X + vr.x.floor(),
+                self.bar_origin.Y + vr.y.floor(),
+                0.0,
+            ))?;
+        }
+        if layers.highlights_below_bar != self.highlights_below_bar {
+            self.highlights_below_bar = layers.highlights_below_bar;
+            let children = self.root.Children()?;
+            for (highlight, _) in &self.highlights {
+                let _ = children.Remove(&highlight.visual);
+                if self.highlights_below_bar {
+                    let _ = children.InsertBelow(&highlight.visual, &self.bar_visual);
+                } else {
+                    let _ = children.InsertAbove(&highlight.visual, &self.viz_visual);
+                }
             }
         }
         self.layers = layers;
         Ok(())
+    }
+
+    pub fn has_viz_rect(&self) -> bool {
+        self.layers.visualizer_rect.is_some()
+    }
+
+    pub fn viz_is_horizontal(&self) -> bool {
+        self.layers.visualizer_horizontal
+    }
+
+    /// Repaints ONLY the tiny bar visualizer overlay surface (zero full-bar redraws).
+    pub fn paint_viz<F>(&mut self, f: F) -> Result<bool>
+    where
+        F: FnOnce(&ID2D1DeviceContext, POINT, RectF) -> Result<()>,
+    {
+        let Some(rect) = self.layers.visualizer_rect else {
+            return Ok(false);
+        };
+        let frac_x = rect.x - rect.x.floor();
+        let frac_y = rect.y - rect.y.floor();
+        let w = (rect.w + frac_x).ceil().max(1.0) as i32;
+        let h = (rect.h + frac_y).ceil().max(1.0) as i32;
+        if self.viz_size != (w, h) {
+            self.viz_surface.Resize(SizeInt32 { Width: w, Height: h })?;
+            self.viz_visual.SetSize(Vector2::new(w as f32, h as f32))?;
+            self.viz_size = (w, h);
+        }
+        self.viz_visual.SetOffset(Vector3::new(
+            self.bar_origin.X + rect.x.floor(),
+            self.bar_origin.Y + rect.y.floor(),
+            0.0,
+        ))?;
+        let local = RectF::new(frac_x, frac_y, rect.w, rect.h);
+        Self::paint_surface(&self.viz_surface, |dc, off| {
+            unsafe {
+                dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                dc.SetTransform(&windows_numerics::Matrix3x2::translation(off.x as f32, off.y as f32));
+                dc.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
+            }
+            f(dc, off, local)
+        })?;
+        self.viz_visual.SetIsVisible(true)?;
+        Ok(true)
+    }
+
+    /// Hides the visualizer overlay and shrinks its GPU surface to 1x1 (4 bytes).
+    pub fn release_viz_surface(&mut self) -> Result<bool> {
+        self.viz_visual.SetIsVisible(false)?;
+        if self.viz_size != (1, 1) {
+            self.viz_surface.Resize(SizeInt32 { Width: 1, Height: 1 })?;
+            self.viz_visual.SetSize(Vector2::new(1.0, 1.0))?;
+            self.viz_size = (1, 1);
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     // Motion-only frames update retained shapes. They never submit a D2D
@@ -761,11 +981,23 @@ impl MonitorVisualTree {
     pub fn move_bar(&mut self, gfx: &GraphicsEngine, trail: &WorkspaceTrailAnim, feedback: &[TimedAnim]) -> Result<()> {
         if let Some(ink) = &self.layers.workspace {
             let r = ink.bounds;
-            let min = 16. * ink.scale;
+            let cross = ink.indicator_cross_size();
+            let min = cross.min(8. * ink.scale);
+            let horizontal = self.bar_horizontal;
             let rect = |motion: &WorkspaceTrailAnim| {
-                let top = motion.start.value.clamp(0., r.h - min);
-                let bottom = motion.end.value.clamp(top + min, r.h.max(top + min));
-                RectF::new(r.x, r.y + top, r.w, bottom - top)
+                if horizontal {
+                    let h = cross.min(r.h);
+                    let cy = r.y + (r.h - h) * 0.5;
+                    let left = motion.start.value.clamp(0., (r.w - min).max(0.));
+                    let right = motion.end.value.clamp(left + min, r.w.max(left + min));
+                    RectF::new(r.x + left, cy, right - left, h)
+                } else {
+                    let w = cross.min(r.w);
+                    let cx = r.x + (r.w - w) * 0.5;
+                    let top = motion.start.value.clamp(0., (r.h - min).max(0.));
+                    let bottom = motion.end.value.clamp(top + min, r.h.max(top + min));
+                    RectF::new(cx, r.y + top, w, bottom - top)
+                }
             };
             let mut settled = *trail;
             settled.step(1.);
@@ -775,8 +1007,9 @@ impl MonitorVisualTree {
                     let _ = self.indicator.clip.StopAnimation(&HSTRING::from("Offset"));
                     let _ = self.indicator.clip.StopAnimation(&HSTRING::from("Size"));
                 }
-                self.indicator.reveal(rect(trail))?;
-                let radius = r.w * 0.5;
+                let start_rect = rect(trail);
+                self.indicator.reveal(start_rect)?;
+                let radius = ink.indicator_corner_radius(target).min(ink.indicator_corner_radius(start_rect));
                 self.indicator.clip.SetCornerRadius(Vector2::new(radius, radius))?;
                 if trail.is_active() {
                     // Schedule both edges in one composition batch. DWM can
@@ -807,19 +1040,29 @@ impl MonitorVisualTree {
             }
         }
         let mut used = 0;
+        let highlight_alpha: u8 = if self.highlights_below_bar { 56 } else { 34 };
         for (&(r, color), a) in self.layers.highlights.iter().zip(feedback) {
             let t = a.value;
             if t <= 0.001 { continue; }
             if self.highlights.len() == used {
-                let highlight = Capsule::new(&gfx.compositor, &self.root)?;
+                let highlight = if self.highlights_below_bar {
+                    Capsule::new_below(&gfx.compositor, &self.root, &self.bar_visual)?
+                } else {
+                    let cap = Capsule::new(&gfx.compositor, &self.root)?;
+                    let children = self.root.Children()?;
+                    let _ = children.Remove(&cap.visual);
+                    let _ = children.InsertAbove(&cap.visual, &self.viz_visual);
+                    cap
+                };
                 let brush = gfx.compositor.CreateColorBrush()?;
                 highlight.visual.SetBrush(&brush)?;
                 highlight.visual.SetSize(self.bar_visual.Size()?)?;
+                highlight.visual.SetOffset(Vector3::new(self.bar_origin.X, self.bar_origin.Y, 0.0))?;
                 self.highlights.push((highlight, brush));
             }
             let (highlight, brush) = &self.highlights[used];
-            let inset = 0.1 * r.w.min(r.h) * (1. - t);
-            brush.SetColor(Color { R: color.r, G: color.g, B: color.b, A: 41 })?;
+            let inset = 0.09 * r.w.min(r.h) * (1. - t);
+            brush.SetColor(Color { R: color.r, G: color.g, B: color.b, A: highlight_alpha })?;
             highlight.visual.SetOpacity(t)?;
             highlight.reveal(RectF::new(r.x + inset, r.y + inset, r.w - 2. * inset, r.h - 2. * inset))?;
             used += 1;
@@ -845,12 +1088,20 @@ impl MonitorVisualTree {
         res
     }
 
+    fn hide_panel_visuals(&self) -> Result<()> {
+        self.panel_visual.SetIsVisible(false)?;
+        self.panel_visual.SetScale(Vector3::new(1.0, 1.0, 1.0))?;
+        self.panel_glass.group.SetIsVisible(false)?;
+        self.panel_glass.group.SetScale(Vector3::new(1.0, 1.0, 1.0))
+    }
+
     /// Shrink the retained panel surface back to 1x1 once all panels are closed.
     pub fn release_panel_surface(&mut self) -> Result<bool> {
         self.end_slide()?;
-        self.panel_visual.SetIsVisible(false)?;
-        self.panel_glass.group.SetIsVisible(false)?;
+        self.hide_panel_visuals()?;
         self.tray_highlight.visual.SetIsVisible(false)?;
+        *self.last_clip.borrow_mut() = None;
+        let _ = self.trim_idle_pools();
         if self.panel_size != (1, 1) {
             self.panel_surface.Resize(SizeInt32 { Width: 1, Height: 1 })?;
             self.panel_size = (1, 1);
@@ -860,45 +1111,41 @@ impl MonitorVisualTree {
         Ok(false)
     }
 
-    /// Grow only when a panel exceeds the existing surface.
+    /// Grow when needed, and shrink back down when the new panel is under half the current area.
     fn reserve_panel(&mut self, (tw, th): (f32, f32)) -> Result<()> {
-        let aligned = |size: f32| (size.ceil() as i32 + 63) / 64 * 64;
-        let size = (aligned(tw).max(self.panel_size.0), aligned(th).max(self.panel_size.1));
-        if size != self.panel_size {
-            self.panel_surface.Resize(SizeInt32 { Width: size.0, Height: size.1 })?;
-            self.panel_size = size;
+        let aligned = |s: f32| ((s.ceil() as i32 + 63) / 64 * 64).max(1);
+        let (nw, nh) = (aligned(tw), aligned(th));
+        let (cw, ch) = self.panel_size;
+        let target = if nw > cw || nh > ch {
+            (nw.max(cw), nh.max(ch))
+        } else if (nw as i64) * (nh as i64) * 2 < (cw as i64) * (ch as i64) {
+            (nw, nh)
+        } else {
+            return Ok(());
+        };
+        if target != self.panel_size {
+            self.panel_surface.Resize(SizeInt32 { Width: target.0, Height: target.1 })?;
+            self.panel_size = target;
             self.panel_initialized = false;
         }
         Ok(())
     }
 
     pub fn set_panel_bounds(
-        &mut self,
-        reveal_rect: Option<RectF>,
-        target_size: Option<(f32, f32)>,
-        opacity: f32,
-        slide_progress: f32,
-        slide_from_right: bool,
-        slide_from_top: bool,
+        &mut self, reveal_rect: Option<RectF>, target_size: Option<(f32, f32)>,
+        opacity: f32, slide_progress: f32, slide_from_right: bool, slide_from_top: bool,
     ) -> Result<()> {
         match (reveal_rect, target_size) {
             (Some(r), Some((tw, th))) if r.w >= 1.0 && r.h >= 1.0 => {
                 self.reserve_panel((tw, th))?;
-                // Subpixel-accurate glide in lockstep with the geometric clip + smooth opacity fade!
-                // Using `slide_progress` (not `clip_w - tw`) ensures morphing width between two
-                // already-open popouts keeps the left edge cleanly anchored with ZERO text chopping!
-                let clip_w = r.w.min(tw).max(1.0);
-                let clip_h = r.h.min(th).max(1.0);
                 let sp = slide_progress.clamp(0.0, 1.0);
-                self.panel_visual.SetSize(Vector2::new(clip_w, clip_h))?;
-                self.panel_visual.SetOffset(windows_numerics::Vector3::new(r.x, r.y, 0.0))?;
+                self.panel_visual.SetSize(Vector2::new(r.w.min(tw).max(1.0), r.h.min(th).max(1.0)))?;
+                self.panel_visual.SetOffset(Vector3::new(r.x, r.y, 0.0))?;
                 self.panel_visual.SetOpacity(opacity.clamp(0.0, 1.0))?;
                 let dx = if slide_from_right || slide_from_top { 0.0 } else { tw * (sp - 1.0) };
                 let dy = if slide_from_top { th * (sp - 1.0) } else { 0.0 };
                 self.panel_brush.SetOffset(Vector2::new(dx, dy))?;
-                if let Some(slide) = &self.slide {
-                    slide.position(dy)?;
-                }
+                if let Some(slide) = &self.slide { slide.position(dy)?; }
                 self.panel_visual.SetIsVisible(true)?;
             }
             _ => {
@@ -909,16 +1156,54 @@ impl MonitorVisualTree {
         Ok(())
     }
 
+    /// Animates a borderless floating panel at its full `target_rect` with rounded clip, scale, and fade.
+    pub fn set_floating_panel_bounds(
+        &mut self, target_rect: Option<RectF>, progress: f32, glass_opacity: f32,
+        content_opacity: f32, nudge_dir: (f32, f32), corner_r: f32,
+    ) -> Result<()> {
+        let Some(r) = target_rect.filter(|r| r.w >= 1.0 && r.h >= 1.0) else {
+            self.end_slide()?;
+            return self.hide_panel_visuals();
+        };
+        self.reserve_panel((r.w, r.h))?;
+        let p = progress.clamp(0.0, 1.0);
+        let rad = corner_r.min(r.w * 0.5).min(r.h * 0.5).max(0.0);
+        let (size, rad_v) = (Vector2::new(r.w, r.h), Vector2::new(rad, rad));
+        let center = Vector3::new(r.w * 0.5, r.h * 0.5, 0.0);
+        let s = 0.93 + 0.07 * p;
+        let scale = Vector3::new(s, s, 1.0);
+        let nudge = 8.0 * (1.0 - p);
+        let pos = Vector3::new(r.x + nudge_dir.0 * nudge, r.y + nudge_dir.1 * nudge, 0.0);
+        for g in [&self.panel_round, &self.panel_visual_clip].into_iter().flatten() {
+            g.SetSize(size)?;
+            g.SetCornerRadius(rad_v)?;
+        }
+        self.panel_glass.place_parts(r)?;
+        let glass_v: windows::UI::Composition::Visual = self.panel_glass.group.cast()?;
+        let panel_v: windows::UI::Composition::Visual = self.panel_visual.cast()?;
+        for (v, op) in [(glass_v, glass_opacity), (panel_v, content_opacity)] {
+            v.SetOffset(pos)?;
+            v.SetCenterPoint(center)?;
+            v.SetScale(scale)?;
+            v.SetOpacity(op.clamp(0.0, 1.0))?;
+            v.SetIsVisible(true)?;
+        }
+        self.panel_visual.SetSize(size)?;
+        self.panel_brush.SetOffset(Vector2::new(0.0, 0.0))?;
+        if let Some(slide) = &self.slide { slide.position(0.0)?; }
+        Ok(())
+    }
+
     // Only the tooltip needs painting when the pointer enters a tray cell.
     // Keep its highlight in panel coordinates throughout a popout morph.
-    pub fn highlight_tray(&self, gfx: &GraphicsEngine, tile: Option<RectF>, color: Rgba, strength: f32) -> Result<()> {
+    pub fn highlight_tray(&self, _gfx: &GraphicsEngine, tile: Option<RectF>, color: Rgba, strength: f32) -> Result<()> {
         let layer = &self.tray_highlight;
         let Some(tile) = tile else {
             return layer.visual.SetIsVisible(false);
         };
-        if !layer.visual.IsVisible()? {
-            let brush = gfx.compositor.CreateColorBrushWithColor(Color { R: color.r, G: color.g, B: color.b, A: 46 })?;
-            layer.visual.SetBrush(&brush)?;
+        let next = Color { R: color.r, G: color.g, B: color.b, A: 46 };
+        if self.tray_highlight_brush.Color()? != next {
+            self.tray_highlight_brush.SetColor(next)?;
         }
         let offset = self.panel_brush.Offset()?;
         layer.visual.SetOffset(self.panel_visual.Offset()?)?;
@@ -948,6 +1233,9 @@ impl MonitorVisualTree {
     ) -> Result<()> {
         if self.slide.is_none() {
             let slide = slide::Slide::new(gfx, &self.panel_visual, color)?;
+            if let Some(clip) = &self.panel_visual_geom_clip {
+                self.panel_visual.SetClip(clip)?;
+            }
             self.slide = Some(slide);
         }
         let slide = self.slide.as_mut().unwrap();
@@ -958,7 +1246,11 @@ impl MonitorVisualTree {
     fn end_slide(&mut self) -> Result<()> {
         if self.slide.take().is_some() {
             self.panel_visual.Children()?.RemoveAll()?;
-            self.panel_visual.SetClip(None)?;
+            if let Some(clip) = &self.panel_visual_geom_clip {
+                self.panel_visual.SetClip(clip)?;
+            } else {
+                self.panel_visual.SetClip(None)?;
+            }
             self.panel_visual.SetBrush(&self.panel_brush)?;
         }
         Ok(())

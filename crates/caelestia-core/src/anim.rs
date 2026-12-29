@@ -259,6 +259,16 @@ impl WorkspaceTrailAnim {
     }
 
     pub fn set_bounds(&mut self, new_start: f32, new_end: f32, trail_enabled: bool) {
+        self.set_bounds_styled(new_start, new_end, trail_enabled, crate::config::WorkspaceAnimStyle::Smooth);
+    }
+
+    pub fn set_bounds_styled(
+        &mut self,
+        new_start: f32,
+        new_end: f32,
+        trail_enabled: bool,
+        style: crate::config::WorkspaceAnimStyle,
+    ) {
         if !self.initialized {
             self.start.snap(new_start);
             self.end.snap(new_end);
@@ -271,18 +281,19 @@ impl WorkspaceTrailAnim {
         // compact slots). Only add time when crossing intervening slots.
         let mean_height = 0.5 * ((self.end.value - self.start.value) + (new_end - new_start));
         let rows = delta.abs() / mean_height.max(1.);
-        // With the two standard curves, 192ms gives the reference's ~104ms
-        // from 10% to 90% center travel, leaving time to settle at the end.
-        let lead = 0.192 + 0.100 * (rows - 1.2).clamp(0., 1.5);
-        let trail = if trail_enabled { lead * 1.35 } else { lead };
-        self.start.set_target(new_start, if delta < 0. { lead } else { trail }, AnimCurve::Standard);
-        self.end.set_target(new_end, if delta < 0. { trail } else { lead }, AnimCurve::Standard);
+        let (base_lead, extra_per_row, curve, trail_mult) = match style {
+            crate::config::WorkspaceAnimStyle::Smooth => (0.192, 0.100, AnimCurve::Standard, 1.35),
+            crate::config::WorkspaceAnimStyle::Bouncy => (0.240, 0.085, AnimCurve::ExpressiveDefaultSpatial, 1.42),
+            crate::config::WorkspaceAnimStyle::Snappy => (0.115, 0.050, AnimCurve::Standard, 1.22),
+        };
+        let lead = base_lead + extra_per_row * (rows - 1.2).clamp(0., 1.5);
+        let trail = if trail_enabled { lead * trail_mult } else { lead };
+        self.start.set_target(new_start, if delta < 0. { lead } else { trail }, curve);
+        self.end.set_target(new_end, if delta < 0. { trail } else { lead }, curve);
     }
 
     pub fn step(&mut self, dt: f32) -> bool {
-        let a = self.start.step(dt);
-        let b = self.end.step(dt);
-        a || b
+        step_all([&mut self.start, &mut self.end], dt)
     }
 
     pub fn reset(&mut self) {

@@ -352,7 +352,7 @@ fn visible_motion() -> Result<()> {
                     ((id / 256) * 40 + 26) as u8
                 },
             })?;
-            ShellApp::render_hosts(&mut hosts, &gfx, &fonts, &snap, dt)?;
+            ShellApp::render_hosts(&mut hosts, &gfx, &fonts, &snap, dt, dt, true)?;
             // The marker is owned by this test caller, so commit it even when
             // production render dirtiness is otherwise idle.
             gfx.commit()?;

@@ -77,75 +77,64 @@ pub(in crate::render::draw) fn draw_performance(
             DWRITE_TEXT_ALIGNMENT_LEADING,
             false,
         )?;
-        let name = name.replace("(R)", "").replace("(TM)", "");
-        let size = (13. * (hw.w - 25.) / ui.text_width(&name, 13.)?).clamp(11., 13.);
-        ui.text(
-            r(hw.x + 25., y + 16., hw.w - 25., 22.),
-            &name,
-            size,
-            p.on_surface,
-            DWRITE_TEXT_ALIGNMENT_LEADING,
-            false,
-        )?;
+        let clean_name = strip_trademarks(name);
+        let size = (13. * (hw.w - 25.) / ui.text_width(&clean_name, 13.)?).clamp(11., 13.);
+        ui.text(r(hw.x + 25., y + 16., hw.w - 25., 22.), &clean_name, size, p.on_surface, DWRITE_TEXT_ALIGNMENT_LEADING, false)?;
     }
     network(&ui, cache, section(hardware_end, network_end, "Network")?, g)?;
-    if snap.battery.present {
-        battery(&ui, section(network_end, w, "Battery")?, snap.battery)?;
-    }
+    if snap.battery.present { battery(&ui, section(network_end, w, "Battery")?, snap.battery)?; }
     Ok(())
 }
 
-fn ticks(ui: &Panel, center: RectF, pct: f32, accent: Rgba) -> Result<()> {
-    let active_major = brush(ui.dc, accent)?;
-    let active_minor = brush(ui.dc, accent.with_alpha((accent.a as f32 / 255.) * 0.55))?;
-    let inactive_color = ui.p.outline.with_alpha(0.45);
-    let inactive_major = brush(ui.dc, inactive_color)?;
-    let inactive_minor = brush(ui.dc, inactive_color.with_alpha((inactive_color.a as f32 / 255.) * 0.55))?;
-    for i in 0..=50 {
-        let major = i % 5 == 0;
-        let angle = (135. + 270. * i as f32 / 50.).to_radians();
-        let tick = |k: f32| Vector2::new(center.x + k * center.w * angle.cos(), center.y + k * center.w * angle.sin());
-        let ink = match (pct > 0. && i as f32 * 2. <= pct, major) {
-            (true, true) => &active_major,
-            (true, false) => &active_minor,
-            (false, true) => &inactive_major,
-            (false, false) => &inactive_minor,
-        };
-        unsafe {
-            ui.dc.DrawLine(
-                tick(1.11),
-                tick(if major { 1.2 } else { 1.155 }),
-                ink,
-                ui.scale * if major { 1.15 } else { 0.8 },
-                None,
-            );
+fn strip_trademarks(name: &str) -> std::borrow::Cow<'_, str> {
+    if !name.contains("(R)") && !name.contains("(TM)") { return std::borrow::Cow::Borrowed(name); }
+    let (mut out, mut rest) = (String::with_capacity(name.len()), name);
+    while !rest.is_empty() {
+        if let Some(after) = rest.strip_prefix("(R)").or_else(|| rest.strip_prefix("(TM)")) {
+            rest = after;
+        } else {
+            let ch = rest.chars().next().unwrap();
+            out.push(ch);
+            rest = &rest[ch.len_utf8()..];
         }
+    }
+    std::borrow::Cow::Owned(out)
+}
+
+fn tick_dirs() -> &'static [(f32, f32); 51] {
+    static DIRS: std::sync::OnceLock<[(f32, f32); 51]> = std::sync::OnceLock::new();
+    DIRS.get_or_init(|| std::array::from_fn(|i| {
+        let (sin, cos) = (135. + 270. * i as f32 / 50.).to_radians().sin_cos();
+        (cos, sin)
+    }))
+}
+
+fn ticks(ui: &Panel, center: RectF, pct: f32, accent: Rgba) -> Result<()> {
+    let inactive = ui.p.outline.with_alpha(0.45);
+    let brushes = [
+        brush(ui.dc, accent)?,
+        brush(ui.dc, accent.with_alpha((accent.a as f32 / 255.) * 0.55))?,
+        brush(ui.dc, inactive)?,
+        brush(ui.dc, inactive.with_alpha((inactive.a as f32 / 255.) * 0.55))?,
+    ];
+    for (i, &(cos, sin)) in tick_dirs().iter().enumerate() {
+        let major = i % 5 == 0;
+        let tick = |k: f32| Vector2::new(center.x + k * center.w * cos, center.y + k * center.w * sin);
+        let idx = usize::from(!(pct > 0. && i as f32 * 2. <= pct)) * 2 + usize::from(!major);
+        unsafe { ui.dc.DrawLine(tick(1.11), tick(if major { 1.2 } else { 1.155 }), &brushes[idx], ui.scale * if major { 1.15 } else { 0.8 }, None); }
     }
     Ok(())
 }
 
 // Center the pair as a unit, including one- and three-digit values.
 fn percent(ui: &Panel, cx: f32, cy: f32, value: u8, size: f32) -> Result<()> {
-    let digits = value.to_string();
-    let width = ui.text_width(&digits, size)?;
+    let buf = stack_fmt!(8, "{value}");
+    let digits = buf.as_str();
+    let width = ui.text_width(digits, size)?;
     let unit = size * 0.51;
     let x = cx - (width + ui.text_width("%", unit)? + 2.) / 2.;
-    ui.text(
-        r(x, cy - size * 0.7, width + 2., size * 1.4),
-        &digits,
-        size,
-        ui.p.on_surface,
-        DWRITE_TEXT_ALIGNMENT_LEADING,
-        false,
-    )?;
-    ui.text(
-        r(x + width + 2., cy - size * 0.17, size, unit * 1.4),
-        "%",
-        unit,
-        ui.p.on_surface,
-        DWRITE_TEXT_ALIGNMENT_LEADING,
-        false,
-    )
+    ui.text(r(x, cy - size * 0.7, width + 2., size * 1.4), digits, size, ui.p.on_surface, DWRITE_TEXT_ALIGNMENT_LEADING, false)?;
+    ui.text(r(x + width + 2., cy - size * 0.17, size, unit * 1.4), "%", unit, ui.p.on_surface, DWRITE_TEXT_ALIGNMENT_LEADING, false)
 }
 
 fn battery(ui: &Panel, b: RectF, batt: &BatteryState) -> Result<()> {
@@ -217,15 +206,13 @@ fn network(ui: &Panel, cache: &RenderCache, b: RectF, g: &SysGaugesState) -> Res
         return ui.text(plot, "Collecting data…", 12., p.on_surface_variant, DWRITE_TEXT_ALIGNMENT_CENTER, false);
     }
     let grid = brush(ui.dc, p.outline.with_alpha(0.4))?;
-    for y in [plot.y, plot.y + plot.h / 2., plot.bottom()] {
-        for i in 0..(plot.w / 5.) as usize {
-            let dash = ui.px(r(plot.x + i as f32 * 5., y, 2., 1. / ui.scale));
-            unsafe { ui.dc.FillRectangle(&rect_d2d(dash), &grid) };
-        }
+    let (dash, px_plot) = (cache.dashed_stroke(ui.dc)?, ui.px(plot));
+    for y in [px_plot.y, px_plot.y + px_plot.h * 0.5, px_plot.bottom()] {
+        unsafe { ui.dc.DrawLine(Vector2::new(px_plot.x, y), Vector2::new(px_plot.right(), y), &grid, ui.scale.max(1.0), dash); }
     }
     let peak = g.net_down_hist.iter().chain(&g.net_up_hist).copied().fold(1024., f32::max);
-    series(ui, cache, ui.px(plot), &g.net_down_hist, peak, p.tertiary)?;
-    series(ui, cache, ui.px(plot), &g.net_up_hist, peak, p.primary)
+    series(ui, cache, px_plot, &g.net_down_hist, peak, p.tertiary)?;
+    series(ui, cache, px_plot, &g.net_up_hist, peak, p.primary)
 }
 
 fn series(ui: &Panel, cache: &RenderCache, plot: RectF, values: &[f32], peak: f32, color: Rgba) -> Result<()> {
@@ -233,16 +220,21 @@ fn series(ui: &Panel, cache: &RenderCache, plot: RectF, values: &[f32], peak: f3
         return Ok(());
     }
     let dc = ui.dc;
-    let points: Vec<_> = values
-        .iter()
-        .enumerate()
-        .map(|(i, v)| {
-            Vector2::new(
-                plot.x + plot.w * i as f32 / (values.len() - 1) as f32,
-                plot.bottom() - plot.h * (v / peak).clamp(0., 1.),
-            )
-        })
-        .collect();
+    let mut stack = [Vector2::default(); 64];
+    let mut overflow = Vec::new();
+    let points: &mut [Vector2] = if values.len() <= stack.len() {
+        &mut stack[..values.len()]
+    } else {
+        overflow.resize(values.len(), Vector2::default());
+        overflow.as_mut_slice()
+    };
+    let denom = (values.len() - 1) as f32;
+    for (i, (&v, pt)) in values.iter().zip(points.iter_mut()).enumerate() {
+        *pt = Vector2::new(
+            plot.x + plot.w * i as f32 / denom,
+            plot.bottom() - plot.h * (v / peak).clamp(0., 1.),
+        );
+    }
     let ink = brush(dc, color)?;
     let fill = gradient(
         dc,
@@ -257,7 +249,7 @@ fn series(ui: &Panel, cache: &RenderCache, plot: RectF, values: &[f32], peak: f3
         let path = dc.GetFactory()?.CreatePathGeometry()?;
         let sink = path.Open()?;
         sink.BeginFigure(Vector2::new(plot.x, plot.bottom()), D2D1_FIGURE_BEGIN_FILLED);
-        sink.AddLines(&points);
+        sink.AddLines(points);
         sink.AddLine(Vector2::new(plot.right(), plot.bottom()));
         sink.EndFigure(D2D1_FIGURE_END_CLOSED);
         sink.Close()?;

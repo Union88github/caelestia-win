@@ -2,7 +2,7 @@
 
 use serde_json::Value;
 
-use crate::config::{BarConfig, ShellConfig};
+use crate::config::{BarConfig, ShellConfig, DEFAULT_MODULES};
 
 /// One change from the settings page.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -12,17 +12,45 @@ pub enum Setting {
     FrameOpacity(f32),
     CardOpacity(f32),
     Frosted(bool),
+    BlurSigma(f32),
+    BarStyle(&'static str),
+    BarPosition(&'static str),
+    BarWidth(f32),
+    BorderThickness(f32),
+    BorderRounding(f32),
+    PanelRounding(f32),
+    PillGap(f32),
     /// Show or hide a bar module, such as "tray".
     Module(&'static str, bool),
     /// Status icons on compact (second screen) bars.
     CompactStatus(bool),
+    WorkspaceStyle(&'static str),
+    WorkspaceAnim(&'static str),
+    WorkspaceTrail(bool),
+    WorkspaceMaxIcons(usize),
+    LogoStyle(&'static str),
+    LogoColor(&'static str),
+    ClockPill(bool),
+    ShowDate(bool),
+    ShowBatteryPct(bool),
+    ShowSignalBars(bool),
     Clock24h(bool),
     ClockSeconds(bool),
-    WorkspaceTrail(bool),
     HoverDashboard(bool),
     HoverPopouts(bool),
     HideOnFullscreen(bool),
     Lyrics(bool),
+    VizStyle(&'static str),
+    VizColor(&'static str),
+    VizReactivity(&'static str),
+    VizBars(usize),
+    VizWidth(f32),
+    VizSensitivity(f32),
+    VizPeakHold(bool),
+    VizGlow(bool),
+    VizHideWhenSilent(bool),
+    /// Apply a complete curated preset ("caelestia" | "oyasumi" | "focus" | "minimal" | "everything").
+    ApplyPreset(&'static str),
 }
 
 /// A changed `[section] key` in the config file.
@@ -31,31 +59,188 @@ pub type Field = (&'static str, &'static str);
 /// The blur used when frosted glass is switched on.
 const FROSTED_SIGMA_DP: f32 = 22.0;
 
+/// Single authoritative preset definition shared by `apply_preset` and the Settings Hub UI.
+#[derive(Clone, Copy, Debug)]
+pub struct PresetSpec {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub sub: &'static str,
+    pub style: &'static str,
+    pub position: &'static str,
+    pub width_dp: f32,
+    pub logo_style: &'static str,
+    pub logo_color: &'static str,
+    pub workspace_style: &'static str,
+    pub workspace_anim: &'static str,
+    pub clock_pill: bool,
+    pub show_date: bool,
+    pub show_battery_pct: bool,
+    pub show_signal_bars: bool,
+    pub modules: &'static [&'static str],
+}
+
+impl PresetSpec {
+    /// Applies this preset directly to `cfg.bar`.
+    pub fn apply(&self, bar: &mut BarConfig) {
+        bar.style = self.style.into();
+        bar.position = self.position.into();
+        bar.width_dp = self.width_dp;
+        bar.logo_style = self.logo_style.into();
+        bar.logo_color = self.logo_color.into();
+        bar.workspace_style = self.workspace_style.into();
+        bar.workspace_anim = self.workspace_anim.into();
+        bar.clock_pill = self.clock_pill;
+        bar.show_date = self.show_date;
+        bar.show_battery_pct = self.show_battery_pct;
+        bar.show_signal_bars = self.show_signal_bars;
+        bar.modules = self.modules.iter().copied().map(String::from).collect();
+    }
+
+    /// True if `cfg.bar` matches this preset's defining layout traits.
+    pub fn matches(&self, bar: &BarConfig) -> bool {
+        let has = |id: &str| bar.modules.iter().any(|m| m == id);
+        bar.style.eq_ignore_ascii_case(self.style)
+            && bar.position.eq_ignore_ascii_case(self.position)
+            && bar.workspace_style.eq_ignore_ascii_case(self.workspace_style)
+            && bar.clock_pill == self.clock_pill
+            && bar.show_date == self.show_date
+            && has("logo") == self.modules.contains(&"logo")
+            && has("sysmon") == self.modules.contains(&"sysmon")
+            && has("media") == self.modules.contains(&"media")
+    }
+}
+
+pub const PRESETS: &[PresetSpec] = &[
+    PresetSpec {
+        id: "caelestia", label: "Caelestia", sub: "Classic frame",
+        style: "frame", position: "left", width_dp: 60.0,
+        logo_style: "windows", logo_color: "default",
+        workspace_style: "apps", workspace_anim: "smooth",
+        clock_pill: false, show_date: true, show_battery_pct: true, show_signal_bars: false,
+        modules: DEFAULT_MODULES,
+    },
+    PresetSpec {
+        id: "oyasumi", label: "Oyasumi", sub: "Top island",
+        style: "island", position: "top", width_dp: 46.0,
+        logo_style: "blackhole", logo_color: "default",
+        workspace_style: "dots", workspace_anim: "bouncy",
+        clock_pill: true, show_date: true, show_battery_pct: true, show_signal_bars: true,
+        modules: &["logo", "workspaces", "clock", "weather", "status_icons", "power"],
+    },
+    PresetSpec {
+        id: "focus", label: "Focus", sub: "3 quiet pills",
+        style: "islands", position: "top", width_dp: 44.0,
+        logo_style: "windows", logo_color: "default",
+        workspace_style: "apps", workspace_anim: "snappy",
+        clock_pill: true, show_date: false, show_battery_pct: true, show_signal_bars: true,
+        modules: &["workspaces", "spacer", "clock", "spacer", "status_icons", "power"],
+    },
+    PresetSpec {
+        id: "minimal", label: "Minimal", sub: "Dots & clock",
+        style: "island", position: "top", width_dp: 42.0,
+        logo_style: "moon", logo_color: "default",
+        workspace_style: "dots", workspace_anim: "smooth",
+        clock_pill: true, show_date: false, show_battery_pct: false, show_signal_bars: false,
+        modules: &["workspaces", "clock", "status_icons", "power"],
+    },
+    PresetSpec {
+        id: "everything", label: "Everything", sub: "All modules",
+        style: "floating", position: "top", width_dp: 48.0,
+        logo_style: "sparkles", logo_color: "theme",
+        workspace_style: "apps", workspace_anim: "bouncy",
+        clock_pill: true, show_date: true, show_battery_pct: true, show_signal_bars: true,
+        modules: &[
+            "logo", "workspaces", "media", "spacer", "clock", "weather", "spacer",
+            "sysmon", "tray", "notifications", "status_icons", "power",
+        ],
+    },
+];
+
+const PRESET_FIELDS: &[Field] = &[
+    ("bar", "style"), ("bar", "position"), ("bar", "width_dp"), ("bar", "logo_style"),
+    ("bar", "logo_color"), ("bar", "workspace_style"), ("bar", "workspace_anim"),
+    ("bar", "clock_pill"), ("bar", "show_date"), ("bar", "show_battery_pct"),
+    ("bar", "show_signal_bars"), ("bar", "modules"),
+];
+
+const RESET_DEFAULTS_FIELDS: &[Field] = &[
+    ("appearance", "theme"), ("appearance", "dynamic_wallpaper"), ("appearance", "pinned_seed"),
+    ("appearance", "blur_sigma_dp"),
+    ("appearance", "surface_opacity"), ("appearance", "layer_opacity"),
+    ("appearance", "border_thickness_dp"), ("appearance", "border_rounding_dp"),
+    ("appearance", "border_smoothing_dp"), ("appearance", "panel_rounding_dp"),
+    ("bar", "style"), ("bar", "position"), ("bar", "width_dp"), ("bar", "compact_width_dp"),
+    ("bar", "pill_gap_dp"), ("bar", "modules"), ("bar", "compact_modules"),
+    ("bar", "status_icons"), ("bar", "workspace_trail"), ("bar", "workspace_style"),
+    ("bar", "workspace_anim"), ("bar", "workspace_max_icons"), ("bar", "logo_style"),
+    ("bar", "logo_color"), ("bar", "clock_show_icon"), ("bar", "clock_24h"),
+    ("bar", "clock_show_seconds"), ("bar", "clock_pill"), ("bar", "show_date"),
+    ("bar", "show_battery_pct"), ("bar", "show_signal_bars"), ("bar", "viz_style"),
+    ("bar", "viz_color"), ("bar", "viz_reactivity"), ("bar", "viz_bars"),
+    ("bar", "viz_width_dp"), ("bar", "viz_sensitivity"), ("bar", "viz_peak_hold"),
+    ("bar", "viz_glow"), ("bar", "viz_hide_when_silent"),
+    ("interaction", "hover_popouts"), ("interaction", "hover_dashboard"),
+    ("interaction", "hover_close_delay_ms"), ("interaction", "hide_on_fullscreen"),
+    ("media", "lyrics"),
+];
+
+#[inline]
+fn set_clamped(dst: &mut f32, value: f32, min: f32, max: f32) {
+    if value.is_finite() {
+        *dst = value.clamp(min, max);
+    }
+}
+
 impl Setting {
-    /// Applies the change and returns the field it changed.
-    pub fn apply(self, cfg: &mut ShellConfig) -> Field {
-        let appearance = &mut cfg.appearance;
+    /// Applies the change and returns all config fields modified.
+    pub fn apply_fields(self, cfg: &mut ShellConfig) -> Vec<Field> {
         match self {
-            Self::Theme(name) => {
-                appearance.theme = name.into();
-                ("appearance", "theme")
-            }
-            Self::WallpaperColors(on) => {
-                appearance.dynamic_wallpaper = on;
-                ("appearance", "dynamic_wallpaper")
-            }
-            Self::FrameOpacity(value) => {
-                appearance.surface_opacity = value.clamp(0., 1.);
+            Self::ApplyPreset(name) => apply_preset(cfg, name).to_vec(),
+            other => vec![other.apply(cfg)],
+        }
+    }
+
+    /// Applies the change and returns the primary field it changed.
+    pub fn apply(self, cfg: &mut ShellConfig) -> Field {
+        macro_rules! set {
+            ($dst:expr, $val:expr, $field:expr) => {{
+                $dst = $val;
+                $field
+            }};
+            (str $dst:expr, $val:expr, $field:expr) => {{
+                $dst = $val.into();
+                $field
+            }};
+            (f32 $dst:expr, $val:expr, $slider:expr, $field:expr) => {{
+                let (lo, hi) = $slider.range();
+                set_clamped(&mut $dst, $val, lo, hi);
+                $field
+            }};
+        }
+        match self {
+            Self::Theme(v) => set!(str cfg.appearance.theme, v, ("appearance", "theme")),
+            Self::WallpaperColors(on) => set!(cfg.appearance.dynamic_wallpaper, on, ("appearance", "dynamic_wallpaper")),
+            Self::FrameOpacity(v) => {
+                set_clamped(&mut cfg.appearance.surface_opacity, v, 0.0, 1.0);
                 ("appearance", "surface_opacity")
             }
-            Self::CardOpacity(value) => {
-                appearance.layer_opacity = value.clamp(0., 1.);
+            Self::CardOpacity(v) => {
+                set_clamped(&mut cfg.appearance.layer_opacity, v, 0.0, 1.0);
                 ("appearance", "layer_opacity")
             }
-            Self::Frosted(on) => {
-                appearance.blur_sigma_dp = if on { FROSTED_SIGMA_DP } else { 0. };
+            Self::Frosted(on) => set!(
+                cfg.appearance.blur_sigma_dp,
+                if on { FROSTED_SIGMA_DP } else { 0.0 },
                 ("appearance", "blur_sigma_dp")
-            }
+            ),
+            Self::BlurSigma(v) => set!(f32 cfg.appearance.blur_sigma_dp, v, Slider::BlurSigma, ("appearance", "blur_sigma_dp")),
+            Self::BarStyle(v) => set!(str cfg.bar.style, v, ("bar", "style")),
+            Self::BarPosition(v) => set!(str cfg.bar.position, v, ("bar", "position")),
+            Self::BarWidth(v) => set!(f32 cfg.bar.width_dp, v, Slider::BarWidth, ("bar", "width_dp")),
+            Self::BorderThickness(v) => set!(f32 cfg.appearance.border_thickness_dp, v, Slider::BorderThickness, ("appearance", "border_thickness_dp")),
+            Self::BorderRounding(v) => set!(f32 cfg.appearance.border_rounding_dp, v, Slider::BorderRounding, ("appearance", "border_rounding_dp")),
+            Self::PanelRounding(v) => set!(f32 cfg.appearance.panel_rounding_dp, v, Slider::PanelRounding, ("appearance", "panel_rounding_dp")),
+            Self::PillGap(v) => set!(f32 cfg.bar.pill_gap_dp, v, Slider::PillGap, ("bar", "pill_gap_dp")),
             Self::Module(name, show) => {
                 show_module(&mut cfg.bar.modules, name, show);
                 ("bar", "modules")
@@ -64,36 +249,43 @@ impl Setting {
                 show_module(&mut cfg.bar.compact_modules, "status_icons", show);
                 ("bar", "compact_modules")
             }
-            Self::Clock24h(on) => {
-                cfg.bar.clock_24h = on;
-                ("bar", "clock_24h")
-            }
-            Self::ClockSeconds(on) => {
-                cfg.bar.clock_show_seconds = on;
-                ("bar", "clock_show_seconds")
-            }
-            Self::WorkspaceTrail(on) => {
-                cfg.bar.workspace_trail = on;
-                ("bar", "workspace_trail")
-            }
-            Self::HoverDashboard(on) => {
-                cfg.interaction.hover_dashboard = on;
-                ("interaction", "hover_dashboard")
-            }
-            Self::HoverPopouts(on) => {
-                cfg.interaction.hover_popouts = on;
-                ("interaction", "hover_popouts")
-            }
-            Self::HideOnFullscreen(on) => {
-                cfg.interaction.hide_on_fullscreen = on;
-                ("interaction", "hide_on_fullscreen")
-            }
-            Self::Lyrics(on) => {
-                cfg.media.lyrics = on;
-                ("media", "lyrics")
+            Self::WorkspaceStyle(v) => set!(str cfg.bar.workspace_style, v, ("bar", "workspace_style")),
+            Self::WorkspaceAnim(v) => set!(str cfg.bar.workspace_anim, v, ("bar", "workspace_anim")),
+            Self::WorkspaceTrail(on) => set!(cfg.bar.workspace_trail, on, ("bar", "workspace_trail")),
+            Self::WorkspaceMaxIcons(max) => set!(cfg.bar.workspace_max_icons, max.min(8), ("bar", "workspace_max_icons")),
+            Self::LogoStyle(v) => set!(str cfg.bar.logo_style, v, ("bar", "logo_style")),
+            Self::LogoColor(v) => set!(str cfg.bar.logo_color, v, ("bar", "logo_color")),
+            Self::ClockPill(on) => set!(cfg.bar.clock_pill, on, ("bar", "clock_pill")),
+            Self::ShowDate(on) => set!(cfg.bar.show_date, on, ("bar", "show_date")),
+            Self::ShowBatteryPct(on) => set!(cfg.bar.show_battery_pct, on, ("bar", "show_battery_pct")),
+            Self::ShowSignalBars(on) => set!(cfg.bar.show_signal_bars, on, ("bar", "show_signal_bars")),
+            Self::Clock24h(on) => set!(cfg.bar.clock_24h, on, ("bar", "clock_24h")),
+            Self::ClockSeconds(on) => set!(cfg.bar.clock_show_seconds, on, ("bar", "clock_show_seconds")),
+            Self::HoverDashboard(on) => set!(cfg.interaction.hover_dashboard, on, ("interaction", "hover_dashboard")),
+            Self::HoverPopouts(on) => set!(cfg.interaction.hover_popouts, on, ("interaction", "hover_popouts")),
+            Self::HideOnFullscreen(on) => set!(cfg.interaction.hide_on_fullscreen, on, ("interaction", "hide_on_fullscreen")),
+            Self::Lyrics(on) => set!(cfg.media.lyrics, on, ("media", "lyrics")),
+            Self::VizStyle(v) => set!(str cfg.bar.viz_style, v, ("bar", "viz_style")),
+            Self::VizColor(v) => set!(str cfg.bar.viz_color, v, ("bar", "viz_color")),
+            Self::VizReactivity(v) => set!(str cfg.bar.viz_reactivity, v, ("bar", "viz_reactivity")),
+            Self::VizBars(n) => set!(cfg.bar.viz_bars, n.clamp(4, 24), ("bar", "viz_bars")),
+            Self::VizWidth(v) => set!(f32 cfg.bar.viz_width_dp, v, Slider::VizWidth, ("bar", "viz_width_dp")),
+            Self::VizSensitivity(v) => set!(f32 cfg.bar.viz_sensitivity, v, Slider::VizSensitivity, ("bar", "viz_sensitivity")),
+            Self::VizPeakHold(on) => set!(cfg.bar.viz_peak_hold, on, ("bar", "viz_peak_hold")),
+            Self::VizGlow(on) => set!(cfg.bar.viz_glow, on, ("bar", "viz_glow")),
+            Self::VizHideWhenSilent(on) => set!(cfg.bar.viz_hide_when_silent, on, ("bar", "viz_hide_when_silent")),
+            Self::ApplyPreset(name) => {
+                let _ = apply_preset(cfg, name);
+                ("bar", "style")
             }
         }
     }
+}
+
+fn apply_preset(cfg: &mut ShellConfig, name: &str) -> &'static [Field] {
+    let spec = PRESETS.iter().find(|p| p.id == name).unwrap_or(&PRESETS[0]);
+    spec.apply(&mut cfg.bar);
+    PRESET_FIELDS
 }
 
 /// A slider on the settings page.
@@ -101,6 +293,16 @@ impl Setting {
 pub enum Slider {
     FrameOpacity,
     CardOpacity,
+    BlurSigma,
+    BarWidth,
+    BorderThickness,
+    BorderRounding,
+    PanelRounding,
+    PillGap,
+    WorkspaceMaxIcons,
+    VizWidth,
+    VizBars,
+    VizSensitivity,
 }
 
 impl Slider {
@@ -109,6 +311,16 @@ impl Slider {
         match self {
             Self::FrameOpacity => (0.5, 1.0),
             Self::CardOpacity => (0.3, 1.0),
+            Self::BlurSigma => (0.0, 32.0),
+            Self::BarWidth => (40.0, 72.0),
+            Self::BorderThickness => (4.0, 20.0),
+            Self::BorderRounding => (0.0, 32.0),
+            Self::PanelRounding => (8.0, 32.0),
+            Self::PillGap => (2.0, 18.0),
+            Self::WorkspaceMaxIcons => (1.0, 8.0),
+            Self::VizWidth => (28.0, 160.0),
+            Self::VizBars => (4.0, 24.0),
+            Self::VizSensitivity => (0.5, 2.0),
         }
     }
 
@@ -116,24 +328,54 @@ impl Slider {
         match self {
             Self::FrameOpacity => cfg.appearance.surface_opacity,
             Self::CardOpacity => cfg.appearance.layer_opacity,
+            Self::BlurSigma => cfg.appearance.blur_sigma_dp,
+            Self::BarWidth => cfg.bar.width_dp,
+            Self::BorderThickness => cfg.appearance.border_thickness_dp,
+            Self::BorderRounding => cfg.appearance.border_rounding_dp,
+            Self::PanelRounding => cfg.appearance.panel_rounding_dp,
+            Self::PillGap => cfg.bar.pill_gap_dp,
+            Self::WorkspaceMaxIcons => cfg.bar.workspace_max_icons.clamp(1, 8) as f32,
+            Self::VizWidth => cfg.bar.viz_width_dp.clamp(28.0, 160.0),
+            Self::VizBars => cfg.bar.viz_bars.clamp(4, 24) as f32,
+            Self::VizSensitivity => cfg.bar.viz_sensitivity.clamp(0.5, 2.0),
         }
     }
 
     /// Where the knob sits, 0 to 1.
     pub fn fraction(self, cfg: &ShellConfig) -> f32 {
         let (low, high) = self.range();
-        ((self.value(cfg) - low) / (high - low)).clamp(0., 1.)
+        let v = self.value(cfg);
+        if !v.is_finite() || high <= low {
+            return 0.0;
+        }
+        ((v - low) / (high - low)).clamp(0., 1.)
     }
 
-    /// The setting for a pointer `fraction` of the way along, in whole percent.
+    /// The setting for a pointer `fraction` of the way along.
     pub fn at(self, fraction: f32) -> Setting {
         let (low, high) = self.range();
-        let value = ((low + (high - low) * fraction.clamp(0., 1.)) * 100.).round() / 100.;
+        let frac = if fraction.is_finite() { fraction.clamp(0., 1.) } else { 0.0 };
+        let raw = low + (high - low) * frac;
         match self {
-            Self::FrameOpacity => Setting::FrameOpacity(value),
-            Self::CardOpacity => Setting::CardOpacity(value),
+            Self::FrameOpacity => Setting::FrameOpacity((raw * 100.).round() / 100.),
+            Self::CardOpacity => Setting::CardOpacity((raw * 100.).round() / 100.),
+            Self::BlurSigma => Setting::BlurSigma(raw.round()),
+            Self::BarWidth => Setting::BarWidth(raw.round()),
+            Self::BorderThickness => Setting::BorderThickness(raw.round()),
+            Self::BorderRounding => Setting::BorderRounding(raw.round()),
+            Self::PanelRounding => Setting::PanelRounding(raw.round()),
+            Self::PillGap => Setting::PillGap(raw.round()),
+            Self::WorkspaceMaxIcons => Setting::WorkspaceMaxIcons(raw.round().clamp(1., 8.) as usize),
+            Self::VizWidth => Setting::VizWidth(raw.round()),
+            Self::VizBars => Setting::VizBars(raw.round().clamp(4., 24.) as usize),
+            Self::VizSensitivity => Setting::VizSensitivity((raw * 20.).round() / 20.),
         }
     }
+}
+
+/// Every config field reset by the Settings Hub "Reset defaults" action.
+pub fn reset_defaults_fields() -> &'static [Field] {
+    RESET_DEFAULTS_FIELDS
 }
 
 /// Adds or removes a bar module, putting it back where the default layout has it.
@@ -145,16 +387,16 @@ fn show_module(list: &mut Vec<String>, name: &str, show: bool) {
     if list.iter().any(|module| module == name) {
         return;
     }
-    let default = BarConfig::default().modules;
-    let at = default.iter().position(|module| module == name).unwrap_or(default.len());
+    let at = DEFAULT_MODULES.iter().position(|&module| module == name).unwrap_or(DEFAULT_MODULES.len());
     // Just after the nearest default neighbour above it that is still listed.
     let index = (0..at)
         .rev()
         .find_map(|j| {
-            let nth = default[..=j].iter().filter(|module| **module == default[j]).count();
+            let target = DEFAULT_MODULES[j];
+            let nth = DEFAULT_MODULES[..=j].iter().filter(|&&module| module == target).count();
             list.iter()
                 .enumerate()
-                .filter(|(_, module)| **module == default[j])
+                .filter(|(_, module)| module.as_str() == target)
                 .take(nth)
                 .last()
                 .map(|(i, _)| i + 1)
@@ -453,6 +695,38 @@ modules = [
     }
 
     #[test]
+    fn workspace_max_icons_writes_clean_toml_and_json() {
+        let toml_text = "[bar]\nworkspace_trail = true # keep\n";
+        let mut cfg = ShellConfig::parse_str(toml_text).unwrap();
+        let field = Setting::WorkspaceMaxIcons(1).apply(&mut cfg);
+        assert_eq!(field, ("bar", "workspace_max_icons"));
+        assert_eq!(cfg.bar.workspace_max_icons, 1);
+        let out = write_fields(toml_text, false, &cfg, &[field]).unwrap();
+        assert!(out.contains("workspace_max_icons = 1"), "{out}");
+        assert!(out.contains("workspace_trail = true # keep"), "{out}");
+        assert_eq!(ShellConfig::parse_str(&out).unwrap().bar.workspace_max_icons, 1);
+
+        let json_text = r#"{"bar":{"workspace_trail":true}}"#;
+        let out_json = write_fields(json_text, true, &cfg, &[field]).unwrap();
+        assert_eq!(ShellConfig::parse_str(&out_json).unwrap().bar.workspace_max_icons, 1);
+    }
+
+    #[test]
+    fn bar_style_island_rebuilds_and_drops_screen_border() {
+        let base = ShellConfig::default();
+        assert!(!base.bar.is_island());
+        let mut next = base.clone();
+        let field = Setting::BarStyle("island").apply(&mut next);
+        assert_eq!(field, ("bar", "style"));
+        assert!(next.bar.is_island());
+        assert!(base.needs_rebuild(&next));
+        let (_, border, _, _) = next.resolved_monitor("DISPLAY1", false);
+        assert_eq!(border, 0.0);
+        let (_, compact_border, _, _) = next.resolved_monitor("DISPLAY2", true);
+        assert_eq!(compact_border, 0.0);
+    }
+
+    #[test]
     fn geometry_changes_need_a_rebuild() {
         let base = ShellConfig::default();
         let mut next = base.clone();
@@ -461,5 +735,127 @@ modules = [
         assert!(!base.needs_rebuild(&next));
         next.bar.width_dp = 70.;
         assert!(base.needs_rebuild(&next));
+    }
+
+    #[test]
+    fn pill_gap_and_borderless_border_edits_do_not_rebuild() {
+        let mut island = ShellConfig::default();
+        Setting::BarStyle("island").apply(&mut island);
+        let mut tweaked = island.clone();
+        Setting::PillGap(14.0).apply(&mut tweaked);
+        Setting::BorderThickness(16.0).apply(&mut tweaked);
+        Setting::BorderRounding(24.0).apply(&mut tweaked);
+        assert!(!island.needs_rebuild(&tweaked));
+    }
+
+    #[test]
+    fn sanitize_and_sliders_reject_extreme_and_nan_values() {
+        let bad = r#"
+[appearance]
+blur_sigma_dp = -10.0
+border_thickness_dp = 999.0
+
+[bar]
+width_dp = 1000000.0
+workspace_max_icons = 99
+
+[interaction]
+hover_close_delay_ms = 9223372036854775807
+"#;
+        let cfg = ShellConfig::parse_str(bad).unwrap();
+        assert_eq!(cfg.appearance.blur_sigma_dp, 0.0);
+        assert!(cfg.appearance.border_thickness_dp <= 40.0);
+        assert!(cfg.bar.width_dp <= 160.0);
+        assert_eq!(cfg.bar.workspace_max_icons, 8);
+        assert!(cfg.interaction.hover_close_delay_ms <= 5000);
+
+        // NaN slider inputs must never inject NaN into ShellConfig.
+        let mut live = ShellConfig::default();
+        for slider in [
+            Slider::FrameOpacity,
+            Slider::CardOpacity,
+            Slider::BlurSigma,
+            Slider::BarWidth,
+            Slider::BorderThickness,
+            Slider::BorderRounding,
+            Slider::PanelRounding,
+            Slider::PillGap,
+            Slider::WorkspaceMaxIcons,
+        ] {
+            slider.at(f32::NAN).apply(&mut live);
+            assert!(slider.fraction(&live).is_finite());
+        }
+        assert!(live.appearance.surface_opacity.is_finite());
+        assert!(live.bar.width_dp.is_finite());
+        assert!(live.bar.pill_gap_dp.is_finite());
+    }
+
+    #[test]
+    fn reset_defaults_persists_all_visual_and_interaction_fields() {
+        let mut modified = ShellConfig::default();
+        Setting::ApplyPreset("oyasumi").apply_fields(&mut modified);
+        Setting::Theme("sakura").apply(&mut modified);
+        Setting::FrameOpacity(0.62).apply(&mut modified);
+        Setting::HoverDashboard(false).apply(&mut modified);
+        Setting::Lyrics(false).apply(&mut modified);
+        let modified_toml = modified.to_pretty_toml();
+
+        let defaults = ShellConfig::default();
+        let out = write_fields(&modified_toml, false, &defaults, reset_defaults_fields()).unwrap();
+        let reloaded = ShellConfig::parse_str(&out).unwrap();
+        assert_eq!(reloaded.bar, defaults.bar);
+        assert_eq!(reloaded.appearance, defaults.appearance);
+        assert_eq!(reloaded.interaction, defaults.interaction);
+        assert_eq!(reloaded.media.lyrics, defaults.media.lyrics);
+    }
+
+    #[test]
+    fn all_five_presets_set_complete_distinct_state_across_all_transitions() {
+        let presets = ["caelestia", "oyasumi", "focus", "minimal", "everything"];
+        let mut expected = Vec::new();
+        for &p in &presets {
+            let mut dirty = ShellConfig::default();
+            dirty.bar.style = "notch".into();
+            dirty.bar.position = "right".into();
+            dirty.bar.width_dp = 70.0;
+            dirty.bar.logo_style = "apps".into();
+            dirty.bar.logo_color = "rose".into();
+            dirty.bar.workspace_style = "pacman".into();
+            dirty.bar.workspace_anim = "snappy".into();
+            dirty.bar.clock_pill = !dirty.bar.clock_pill;
+            dirty.bar.show_date = !dirty.bar.show_date;
+            dirty.bar.show_battery_pct = !dirty.bar.show_battery_pct;
+            dirty.bar.show_signal_bars = !dirty.bar.show_signal_bars;
+            let fields = Setting::ApplyPreset(p).apply_fields(&mut dirty);
+            assert_eq!(fields.len(), 12, "preset {p} should report all 12 fields");
+            expected.push((p, dirty.bar.clone()));
+        }
+
+        // All 5 presets must produce distinct BarConfigs.
+        for i in 0..expected.len() {
+            for j in (i + 1)..expected.len() {
+                assert_ne!(
+                    expected[i].1, expected[j].1,
+                    "presets {} and {} must be distinct",
+                    expected[i].0, expected[j].0
+                );
+            }
+        }
+
+        // Every (a -> b) transition must produce the exact canonical state for b.
+        for &(a, _) in &expected {
+            for &(b, ref want) in &expected {
+                let mut cfg = ShellConfig::default();
+                Setting::ApplyPreset(a).apply_fields(&mut cfg);
+                Setting::ApplyPreset(b).apply_fields(&mut cfg);
+                assert_eq!(&cfg.bar, want, "transition {a} -> {b} did not reach canonical state");
+            }
+        }
+
+        // Focus, Minimal, Everything, and Oyasumi all explicitly anchor to top.
+        for &(p, ref bar) in &expected {
+            let want_pos = if p == "caelestia" { "left" } else { "top" };
+            assert_eq!(bar.position, want_pos, "preset {p} position mismatch");
+        }
     }
 }

@@ -36,10 +36,10 @@ pub fn parse_hotkey(spec: &str) -> Option<(HOT_KEY_MODIFIERS, u32)> {
                 }
             }
             k if k.starts_with('f') => {
-                if let Ok(n) = k[1..].parse::<u32>() {
-                    if (1..=24).contains(&n) {
-                        vk = Some(0x6F + n);
-                    }
+                if let Ok(n) = k[1..].parse::<u32>()
+                    && (1..=24).contains(&n)
+                {
+                    vk = Some(0x6F + n);
                 }
             }
             _ => {}

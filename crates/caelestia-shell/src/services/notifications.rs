@@ -8,26 +8,19 @@ use std::thread;
 
 use windows::ApplicationModel::AppDisplayInfo;
 use windows::Foundation::{Size, TypedEventHandler};
-use windows::Storage::Streams::{DataReader, IRandomAccessStreamWithContentType};
 use windows::UI::Notifications::Management::{
     UserNotificationListener, UserNotificationListenerAccessStatus,
 };
 use windows::UI::Notifications::{NotificationKinds, UserNotificationChangedEventArgs};
-use windows::Win32::Graphics::Imaging::{
-    CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory,
-    WICBitmapDitherTypeNone, WICBitmapInterpolationModeFant, WICBitmapPaletteTypeCustom,
-    WICDecodeMetadataCacheOnLoad,
-};
-use windows::Win32::System::Com::{
-    CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
-};
+use windows::Win32::Graphics::Imaging::IWICImagingFactory;
+use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
 use windows::Win32::Foundation::SIZE;
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, DeleteDC, DeleteObject, GetDIBits, GetObjectW, BITMAP, BITMAPINFO,
     BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP,
 };
 use windows::Win32::UI::Shell::{
-    IShellItemImageFactory, SHCreateItemFromParsingName, SHCreateMemStream, SIIGBF_ICONONLY,
+    IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF_ICONONLY,
 };
 use windows::core::HSTRING;
 
@@ -94,6 +87,7 @@ fn notif_thread(sender: EventSender, tx: Sender<NotifCommand>, rx: Receiver<Noti
 
     let mut seen_ids: HashSet<u32> = HashSet::new();
     let mut logo_cache = LogoCache::new(LOGO_CACHE_LIMIT);
+    let mut wic_cache: Option<IWICImagingFactory> = None;
     let mut initial_loaded = false;
     let _ = tx.send(NotifCommand::Refresh);
 
@@ -104,19 +98,17 @@ fn notif_thread(sender: EventSender, tx: Sender<NotifCommand>, rx: Receiver<Noti
                 let _ = tx.send(NotifCommand::Refresh);
             }
             NotifCommand::ClearAll => {
-                if let Ok(op) = listener.GetNotificationsAsync(NotificationKinds::Toast) {
-                    if let Ok(list) = op.get() {
-                        for n in list {
-                            if let Ok(id) = n.Id() {
-                                let _ = listener.RemoveNotification(id);
-                            }
+                if let Ok(list) = listener.GetNotificationsAsync(NotificationKinds::Toast).and_then(|op| op.get()) {
+                    for n in list {
+                        if let Ok(id) = n.Id() {
+                            let _ = listener.RemoveNotification(id);
                         }
                     }
                 }
                 let _ = tx.send(NotifCommand::Refresh);
             }
             NotifCommand::Refresh => {
-                let Ok(items) = read_notification_items(&listener, &mut logo_cache) else {
+                let Ok(items) = read_notification_items(&listener, &mut logo_cache, &mut wic_cache) else {
                     continue;
                 };
 
@@ -144,8 +136,10 @@ fn notif_thread(sender: EventSender, tx: Sender<NotifCommand>, rx: Receiver<Noti
 fn read_notification_items(
     listener: &UserNotificationListener,
     logo_cache: &mut LogoCache,
+    wic_cache: &mut Option<IWICImagingFactory>,
 ) -> windows::core::Result<Vec<NotificationItem>> {
     let list = listener.GetNotificationsAsync(NotificationKinds::Toast)?.get()?;
+    let toast_binding = HSTRING::from("ToastGeneric");
     let mut items: Vec<(i64, NotificationItem)> = Vec::new();
     for n in list {
         let Ok(id) = n.Id() else { continue };
@@ -160,25 +154,26 @@ fn read_notification_items(
         let icon = app_info.as_ref().and_then(|ai| {
             let aumid = ai.AppUserModelId().ok().map(|h| h.to_string()).unwrap_or_default();
             logo_cache.get_or_load(&aumid, || {
-                display_info.as_ref().and_then(load_app_logo).or_else(|| shell_logo(&aumid))
+                display_info
+                    .as_ref()
+                    .and_then(|di| load_app_logo(di, wic_cache))
+                    .or_else(|| shell_logo(&aumid))
             })
         });
         let creation = n.CreationTime().map(|t| t.UniversalTime).unwrap_or(0);
 
         let mut texts: Vec<String> = Vec::new();
-        if let Ok(notif) = n.Notification() {
-            if let Ok(vis) = notif.Visual() {
-                if let Ok(binding) = vis.GetBinding(&HSTRING::from("ToastGeneric")) {
-                    if let Ok(els) = binding.GetTextElements() {
-                        for el in els {
-                            if let Ok(t) = el.Text() {
-                                let s = t.to_string();
-                                if !s.is_empty() {
-                                    texts.push(s);
-                                }
-                            }
-                        }
-                    }
+        if let Ok(els) = n
+            .Notification()
+            .and_then(|notif| notif.Visual())
+            .and_then(|vis| vis.GetBinding(&toast_binding))
+            .and_then(|binding| binding.GetTextElements())
+        {
+            for el in els {
+                if let Ok(t) = el.Text().map(|h| h.to_string())
+                    && !t.is_empty()
+                {
+                    texts.push(t);
                 }
             }
         }
@@ -204,7 +199,7 @@ fn read_notification_items(
     }
 
     // Newest first
-    items.sort_by(|a, b| b.0.cmp(&a.0));
+    items.sort_by_key(|(t, _)| std::cmp::Reverse(*t));
     Ok(items.into_iter().map(|(_, i)| i).collect())
 }
 
@@ -241,13 +236,16 @@ impl LogoCache {
     }
 }
 
-fn load_app_logo(display_info: &AppDisplayInfo) -> Option<SharedBitmap> {
+fn load_app_logo(
+    display_info: &AppDisplayInfo,
+    wic_cache: &mut Option<IWICImagingFactory>,
+) -> Option<SharedBitmap> {
     let logo_ref = display_info
         .GetLogo(Size { Width: LOGO_TARGET_PX as f32, Height: LOGO_TARGET_PX as f32 })
         .ok()?;
     let stream = logo_ref.OpenReadAsync().ok()?.get().ok()?;
-    let bytes = read_stream_bytes(&stream)?;
-    decode_logo_bytes(&bytes)
+    let bytes = super::media::read_winrt_stream_bytes(&stream, MAX_LOGO_BYTES)?;
+    decode_logo_bytes(&bytes, wic_cache)
 }
 
 /// Most desktop apps give no logo, but their Start menu entry has an icon.
@@ -299,94 +297,20 @@ unsafe fn bitmap_bgra(bitmap: HBITMAP) -> Option<SharedBitmap> {
         return None;
     }
     // Bitmaps without an alpha channel would otherwise be invisible.
-    if pixels.chunks_exact(4).all(|px| px[3] == 0) {
-        for px in pixels.chunks_exact_mut(4) {
+    if pixels.as_chunks::<4>().0.iter().all(|px| px[3] == 0) {
+        for px in pixels.as_chunks_mut::<4>().0 {
             px[3] = 255;
         }
     }
     Some(SharedBitmap::new((w as u32, h as u32, pixels)))
 }
 
-fn read_stream_bytes(stream: &IRandomAccessStreamWithContentType) -> Option<Vec<u8>> {
-    let size = stream.Size().ok()?;
-    if size == 0 || size > MAX_LOGO_BYTES {
-        return None;
-    }
-    let total = size as usize;
-    let reader = DataReader::CreateDataReader(stream).ok()?;
-    let mut bytes = Vec::with_capacity(total);
-    while bytes.len() < total {
-        let remaining = (total - bytes.len()) as u32;
-        let loaded = reader.LoadAsync(remaining).ok()?.get().ok()? as usize;
-        if loaded == 0 {
-            break;
-        }
-        let start = bytes.len();
-        bytes.resize(start + loaded, 0);
-        reader.ReadBytes(&mut bytes[start..]).ok()?;
-    }
-    if bytes.is_empty() {
-        return None;
-    }
-    Some(bytes)
-}
-
-fn fit_logo_size(w: u32, h: u32, max_px: u32) -> Option<(u32, u32)> {
-    if w == 0 || h == 0 || max_px == 0 {
-        return None;
-    }
-    if w <= max_px && h <= max_px {
-        return Some((w, h));
-    }
-    if w >= h {
-        let scaled_h =
-            ((u64::from(h) * u64::from(max_px) + u64::from(w) / 2) / u64::from(w)).max(1) as u32;
-        Some((max_px, scaled_h))
-    } else {
-        let scaled_w =
-            ((u64::from(w) * u64::from(max_px) + u64::from(h) / 2) / u64::from(h)).max(1) as u32;
-        Some((scaled_w, max_px))
-    }
-}
-
-fn decode_logo_bytes(bytes: &[u8]) -> Option<SharedBitmap> {
-    if bytes.is_empty() {
-        return None;
-    }
-    unsafe {
-        let mem = SHCreateMemStream(Some(bytes))?;
-        let wic: IWICImagingFactory =
-            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
-        let dec = wic
-            .CreateDecoderFromStream(&mem, std::ptr::null(), WICDecodeMetadataCacheOnLoad)
-            .ok()?;
-        let frame = dec.GetFrame(0).ok()?;
-        let (mut orig_w, mut orig_h) = (0u32, 0u32);
-        frame.GetSize(&mut orig_w, &mut orig_h).ok()?;
-        let (dst_w, dst_h) = fit_logo_size(orig_w, orig_h, LOGO_TARGET_PX)?;
-
-        let conv = wic.CreateFormatConverter().ok()?;
-        conv.Initialize(
-            &frame,
-            &GUID_WICPixelFormat32bppPBGRA,
-            WICBitmapDitherTypeNone,
-            None,
-            0.0,
-            WICBitmapPaletteTypeCustom,
-        )
-        .ok()?;
-
-        let stride = dst_w.checked_mul(4)?;
-        let mut bgra = vec![0u8; stride.checked_mul(dst_h)? as usize];
-        if dst_w != orig_w || dst_h != orig_h {
-            let scaler = wic.CreateBitmapScaler().ok()?;
-            scaler.Initialize(&conv, dst_w, dst_h, WICBitmapInterpolationModeFant).ok()?;
-            scaler.CopyPixels(std::ptr::null(), stride, &mut bgra).ok()?;
-        } else {
-            conv.CopyPixels(std::ptr::null(), stride, &mut bgra).ok()?;
-        }
-        Some(SharedBitmap::new((dst_w, dst_h, bgra)))
-    }
+fn decode_logo_bytes(
+    bytes: &[u8],
+    wic_cache: &mut Option<IWICImagingFactory>,
+) -> Option<SharedBitmap> {
+    super::media::decode_image_with_wic(wic_cache, bytes, (LOGO_TARGET_PX, LOGO_TARGET_PX), true)
+        .map(SharedBitmap::new)
 }
 
 fn format_filetime_hm(universal_time_100ns: i64) -> String {
@@ -481,12 +405,13 @@ mod tests {
 
     #[test]
     fn fit_logo_size_caps_dimensions_and_preserves_aspect() {
-        assert_eq!(fit_logo_size(0, 64, 64), None);
-        assert_eq!(fit_logo_size(44, 44, 64), Some((44, 44)));
-        assert_eq!(fit_logo_size(64, 64, 64), Some((64, 64)));
-        assert_eq!(fit_logo_size(150, 150, 64), Some((64, 64)));
-        assert_eq!(fit_logo_size(128, 64, 64), Some((64, 32)));
-        assert_eq!(fit_logo_size(64, 128, 64), Some((32, 64)));
+        let fit = super::super::media::fit_logo_size;
+        assert_eq!(fit(0, 64, 64), None);
+        assert_eq!(fit(44, 44, 64), Some((44, 44)));
+        assert_eq!(fit(64, 64, 64), Some((64, 64)));
+        assert_eq!(fit(150, 150, 64), Some((64, 64)));
+        assert_eq!(fit(128, 64, 64), Some((64, 32)));
+        assert_eq!(fit(64, 128, 64), Some((32, 64)));
     }
 
     fn make_rgba32_bmp(width: u32, height: u32, bgra_pixel: [u8; 4]) -> Vec<u8> {
@@ -528,12 +453,13 @@ mod tests {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         }
-        assert!(decode_logo_bytes(&[]).is_none());
-        assert!(decode_logo_bytes(b"not an image").is_none());
+        let mut wic = None;
+        assert!(decode_logo_bytes(&[], &mut wic).is_none());
+        assert!(decode_logo_bytes(b"not an image", &mut wic).is_none());
 
         // Straight BGRA (B=200, G=100, R=50, A=128) -> premultiplied ~(100, 50, 25, 128).
         let bmp = make_rgba32_bmp(128, 64, [200, 100, 50, 128]);
-        let decoded = decode_logo_bytes(&bmp).expect("valid bmp should decode");
+        let decoded = decode_logo_bytes(&bmp, &mut wic).expect("valid bmp should decode");
         assert_eq!((decoded.0, decoded.1), (64, 32));
         assert_eq!(decoded.2.len(), 64 * 32 * 4);
         let px = &decoded.2[0..4];
@@ -578,7 +504,7 @@ mod tests {
         }
 
         let mut cache = LogoCache::new(LOGO_CACHE_LIMIT);
-        match read_notification_items(&listener, &mut cache) {
+        match read_notification_items(&listener, &mut cache, &mut None) {
             Ok(items) => {
                 let with_icon = items.iter().filter(|it| it.icon.is_some()).count();
                 println!(

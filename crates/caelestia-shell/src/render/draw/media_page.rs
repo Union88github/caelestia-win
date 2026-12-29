@@ -7,6 +7,7 @@ use windows::Win32::Graphics::DirectWrite::{
 
 const INSTRUMENTAL_MARK: &str = "♪  •  •  •";
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn draw(
     dc: &ID2D1DeviceContext,
     fonts: &FontEngine,
@@ -95,190 +96,82 @@ fn draw_controls(
     let elapsed = snap.media.timeline.as_ref().map_or(0.0, media_timeline_elapsed);
     let has_switcher = snap.media.sessions.len() > 1;
 
-    let (prog_y, trans_y, vol_y) = match lyrics {
-        Some(l) if l.synced => {
-            if has_switcher {
-                let sw_r = RectF::new(rx, card_r.y + dp(10.0), rw, dp(24.0));
-                draw_player_switcher(dc, fonts, pal, sw_r, scale, &snap.media.sessions, hovered_panel_idx, out_hits)?;
-                draw_text(
-                    dc, fonts, m_title, FAMILY_SANS, dp(20.0),
-                    FontEngine::weight_semibold(), DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_FAR,
-                    RectF::new(rx, card_r.y + dp(38.0), rw, dp(44.0)), pal.on_surface, true,
-                )?;
-                draw_text(
-                    dc, fonts, m_artist, FAMILY_SANS, dp(14.0),
-                    FontEngine::weight_normal(), DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
-                    RectF::new(rx, card_r.y + dp(85.0), rw, dp(20.0)), pal.primary, false,
-                )?;
-
-                let mid_top = card_r.y + dp(108.0);
-                let vol_y = card_r.bottom() - dp(74.0);
-                let mid_h = (vol_y - mid_top - dp(4.0)).max(dp(180.0));
-                let pill_r = RectF::new(rx + dp(8.0), mid_top + mid_h * 0.02, rw - dp(16.0), dp(58.0));
-                draw_synced_preview(dc, fonts, pal, pill_r, scale, l, elapsed, hovered_panel_idx, out_hits)?;
-
-                (mid_top + mid_h * 0.38, mid_top + mid_h * 0.77, vol_y)
-            } else {
-                draw_text(
-                    dc, fonts, m_title, FAMILY_SANS, dp(22.0),
-                    FontEngine::weight_semibold(), DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_FAR,
-                    RectF::new(rx, card_r.y + dp(12.0), rw, dp(56.0)), pal.on_surface, true,
-                )?;
-                draw_text(
-                    dc, fonts, m_artist, FAMILY_SANS, dp(14.5),
-                    FontEngine::weight_normal(), DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
-                    RectF::new(rx, card_r.y + dp(72.0), rw, dp(21.0)), pal.primary, false,
-                )?;
-
-                let mid_top = card_r.y + dp(96.0);
-                let vol_y = card_r.bottom() - dp(74.0);
-                let mid_h = (vol_y - mid_top - dp(4.0)).max(dp(180.0));
-                let pill_r = RectF::new(rx + dp(8.0), mid_top + mid_h * 0.03, rw - dp(16.0), dp(60.0));
-                draw_synced_preview(dc, fonts, pal, pill_r, scale, l, elapsed, hovered_panel_idx, out_hits)?;
-
-                (mid_top + mid_h * 0.38, mid_top + mid_h * 0.77, vol_y)
-            }
+    let (title_y, title_h, title_sz, artist_y, artist_h, artist_sz, prog_y, trans_y, vol_y) = match (lyrics, has_switcher) {
+        (Some(l), true) if l.synced => {
+            let (mid_top, vol_y) = (card_r.y + dp(108.0), card_r.bottom() - dp(74.0));
+            let mid_h = (vol_y - mid_top - dp(4.0)).max(dp(180.0));
+            draw_player_switcher(dc, fonts, pal, RectF::new(rx, card_r.y + dp(10.0), rw, dp(24.0)), scale, &snap.media.sessions, hovered_panel_idx, out_hits)?;
+            (card_r.y + dp(38.0), dp(44.0), dp(20.0), card_r.y + dp(85.0), dp(20.0), dp(14.0), mid_top + mid_h * 0.38, mid_top + mid_h * 0.77, vol_y)
         }
-        Some(_) => {
-            if has_switcher {
-                let sw_r = RectF::new(rx, card_r.y + dp(12.0), rw, dp(26.0));
-                draw_player_switcher(dc, fonts, pal, sw_r, scale, &snap.media.sessions, hovered_panel_idx, out_hits)?;
-                draw_text(
-                    dc, fonts, m_title, FAMILY_SANS, dp(22.0),
-                    FontEngine::weight_semibold(), DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_FAR,
-                    RectF::new(rx, card_r.y + dp(44.0), rw, dp(52.0)), pal.on_surface, true,
-                )?;
-                draw_text(
-                    dc, fonts, m_artist, FAMILY_SANS, dp(14.5),
-                    FontEngine::weight_normal(), DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
-                    RectF::new(rx, card_r.y + dp(100.0), rw, dp(21.0)), pal.primary, false,
-                )?;
-                let chip_w = dp(86.0);
-                let chip_h = dp(28.0);
-                let chip_r = RectF::new(rx + (rw - chip_w) * 0.5, card_r.y + dp(126.0), chip_w, chip_h);
-                draw_lyrics_chip(dc, fonts, pal, chip_r, scale, hovered_panel_idx, out_hits)?;
-
-                (card_r.y + inner_h * 0.44, card_r.y + inner_h * 0.665, card_r.bottom() - dp(76.0))
-            } else {
-                let anchor = card_r.y + inner_h * 0.20;
-                draw_text(
-                    dc, fonts, m_title, FAMILY_SANS, dp(23.0),
-                    FontEngine::weight_semibold(), DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_FAR,
-                    RectF::new(rx, anchor - dp(58.0), rw, dp(58.0)), pal.on_surface, true,
-                )?;
-                draw_text(
-                    dc, fonts, m_artist, FAMILY_SANS, dp(14.5),
-                    FontEngine::weight_normal(), DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
-                    RectF::new(rx, anchor + dp(5.0), rw, dp(22.0)), pal.primary, false,
-                )?;
-                let chip_w = dp(86.0);
-                let chip_h = dp(28.0);
-                let chip_r = RectF::new(rx + (rw - chip_w) * 0.5, anchor + dp(33.0), chip_w, chip_h);
-                draw_lyrics_chip(dc, fonts, pal, chip_r, scale, hovered_panel_idx, out_hits)?;
-
-                (card_r.y + inner_h * 0.435, card_r.y + inner_h * 0.66, card_r.bottom() - dp(76.0))
-            }
+        (Some(l), false) if l.synced => {
+            let (mid_top, vol_y) = (card_r.y + dp(96.0), card_r.bottom() - dp(74.0));
+            let mid_h = (vol_y - mid_top - dp(4.0)).max(dp(180.0));
+            (card_r.y + dp(12.0), dp(56.0), dp(22.0), card_r.y + dp(72.0), dp(21.0), dp(14.5), mid_top + mid_h * 0.38, mid_top + mid_h * 0.77, vol_y)
         }
-        None => {
-            if has_switcher {
-                let sw_r = RectF::new(rx, card_r.y + dp(14.0), rw, dp(26.0));
-                draw_player_switcher(dc, fonts, pal, sw_r, scale, &snap.media.sessions, hovered_panel_idx, out_hits)?;
-                draw_text(
-                    dc, fonts, m_title, FAMILY_SANS, dp(23.0),
-                    FontEngine::weight_semibold(), DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_FAR,
-                    RectF::new(rx, card_r.y + inner_h * 0.255 - dp(58.0), rw, dp(58.0)), pal.on_surface, true,
-                )?;
-                draw_text(
-                    dc, fonts, m_artist, FAMILY_SANS, dp(15.0),
-                    FontEngine::weight_normal(), DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
-                    RectF::new(rx, card_r.y + inner_h * 0.255 + dp(5.0), rw, dp(22.0)), pal.primary, false,
-                )?;
-
-                (card_r.y + inner_h * 0.43, card_r.y + inner_h * 0.65, card_r.bottom() - dp(78.0))
-            } else {
-                draw_text(
-                    dc, fonts, m_title, FAMILY_SANS, dp(24.0),
-                    FontEngine::weight_semibold(), DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_FAR,
-                    RectF::new(rx, card_r.y + inner_h * 0.23 - dp(62.0), rw, dp(62.0)), pal.on_surface, true,
-                )?;
-                draw_text(
-                    dc, fonts, m_artist, FAMILY_SANS, dp(15.0),
-                    FontEngine::weight_normal(), DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
-                    RectF::new(rx, card_r.y + inner_h * 0.23 + dp(6.0), rw, dp(24.0)), pal.primary, false,
-                )?;
-
-                (card_r.y + inner_h * 0.415, card_r.y + inner_h * 0.645, card_r.bottom() - dp(78.0))
-            }
+        (Some(_), true) => {
+            draw_player_switcher(dc, fonts, pal, RectF::new(rx, card_r.y + dp(12.0), rw, dp(26.0)), scale, &snap.media.sessions, hovered_panel_idx, out_hits)?;
+            (card_r.y + dp(44.0), dp(52.0), dp(22.0), card_r.y + dp(100.0), dp(21.0), dp(14.5), card_r.y + inner_h * 0.44, card_r.y + inner_h * 0.665, card_r.bottom() - dp(76.0))
+        }
+        (Some(_), false) => {
+            let a = card_r.y + inner_h * 0.20;
+            (a - dp(58.0), dp(58.0), dp(23.0), a + dp(5.0), dp(22.0), dp(14.5), card_r.y + inner_h * 0.435, card_r.y + inner_h * 0.66, card_r.bottom() - dp(76.0))
+        }
+        (None, true) => {
+            draw_player_switcher(dc, fonts, pal, RectF::new(rx, card_r.y + dp(14.0), rw, dp(26.0)), scale, &snap.media.sessions, hovered_panel_idx, out_hits)?;
+            let a = card_r.y + inner_h * 0.255;
+            (a - dp(58.0), dp(58.0), dp(23.0), a + dp(5.0), dp(22.0), dp(15.0), card_r.y + inner_h * 0.43, card_r.y + inner_h * 0.65, card_r.bottom() - dp(78.0))
+        }
+        (None, false) => {
+            let a = card_r.y + inner_h * 0.23;
+            (a - dp(62.0), dp(62.0), dp(24.0), a + dp(6.0), dp(24.0), dp(15.0), card_r.y + inner_h * 0.415, card_r.y + inner_h * 0.645, card_r.bottom() - dp(78.0))
         }
     };
+    for (txt, sz, weight, v_align, rect, col) in [
+        (m_title, title_sz, FontEngine::weight_semibold(), DWRITE_PARAGRAPH_ALIGNMENT_FAR, RectF::new(rx, title_y, rw, title_h), pal.on_surface),
+        (m_artist, artist_sz, FontEngine::weight_normal(), DWRITE_PARAGRAPH_ALIGNMENT_NEAR, RectF::new(rx, artist_y, rw, artist_h), pal.primary),
+    ] {
+        draw_text(dc, fonts, txt, FAMILY_SANS, sz, weight, DWRITE_TEXT_ALIGNMENT_CENTER, v_align, rect, col, true)?;
+    }
+    if let Some(l) = lyrics {
+        if l.synced {
+            let mid_top = card_r.y + dp(if has_switcher { 108.0 } else { 96.0 });
+            let mid_h = (vol_y - mid_top - dp(4.0)).max(dp(180.0));
+            let pill_r = RectF::new(rx + dp(8.0), mid_top + mid_h * if has_switcher { 0.02 } else { 0.03 }, rw - dp(16.0), dp(if has_switcher { 58.0 } else { 60.0 }));
+            draw_synced_preview(dc, fonts, pal, pill_r, scale, l, elapsed, hovered_panel_idx, out_hits)?;
+        } else {
+            let chip_w = dp(86.0);
+            let chip_y = if has_switcher { card_r.y + dp(126.0) } else { card_r.y + inner_h * 0.20 + dp(33.0) };
+            draw_lyrics_chip(dc, fonts, pal, RectF::new(rx + (rw - chip_w) * 0.5, chip_y, chip_w, dp(28.0)), scale, hovered_panel_idx, out_hits)?;
+        }
+    }
 
-    playback::transport(
-        dc,
-        cache,
-        pal,
-        playback,
-        Vector2::new(rx + rw * 0.5, trans_y),
-        scale,
-        false,
-        hovered_panel_idx,
-        out_hits,
-    )?;
+    playback::transport(dc, cache, pal, playback, Vector2::new(rx + rw * 0.5, trans_y), scale, false, hovered_panel_idx, out_hits)?;
 
     if let Some(timeline) = &snap.media.timeline {
         let ratio = media_progress_frac(elapsed, timeline.duration);
         let track = RectF::new(rx + dp(24.0), prog_y, rw - dp(48.0), dp(6.0));
-        let rail = brush(dc, pal.surface_container_highest)?;
-        let ink = brush(dc, pal.primary)?;
+        let (rail, ink) = (brush(dc, pal.surface_container_highest)?, brush(dc, pal.primary)?);
         let fill = RectF::new(track.x, prog_y, track.w * ratio, track.h);
         let seekable = snap.media.can_seek && timeline.duration > 0.0;
         let thumb = if seekable && hovered_panel_idx == Some(out_hits.len()) { dp(8.5) } else { dp(6.0) };
         unsafe {
             dc.FillRoundedRectangle(&rrect(track, dp(3.0)), &rail);
             dc.FillRoundedRectangle(&rrect(fill, dp(3.0)), &ink);
-            dc.FillEllipse(
-                &D2D1_ELLIPSE {
-                    point: Vector2::new(fill.right(), prog_y + dp(3.0)),
-                    radiusX: thumb,
-                    radiusY: thumb,
-                },
-                &ink,
-            );
+            dc.FillEllipse(&D2D1_ELLIPSE { point: Vector2::new(fill.right(), prog_y + dp(3.0)), radiusX: thumb, radiusY: thumb }, &ink);
         }
         if seekable {
-            out_hits.push(PanelHitRegion {
-                rect: RectF::new(track.x, prog_y - dp(12.0), track.w, dp(30.0)),
-                action: PanelClickAction::MediaSeek,
-            });
+            out_hits.push(PanelHitRegion { rect: RectF::new(track.x, prog_y - dp(12.0), track.w, dp(30.0)), action: PanelClickAction::MediaSeek });
         }
-        for (x, secs) in [(track.x, elapsed), (track.right() - dp(64.0), timeline.duration)] {
+        for (x, secs, align) in [(track.x, elapsed, DWRITE_TEXT_ALIGNMENT_LEADING), (track.right() - dp(64.0), timeline.duration, DWRITE_TEXT_ALIGNMENT_TRAILING)] {
             let t = secs as u64;
-            draw_text(
-                dc, fonts, &format!("{}:{:02}", t / 60, t % 60), FAMILY_RUBIK, dp(13.0),
-                FontEngine::weight_medium(),
-                if x == track.x { DWRITE_TEXT_ALIGNMENT_LEADING } else { DWRITE_TEXT_ALIGNMENT_TRAILING },
-                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-                RectF::new(x, prog_y + dp(14.0), dp(64.0), dp(20.0)),
-                pal.secondary, false,
-            )?;
+            let label = stack_fmt!(8, "{}:{:02}", t / 60, t % 60);
+            draw_text(dc, fonts, label.as_str(), FAMILY_RUBIK, dp(13.0), FontEngine::weight_medium(), align, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, RectF::new(x, prog_y + dp(14.0), dp(64.0), dp(20.0)), pal.secondary, false)?;
         }
     } else if snap.media.active && !snap.media.album.is_empty() && lyrics.is_none() {
-        draw_text(
-            dc, fonts, &snap.media.album, FAMILY_SANS, dp(14.0), FontEngine::weight_medium(),
-            DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-            RectF::new(rx, card_r.y + inner_h * 0.39, rw, dp(28.0)), pal.secondary, false,
-        )?;
+        draw_text(dc, fonts, &snap.media.album, FAMILY_SANS, dp(14.0), FontEngine::weight_medium(), DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, RectF::new(rx, card_r.y + inner_h * 0.39, rw, dp(28.0)), pal.secondary, false)?;
     }
 
-    let vol_r = RectF::new(rx, vol_y, rw, dp(60.0));
-    panels::media_slider(
-        dc,
-        fonts,
-        snap,
-        vol_r,
-        scale,
-        Hover { index: hovered_panel_idx, strength: 1.0 },
-        out_hits,
-    )
+    panels::media_slider(dc, fonts, snap, RectF::new(rx, vol_y, rw, dp(60.0)), scale, Hover { index: hovered_panel_idx, strength: 1.0 }, out_hits)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -298,94 +191,35 @@ fn draw_player_switcher(
         let gap = dp(6.0);
         let usable = (row_r.w - dp(12.0)).max(dp(120.0));
         let max_chip_w = ((usable - gap * (sessions.len() - 1) as f32) / sessions.len() as f32).max(dp(56.0));
-        let fmt = fonts.create_format(
-            FAMILY_SANS,
-            dp(12.0),
-            FontEngine::weight_semibold(),
-            DWRITE_TEXT_ALIGNMENT_LEADING,
-            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-            false,
-        )?;
-        let mut widths = Vec::with_capacity(sessions.len());
-        for s in sessions {
+        let fmt = fonts.create_format(FAMILY_SANS, dp(12.0), FontEngine::weight_semibold(), DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false)?;
+        let mut widths = [0.0f32; 3];
+        for (i, s) in sessions.iter().enumerate() {
             let layout = fonts.layout(&fmt, &s.name, max_chip_w, row_r.h)?;
-            let mut metrics = Default::default();
-            unsafe { layout.GetMetrics(&mut metrics)? };
-            let dot_extra = if s.playing { dp(11.0) } else { 0.0 };
-            let w = (metrics.width + dp(24.0) + dot_extra).clamp(dp(64.0).min(max_chip_w), max_chip_w);
-            widths.push(w);
+            let mut m = Default::default();
+            unsafe { layout.GetMetrics(&mut m)? };
+            widths[i] = (m.width + dp(24.0) + if s.playing { dp(11.0) } else { 0.0 }).clamp(dp(64.0).min(max_chip_w), max_chip_w);
         }
-        let total_w = widths.iter().sum::<f32>() + gap * (sessions.len() - 1) as f32;
+        let total_w = widths[..sessions.len()].iter().sum::<f32>() + gap * (sessions.len() - 1) as f32;
         let mut x = row_r.x + (row_r.w - total_w) * 0.5;
-        for (s, cw) in sessions.iter().zip(widths) {
+        for (s, &cw) in sessions.iter().zip(&widths[..sessions.len()]) {
             let chip_r = RectF::new(x, row_r.y, cw, row_r.h);
             let hovered = hovered_panel_idx == Some(out_hits.len());
             let fill = if s.selected { pal.primary_container } else { pal.surface_container_high.with_alpha(0.82) };
-            let rim_col = if s.selected {
-                pal.primary.with_alpha(0.55)
-            } else {
-                pal.outline_variant.with_alpha(if hovered { 0.55 } else { 0.30 })
-            };
-            let bg = brush(dc, fill)?;
-            let rim = brush(dc, rim_col)?;
-            let rr = rrect(chip_r, rad);
-            unsafe {
-                dc.FillRoundedRectangle(&rr, &bg);
-                if hovered {
-                    let wash = brush(dc, pal.primary.with_alpha(if s.selected { 0.08 } else { 0.14 }))?;
-                    dc.FillRoundedRectangle(&rr, &wash);
-                }
-                dc.DrawRoundedRectangle(&rr, &rim, dp(1.0).max(1.0), None);
+            let rim = if s.selected { pal.primary.with_alpha(0.55) } else { pal.outline_variant.with_alpha(if hovered { 0.55 } else { 0.30 }) };
+            panels::fill_and_stroke_rounded(dc, chip_r, rad, fill, Some(rim), dp(1.0).max(1.0))?;
+            if hovered {
+                unsafe { dc.FillRoundedRectangle(&rrect(chip_r, rad), &brush(dc, pal.primary.with_alpha(if s.selected { 0.08 } else { 0.14 }))?) };
             }
-            let text_col = if s.selected {
-                pal.on_primary_container
-            } else if hovered {
-                pal.primary
-            } else {
-                pal.on_surface_variant
-            };
+            let text_col = if s.selected { pal.on_primary_container } else if hovered { pal.primary } else { pal.on_surface_variant };
             let weight = if s.selected { FontEngine::weight_semibold() } else { FontEngine::weight_medium() };
-            if s.playing {
-                let dot_col = if s.selected { pal.on_primary_container } else { pal.primary };
-                let dot = brush(dc, dot_col)?;
-                unsafe {
-                    dc.FillEllipse(
-                        &D2D1_ELLIPSE {
-                            point: Vector2::new(chip_r.x + dp(11.5), chip_r.y + chip_r.h * 0.5),
-                            radiusX: dp(2.75),
-                            radiusY: dp(2.75),
-                        },
-                        &dot,
-                    );
-                }
-                draw_text(
-                    dc,
-                    fonts,
-                    &s.name,
-                    FAMILY_SANS,
-                    dp(12.0),
-                    weight,
-                    DWRITE_TEXT_ALIGNMENT_CENTER,
-                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-                    RectF::new(chip_r.x + dp(18.0), chip_r.y, (chip_r.w - dp(25.0)).max(dp(16.0)), chip_r.h),
-                    text_col,
-                    false,
-                )?;
+            let (tx, tw) = if s.playing {
+                let dot = brush(dc, if s.selected { pal.on_primary_container } else { pal.primary })?;
+                unsafe { dc.FillEllipse(&D2D1_ELLIPSE { point: Vector2::new(chip_r.x + dp(11.5), chip_r.y + chip_r.h * 0.5), radiusX: dp(2.75), radiusY: dp(2.75) }, &dot) };
+                (chip_r.x + dp(18.0), (chip_r.w - dp(25.0)).max(dp(16.0)))
             } else {
-                draw_text(
-                    dc,
-                    fonts,
-                    &s.name,
-                    FAMILY_SANS,
-                    dp(12.0),
-                    weight,
-                    DWRITE_TEXT_ALIGNMENT_CENTER,
-                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-                    RectF::new(chip_r.x + dp(8.0), chip_r.y, (chip_r.w - dp(16.0)).max(dp(16.0)), chip_r.h),
-                    text_col,
-                    false,
-                )?;
-            }
+                (chip_r.x + dp(8.0), (chip_r.w - dp(16.0)).max(dp(16.0)))
+            };
+            draw_text(dc, fonts, &s.name, FAMILY_SANS, dp(12.0), weight, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, RectF::new(tx, chip_r.y, tw, chip_r.h), text_col, false)?;
             out_hits.push(PanelHitRegion {
                 rect: chip_r,
                 action: PanelClickAction::MediaSelectSession {
@@ -401,13 +235,14 @@ fn draw_player_switcher(
     // 4+ sessions: compact pill with previous / next cycle arrows.
     let pill_w = dp(224.0).min((row_r.w - dp(12.0)).max(dp(140.0)));
     let pill_r = RectF::new(row_r.x + (row_r.w - pill_w) * 0.5, row_r.y, pill_w, row_r.h);
-    let bg = brush(dc, pal.surface_container_high.with_alpha(0.84))?;
-    let rim = brush(dc, pal.outline_variant.with_alpha(0.32))?;
-    let rr = rrect(pill_r, rad);
-    unsafe {
-        dc.FillRoundedRectangle(&rr, &bg);
-        dc.DrawRoundedRectangle(&rr, &rim, dp(1.0).max(1.0), None);
-    }
+    panels::fill_and_stroke_rounded(
+        dc,
+        pill_r,
+        rad,
+        pal.surface_container_high.with_alpha(0.84),
+        Some(pal.outline_variant.with_alpha(0.32)),
+        dp(1.0).max(1.0),
+    )?;
 
     let arrow_w = dp(28.0);
     let prev_r = RectF::new(pill_r.x, pill_r.y, arrow_w, pill_r.h);
@@ -473,17 +308,20 @@ fn draw_synced_preview(
 ) -> Result<()> {
     let dp = |v: f32| v * scale;
     let hovered = hovered_panel_idx == Some(out_hits.len());
-    let bg = brush(dc, pal.surface_container_high.with_alpha(0.62))?;
-    let rim = brush(dc, pal.outline_variant.with_alpha(if hovered { 0.45 } else { 0.24 }))?;
+    panels::fill_and_stroke_rounded(
+        dc,
+        pill_r,
+        dp(16.0),
+        pal.surface_container_high.with_alpha(0.62),
+        Some(pal.outline_variant.with_alpha(if hovered { 0.45 } else { 0.24 })),
+        dp(1.0).max(1.0),
+    )?;
     let accent = brush(dc, pal.primary)?;
-    let rr = rrect(pill_r, dp(16.0));
     unsafe {
-        dc.FillRoundedRectangle(&rr, &bg);
         if hovered {
             let wash = brush(dc, pal.primary.with_alpha(0.11))?;
-            dc.FillRoundedRectangle(&rr, &wash);
+            dc.FillRoundedRectangle(&rrect(pill_r, dp(16.0)), &wash);
         }
-        dc.DrawRoundedRectangle(&rr, &rim, dp(1.0).max(1.0), None);
         let bar = RectF::new(pill_r.x + dp(10.0), pill_r.y + dp(12.0), dp(3.0), pill_r.h - dp(24.0));
         dc.FillRoundedRectangle(&rrect(bar, dp(1.5)), &accent);
     }
@@ -552,16 +390,17 @@ fn draw_lyrics_chip(
 ) -> Result<()> {
     let dp = |v: f32| v * scale;
     let hovered = hovered_panel_idx == Some(out_hits.len());
-    let bg = brush(dc, pal.surface_container_high.with_alpha(0.82))?;
-    let rim = brush(dc, pal.outline_variant.with_alpha(if hovered { 0.55 } else { 0.30 }))?;
-    let rr = rrect(chip_r, chip_r.h * 0.5);
-    unsafe {
-        dc.FillRoundedRectangle(&rr, &bg);
-        if hovered {
-            let wash = brush(dc, pal.primary.with_alpha(0.14))?;
-            dc.FillRoundedRectangle(&rr, &wash);
-        }
-        dc.DrawRoundedRectangle(&rr, &rim, dp(1.0).max(1.0), None);
+    panels::fill_and_stroke_rounded(
+        dc,
+        chip_r,
+        chip_r.h * 0.5,
+        pal.surface_container_high.with_alpha(0.82),
+        Some(pal.outline_variant.with_alpha(if hovered { 0.55 } else { 0.30 })),
+        dp(1.0).max(1.0),
+    )?;
+    if hovered {
+        let wash = brush(dc, pal.primary.with_alpha(0.14))?;
+        unsafe { dc.FillRoundedRectangle(&rrect(chip_r, chip_r.h * 0.5), &wash) };
     }
     draw_text(
         dc, fonts, "lyrics", FAMILY_ICONS, dp(14.5),
@@ -731,6 +570,49 @@ fn clamp_to_viewport(r: RectF, vp: RectF) -> Option<RectF> {
 }
 
 #[allow(clippy::too_many_arguments)]
+fn draw_lyric_row(
+    dc: &ID2D1DeviceContext,
+    pal: &M3DarkPalette,
+    vp: RectF,
+    scale: f32,
+    text_x: f32,
+    row_top: f32,
+    row_h: f32,
+    row_pad_v: f32,
+    alpha: f32,
+    layout: &IDWriteTextLayout,
+    line_time: f64,
+    can_seek: bool,
+    hover_bg: &ID2D1SolidColorBrush,
+    hover_ink: &ID2D1SolidColorBrush,
+    hovered_panel_idx: Option<usize>,
+    out_hits: &mut Vec<PanelHitRegion>,
+) -> Result<()> {
+    let dp = |v: f32| v * scale;
+    let row = RectF::new(vp.x + dp(2.0), row_top, vp.w - dp(4.0), row_h);
+    let hit = can_seek.then(|| clamp_to_viewport(row, vp)).flatten().filter(|h| h.h >= dp(12.0));
+    let hovered = hit.is_some() && hovered_panel_idx == Some(out_hits.len());
+    if hovered {
+        unsafe {
+            dc.FillRoundedRectangle(&rrect(row, dp(10.0)), hover_bg);
+            dc.DrawTextLayout(Vector2::new(text_x, row_top + row_pad_v), layout, hover_ink, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        }
+    } else {
+        let dim = brush(dc, pal.on_surface_variant.with_alpha(alpha))?;
+        unsafe {
+            dc.DrawTextLayout(Vector2::new(text_x, row_top + row_pad_v), layout, &dim, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        }
+    }
+    if let Some(hit_rect) = hit {
+        out_hits.push(PanelHitRegion {
+            rect: hit_rect,
+            action: PanelClickAction::LyricSeek(line_time as f32),
+        });
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn draw_synced_viewport(
     dc: &ID2D1DeviceContext,
     fonts: &FontEngine,
@@ -799,7 +681,6 @@ fn draw_synced_viewport(
                 });
             }
 
-            // Walk upward for past lines (already sung), stopping before a line would clip the top edge.
             let mut cursor_bottom = top - line_gap;
             for i in (0..cur_idx).rev() {
                 if cursor_bottom <= vp.y {
@@ -816,41 +697,18 @@ fn draw_synced_viewport(
                 if row_top < vp.y {
                     break;
                 }
-                let row = RectF::new(vp.x + dp(2.0), row_top, vp.w - dp(4.0), row_h);
-                let hit = can_seek.then(|| clamp_to_viewport(row, vp)).flatten().filter(|h| h.h >= dp(12.0));
-                let hovered = hit.is_some() && hovered_panel_idx == Some(out_hits.len());
-                let dist = cur_idx - i;
-                let base_alpha = match dist {
-                    1 => 0.50,
-                    2 => 0.35,
-                    _ => 0.23,
-                };
-                let row_cy = row_top + row_h * 0.5;
-                let edge_fade = ((row_cy - vp.y) / dp(42.0)).clamp(0.45, 1.0);
-                let line_ink = (!hovered)
-                    .then(|| brush(dc, pal.on_surface_variant.with_alpha(base_alpha * edge_fade)))
-                    .transpose()?;
-                unsafe {
-                    if let Some(dim) = &line_ink {
-                        dc.DrawTextLayout(Vector2::new(text_x, row_top + row_pad_v), &layout, dim, D2D1_DRAW_TEXT_OPTIONS_CLIP);
-                    } else {
-                        dc.FillRoundedRectangle(&rrect(row, dp(10.0)), &hover_bg);
-                        dc.DrawTextLayout(Vector2::new(text_x, row_top + row_pad_v), &layout, &hover_ink, D2D1_DRAW_TEXT_OPTIONS_CLIP);
-                    }
-                }
-                if let Some(hit_rect) = hit {
-                    out_hits.push(PanelHitRegion {
-                        rect: hit_rect,
-                        action: PanelClickAction::LyricSeek(line.time as f32),
-                    });
-                }
+                let base_alpha = match cur_idx - i { 1 => 0.50, 2 => 0.35, _ => 0.23 };
+                let edge_fade = ((row_top + row_h * 0.5 - vp.y) / dp(42.0)).clamp(0.45, 1.0);
+                draw_lyric_row(
+                    dc, pal, vp, scale, text_x, row_top, row_h, row_pad_v,
+                    base_alpha * edge_fade, &layout, line.time, can_seek,
+                    &hover_bg, &hover_ink, hovered_panel_idx, out_hits,
+                )?;
                 cursor_bottom = row_top - line_gap;
             }
-
             (top + box_h, cur_idx + 1)
         }
         None => {
-            // Before the first timestamped line: place a gentle intro cue near the top so upcoming lines fill the sheet.
             let (layout, text_h) = measure_line(fonts, &fmt_active, INSTRUMENTAL_MARK, text_w, max_line_h, dp(22.0))?;
             let box_h = text_h + active_pad_v * 2.0;
             let top = vp.y + dp(6.0);
@@ -866,13 +724,11 @@ fn draw_synced_viewport(
         }
     };
 
-    // Walk downward for upcoming lines, stopping before a line would clip the bottom edge.
     let mut cursor_top = cur_bottom + line_gap;
-    for i in next_start..lyrics.lines.len() {
+    for (i, line) in lyrics.lines.iter().enumerate().skip(next_start) {
         if cursor_top >= vp.bottom() {
             break;
         }
-        let line = &lyrics.lines[i];
         if line.text.is_empty() {
             cursor_top += dp(12.0);
             continue;
@@ -882,36 +738,13 @@ fn draw_synced_viewport(
         if cursor_top + row_h > vp.bottom() {
             break;
         }
-        let row = RectF::new(vp.x + dp(2.0), cursor_top, vp.w - dp(4.0), row_h);
-        let hit = can_seek.then(|| clamp_to_viewport(row, vp)).flatten().filter(|h| h.h >= dp(12.0));
-        let hovered = hit.is_some() && hovered_panel_idx == Some(out_hits.len());
-        let dist = i.saturating_sub(next_start) + 1;
-        let base_alpha = match dist {
-            1 => 0.78,
-            2 => 0.58,
-            3 => 0.40,
-            4 => 0.28,
-            _ => 0.20,
-        };
-        let row_cy = cursor_top + row_h * 0.5;
-        let edge_fade = ((vp.bottom() - row_cy) / dp(42.0)).clamp(0.45, 1.0);
-        let line_ink = (!hovered)
-            .then(|| brush(dc, pal.on_surface_variant.with_alpha(base_alpha * edge_fade)))
-            .transpose()?;
-        unsafe {
-            if let Some(dim) = &line_ink {
-                dc.DrawTextLayout(Vector2::new(text_x, cursor_top + row_pad_v), &layout, dim, D2D1_DRAW_TEXT_OPTIONS_CLIP);
-            } else {
-                dc.FillRoundedRectangle(&rrect(row, dp(10.0)), &hover_bg);
-                dc.DrawTextLayout(Vector2::new(text_x, cursor_top + row_pad_v), &layout, &hover_ink, D2D1_DRAW_TEXT_OPTIONS_CLIP);
-            }
-        }
-        if let Some(hit_rect) = hit {
-            out_hits.push(PanelHitRegion {
-                rect: hit_rect,
-                action: PanelClickAction::LyricSeek(line.time as f32),
-            });
-        }
+        let base_alpha = match i.saturating_sub(next_start) + 1 { 1 => 0.78, 2 => 0.58, 3 => 0.40, 4 => 0.28, _ => 0.20 };
+        let edge_fade = ((vp.bottom() - (cursor_top + row_h * 0.5)) / dp(42.0)).clamp(0.45, 1.0);
+        draw_lyric_row(
+            dc, pal, vp, scale, text_x, cursor_top, row_h, row_pad_v,
+            base_alpha * edge_fade, &layout, line.time, can_seek,
+            &hover_bg, &hover_ink, hovered_panel_idx, out_hits,
+        )?;
         cursor_top += row_h + line_gap;
     }
 
@@ -966,16 +799,8 @@ fn draw_unsynced_viewport(
         let total = lyrics.lines.len().max(1) as f32;
         let vis = visible.max(1) as f32;
         let track_r = RectF::new(vp.right() - dp(4.5), vp.y + dp(6.0), dp(3.0), (vp.h - dp(12.0)).max(dp(20.0)));
-        let thumb_h = (track_r.h * (vis / total)).clamp(dp(22.0), track_r.h);
         let max_scroll = lyrics.lines.len().saturating_sub(visible.max(1)).max(1) as f32;
-        let frac = (start as f32 / max_scroll).clamp(0.0, 1.0);
-        let thumb_r = RectF::new(track_r.x, track_r.y + (track_r.h - thumb_h) * frac, track_r.w, thumb_h);
-        let track_br = brush(dc, pal.surface_container_highest.with_alpha(0.45))?;
-        let thumb_br = brush(dc, pal.outline.with_alpha(0.65))?;
-        unsafe {
-            dc.FillRoundedRectangle(&rrect(track_r, dp(1.5)), &track_br);
-            dc.FillRoundedRectangle(&rrect(thumb_r, dp(1.5)), &thumb_br);
-        }
+        panels::draw_scrollbar(dc, track_r, vis / total, start as f32 / max_scroll, dp(22.0), pal)?;
     }
 
     Ok(())

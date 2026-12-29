@@ -187,10 +187,12 @@ pub fn notification_max_scroll(items: &[NotificationItem], expanded: &[String], 
     max_scroll_for_rows(&rows, list_viewport_height(height, &rows))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn draw_notifications_panel(
     dc: &ID2D1DeviceContext,
     offset: POINT,
     fonts: &FontEngine,
+    cache: &super::super::RenderCache,
     snap: &RenderSnapshot<'_>,
     toast: Option<&NotificationItem>,
     expanded: &[String],
@@ -206,7 +208,7 @@ pub fn draw_notifications_panel(
     let p = &layered(snap);
     let ui = Panel::new(dc, fonts, p, r(0., 0., w, h), scale);
     if let Some(one) = toast {
-        return draw_toast(&ui, one, hover, hits);
+        return draw_toast(&ui, cache, one, hover, hits);
     }
 
     let (w, h) = (ui.width(), ui.height());
@@ -220,22 +222,22 @@ pub fn draw_notifications_panel(
 
     // Header: title, total count badge, and "Clear all" pill.
     let title_label = "Notifications";
-    let title_w = measure_width(&ui, title_label, 17., true)?.min(w - 130.);
+    let title_w = ui.text_width_with(title_label, 17., true)?.min(w - 130.);
     ui.text(r(18., 12., title_w + 4., 28.), title_label, 17., p.on_surface, DWRITE_TEXT_ALIGNMENT_LEADING, true)?;
 
     if !snap.notifications.is_empty() {
-        let total = snap.notifications.len().to_string();
-        let pill_w = (measure_width(&ui, &total, 11.5, true)? + 14.).max(22.);
+        let total = stack_fmt!(12, "{}", snap.notifications.len());
+        let pill_w = (ui.text_width_with(total.as_str(), 11.5, true)? + 14.).max(22.);
         let pill_x = 18. + title_w + 10.;
         if pill_x + pill_w < w - 102. {
             let pill = r(pill_x, 16., pill_w, 20.);
             ui.fill(pill, 10., p.primary_container)?;
-            ui.text(pill, &total, 11.5, p.on_primary_container, DWRITE_TEXT_ALIGNMENT_CENTER, true)?;
+            ui.text(pill, total.as_str(), 11.5, p.on_primary_container, DWRITE_TEXT_ALIGNMENT_CENTER, true)?;
         }
         let clear = r(w - 92., 12., 76., 28.);
         ui.fill(clear, 14., p.surface_container_high)?;
         ui.fill(clear, 14., p.primary.with_alpha(0.16 * hover.at(hits.len())))?;
-        stroke_rounded(&ui, clear, 14., p.outline_variant.with_alpha(0.22))?;
+        ui.stroke_rounded(clear, 14., p.outline_variant.with_alpha(0.22))?;
         ui.text(clear, "Clear all", 12., p.primary, DWRITE_TEXT_ALIGNMENT_CENTER, true)?;
         hits.push(PanelHitRegion { rect: ui.px(clear), action: PanelClickAction::NotifClearAll });
     }
@@ -254,13 +256,8 @@ pub fn draw_notifications_panel(
 
         if max_scroll > 0 && list_h > 24. {
             let total_h: f32 = rows.iter().map(row_height).sum();
-            let track_top = list_top + 4.;
-            let track_h = (list_h - 8.).max(16.);
-            let thumb_h = (track_h * (list_h / total_h.max(1.)).clamp(0.14, 1.)).max(20.).min(track_h);
-            let frac = first as f32 / max_scroll as f32;
-            let thumb_y = track_top + (track_h - thumb_h) * frac;
-            ui.fill(r(w - 8.5, track_top, 3., track_h), 1.5, p.surface_container_highest.with_alpha(0.45))?;
-            ui.fill(r(w - 8.5, thumb_y, 3., thumb_h), 1.5, p.outline.with_alpha(0.65))?;
+            let track = ui.px(r(w - 8.5, list_top + 4., 3., (list_h - 8.).max(16.)));
+            draw_scrollbar(ui.dc, track, list_h / total_h.max(1.), first as f32 / max_scroll as f32, 20. * ui.scale, p)?;
         }
 
         let mut y = list_top;
@@ -279,7 +276,7 @@ pub fn draw_notifications_panel(
             {
                 break;
             }
-            draw_row(&ui, row, y, content_w, hover, hits)?;
+            draw_row(&ui, cache, row, y, content_w, hover, hits)?;
             y += rh;
         }
     }
@@ -300,7 +297,7 @@ fn draw_empty_state(ui: &Panel<'_>, area: RectF) -> Result<()> {
         let emblem = r((area.w - 50.) * 0.5, cy - 48., 50., 50.);
         ui.fill(emblem, 25., p.surface_container_high)?;
         ui.fill(emblem, 25., p.primary.with_alpha(0.10))?;
-        stroke_rounded(ui, emblem, 25., p.outline_variant.with_alpha(0.24))?;
+        ui.stroke_rounded(emblem, 25., p.outline_variant.with_alpha(0.24))?;
         ui.icon(emblem, "notifications_none", 25., p.primary)?;
         ui.text(r(20., emblem.bottom() + 10., area.w - 40., 22.), "All caught up", 14.5, p.on_surface, DWRITE_TEXT_ALIGNMENT_CENTER, true)?;
         ui.text(
@@ -314,7 +311,7 @@ fn draw_empty_state(ui: &Panel<'_>, area: RectF) -> Result<()> {
     } else {
         let cy = area.y + (area.h - 24.) * 0.5;
         let label = "All caught up";
-        let label_w = measure_width(ui, label, 13.5, true)?;
+        let label_w = ui.text_width_with(label, 13.5, true)?;
         let start_x = ((area.w - (24. + 8. + label_w)) * 0.5).max(16.);
         ui.icon(r(start_x, cy, 24., 24.), "notifications_none", 20., p.primary)?;
         ui.text(
@@ -331,6 +328,7 @@ fn draw_empty_state(ui: &Panel<'_>, area: RectF) -> Result<()> {
 
 fn draw_row(
     ui: &Panel<'_>,
+    cache: &super::super::RenderCache,
     row: &ListRow<'_>,
     y: f32,
     content_w: f32,
@@ -340,84 +338,36 @@ fn draw_row(
     let p = ui.p;
     match row {
         ListRow::Header { app_name, icon, count, expanded } => {
-            let right = PAD_X + content_w;
-            let display_name = display_app_name(app_name);
+            let (right, display_name) = (PAD_X + content_w, display_app_name(app_name));
             let dismiss = r(right - 24., y + 6., 24., 24.);
-            let count_str = count.to_string();
-            let count_w = measure_width(ui, &count_str, 11., true)?;
-
-            if *count > 1 {
+            let count_buf = stack_fmt!(12, "{count}");
+            let count_str = count_buf.as_str();
+            let count_w = ui.text_width_with(count_str, 11., true)?;
+            let pill_x = if *count > 1 {
                 let pill_w = (count_w + 30.).max(46.);
-                let pill_x = dismiss.x - 6. - pill_w;
+                let px = dismiss.x - 6. - pill_w;
                 let expand_hit = r(PAD_X, y + 4., (dismiss.x - PAD_X - 4.).max(0.), 28.);
                 let hot = hover.at(hits.len());
-                if hot > 0. {
-                    ui.fill(expand_hit, 10., p.on_surface.with_alpha(0.05 * hot))?;
-                }
-                let pill = r(pill_x, y + 7., pill_w, 22.);
-                let (pill_bg, pill_fg) = if *expanded {
-                    (p.surface_container_high, p.primary)
-                } else {
-                    (p.primary_container.with_alpha(0.80), p.on_primary_container)
-                };
-                ui.fill(pill, 11., pill_bg)?;
-                ui.fill(pill, 11., p.primary.with_alpha(0.18 * hot))?;
-                ui.text(
-                    r(pill.x + 7., pill.y, count_w + 6., pill.h),
-                    &count_str,
-                    11.,
-                    pill_fg,
-                    DWRITE_TEXT_ALIGNMENT_CENTER,
-                    true,
-                )?;
-                ui.icon(
-                    r(pill.right() - 21., pill.y, 18., pill.h),
-                    if *expanded { "expand_less" } else { "expand_more" },
-                    15.,
-                    pill_fg,
-                )?;
-                hits.push(PanelHitRegion {
-                    rect: ui.px(expand_hit),
-                    action: PanelClickAction::NotifExpand((*app_name).to_owned()),
-                });
-
-                draw_app_icon(ui, r(PAD_X, y + 7., 22., 22.), 6., *icon, display_name)?;
-                let name_x = PAD_X + 30.;
-                ui.text(
-                    r(name_x, y + 7., (pill_x - name_x - 8.).max(0.), 22.),
-                    display_name,
-                    12.5,
-                    p.on_surface,
-                    DWRITE_TEXT_ALIGNMENT_LEADING,
-                    true,
-                )?;
+                if hot > 0. { ui.fill(expand_hit, 10., p.on_surface.with_alpha(0.05 * hot))?; }
+                let pill = r(px, y + 7., pill_w, 22.);
+                let (bg, fg) = if *expanded { (p.surface_container_high, p.primary) } else { (p.primary_container.with_alpha(0.80), p.on_primary_container) };
+                ui.fill(pill, 11., bg)?;
+                if hot > 0. { ui.fill(pill, 11., p.primary.with_alpha(0.18 * hot))?; }
+                ui.text(r(pill.x + 7., pill.y, count_w + 6., pill.h), count_str, 11., fg, DWRITE_TEXT_ALIGNMENT_CENTER, true)?;
+                ui.icon(r(pill.right() - 21., pill.y, 18., pill.h), if *expanded { "expand_less" } else { "expand_more" }, 15., fg)?;
+                hits.push(PanelHitRegion { rect: ui.px(expand_hit), action: PanelClickAction::NotifExpand((*app_name).to_owned()) });
+                px
             } else {
                 let pill_w = (count_w + 12.).max(20.);
-                let pill_x = dismiss.x - 6. - pill_w;
-                let pill = r(pill_x, y + 8., pill_w, 20.);
+                let px = dismiss.x - 6. - pill_w;
+                let pill = r(px, y + 8., pill_w, 20.);
                 ui.fill(pill, 10., p.surface_container_high)?;
-                ui.text(pill, &count_str, 11., p.on_surface_variant, DWRITE_TEXT_ALIGNMENT_CENTER, true)?;
-
-                draw_app_icon(ui, r(PAD_X, y + 7., 22., 22.), 6., *icon, display_name)?;
-                let name_x = PAD_X + 30.;
-                ui.text(
-                    r(name_x, y + 7., (pill_x - name_x - 8.).max(0.), 22.),
-                    display_name,
-                    12.5,
-                    p.on_surface,
-                    DWRITE_TEXT_ALIGNMENT_LEADING,
-                    true,
-                )?;
-            }
-
-            let hot = hover.at(hits.len());
-            ui.fill(dismiss, 12., p.primary.with_alpha(0.16 * hot))?;
-            ui.icon(dismiss, "close", 14.5, if hot > 0. { p.on_surface } else { p.outline })?;
-            hits.push(PanelHitRegion {
-                rect: ui.px(dismiss),
-                action: PanelClickAction::NotifDismissGroup((*app_name).to_owned()),
-            });
-            Ok(())
+                ui.text(pill, count_str, 11., p.on_surface_variant, DWRITE_TEXT_ALIGNMENT_CENTER, true)?;
+                px
+            };
+            draw_app_icon(ui, cache, r(PAD_X, y + 7., 22., 22.), 6., *icon, display_name)?;
+            ui.text(r(PAD_X + 30., y + 7., (pill_x - (PAD_X + 30.) - 8.).max(0.), 22.), display_name, 12.5, p.on_surface, DWRITE_TEXT_ALIGNMENT_LEADING, true)?;
+            ui.dismiss_btn(dismiss, 14.5, hover, p.outline, PanelClickAction::NotifDismissGroup((*app_name).to_owned()), hits)
         }
         ListRow::Item { item, body_lines, collapsed_more } => {
             let card_h = card_height(*body_lines);
@@ -425,18 +375,14 @@ fn draw_row(
             if *collapsed_more > 0 {
                 let peek = r(card.x + 12., card.bottom() - 6., card.w - 24., 11.);
                 ui.fill(peek, 9., p.surface_container_high.with_alpha(0.60))?;
-                stroke_rounded(ui, peek, 9., p.outline_variant.with_alpha(0.32))?;
+                ui.stroke_rounded(peek, 9., p.outline_variant.with_alpha(0.32))?;
             }
             ui.fill(card, 14., p.surface_container)?;
-            stroke_rounded(ui, card, 14., p.outline_variant.with_alpha(0.24))?;
-
+            ui.stroke_rounded(card, 14., p.outline_variant.with_alpha(0.24))?;
             let has_body = *body_lines > 0;
             let dismiss_y = if has_body { card.y + 6. } else { card.y + (card_h - 24.) * 0.5 };
             let dismiss = r(card.right() - 28., dismiss_y, 24., 24.);
-            let hot = hover.at(hits.len());
-            ui.fill(dismiss, 12., p.primary.with_alpha(0.18 * hot))?;
-            ui.icon(dismiss, "close", 14., if hot > 0. { p.on_surface } else { p.on_surface_variant })?;
-            hits.push(PanelHitRegion { rect: ui.px(dismiss), action: PanelClickAction::NotifDismiss(item.id) });
+            ui.dismiss_btn(dismiss, 14., hover, p.on_surface_variant, PanelClickAction::NotifDismiss(item.id), hits)?;
 
             let title_y = if has_body { card.y + 8. } else { card.y + (card_h - 20.) * 0.5 };
             let time = item.time_label.trim();
@@ -572,7 +518,7 @@ fn draw_quick_toggles(
             };
             ui.fill(rect, 14., bg)?;
             if !tile.active {
-                stroke_rounded(ui, rect, 14., p.outline_variant.with_alpha(0.22))?;
+                ui.stroke_rounded(rect, 14., p.outline_variant.with_alpha(0.22))?;
             }
             if hot > 0. {
                 ui.fill(rect, 14., hover_tint)?;
@@ -594,6 +540,7 @@ fn draw_quick_toggles(
 
 fn draw_toast(
     ui: &Panel<'_>,
+    cache: &super::super::RenderCache,
     item: &NotificationItem,
     hover: Hover,
     hits: &mut Vec<PanelHitRegion>,
@@ -605,13 +552,10 @@ fn draw_toast(
 
     let icon_sz = 42.;
     let icon_y = if has_body { 19. } else { (h - icon_sz) * 0.5 };
-    draw_app_icon(ui, r(16., icon_y, icon_sz, icon_sz), 12., item.icon.as_ref(), name)?;
+    draw_app_icon(ui, cache, r(16., icon_y, icon_sz, icon_sz), 12., item.icon.as_ref(), name)?;
 
     let dismiss = r(w - 38., 11., 26., 26.);
-    let hot = hover.at(hits.len());
-    ui.fill(dismiss, 13., p.primary.with_alpha(0.18 * hot))?;
-    ui.icon(dismiss, "close", 15., if hot > 0. { p.on_surface } else { p.on_surface_variant })?;
-    hits.push(PanelHitRegion { rect: ui.px(dismiss), action: PanelClickAction::NotifDismiss(item.id) });
+    ui.dismiss_btn(dismiss, 15., hover, p.on_surface_variant, PanelClickAction::NotifDismiss(item.id), hits)?;
 
     let x = 70.;
     let time = item.time_label.trim();
@@ -664,27 +608,23 @@ fn display_app_name(raw: &str) -> &str {
     if trimmed.is_empty() { "Notification" } else { trimmed }
 }
 
+fn contains_ascii_icase(haystack: &str, needle: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
+}
+
 fn fallback_app_glyph(app_name: &str) -> &'static str {
     match app_category_icon(app_name) {
         "desktop_windows" => {
-            let lower = app_name.to_lowercase();
-            if lower.contains("calendar") {
-                "calendar_month"
-            } else if lower.contains("mail") || lower.contains("outlook") || lower.contains("thunderbird") {
-                "mail"
-            } else if lower.contains("message") || lower.contains("whatsapp") || lower.contains("signal") {
-                "chat"
-            } else if lower.contains("clock") || lower.contains("alarm") || lower.contains("timer") {
-                "alarm"
-            } else if lower.contains("weather") {
-                "cloud"
-            } else if lower.contains("security") || lower.contains("defender") {
-                "shield"
-            } else if lower.contains("settings") || lower.contains("update") {
-                "settings"
-            } else {
-                "notifications"
-            }
+        if contains_ascii_icase(app_name, "calendar") { "calendar_month" }
+        else if ["mail", "outlook", "thunderbird"].iter().any(|k| contains_ascii_icase(app_name, k)) { "mail" }
+        else if ["message", "whatsapp", "signal"].iter().any(|k| contains_ascii_icase(app_name, k)) { "chat" }
+        else if ["clock", "alarm", "timer"].iter().any(|k| contains_ascii_icase(app_name, k)) { "alarm" }
+        else if contains_ascii_icase(app_name, "weather") { "cloud" }
+        else if ["security", "defender"].iter().any(|k| contains_ascii_icase(app_name, k)) { "shield" }
+        else if ["settings", "update"].iter().any(|k| contains_ascii_icase(app_name, k)) { "settings" }
+        else { "notifications" }
         }
         icon => icon,
     }
@@ -692,6 +632,7 @@ fn fallback_app_glyph(app_name: &str) -> &'static str {
 
 fn draw_app_icon(
     ui: &Panel<'_>,
+    cache: &super::super::RenderCache,
     slot: RectF,
     radius: f32,
     icon: Option<&SharedBitmap>,
@@ -708,39 +649,14 @@ fn draw_app_icon(
         if bmp.0 != bmp.1 {
             ui.fill(slot, radius, ui.p.surface_container_highest.with_alpha(0.55))?;
         }
-        if draw_rounded_bgra_bitmap(ui.dc, bmp.0, bmp.1, &bmp.2, ui.px(dst), radius * ui.scale).is_ok() {
+        if let Ok(gpu_bmp) = cache.icon(ui.dc, bmp)
+            && super::super::draw_rounded_bitmap(ui.dc, &gpu_bmp, ui.px(dst), radius * ui.scale).is_ok()
+        {
             return Ok(());
         }
     }
     ui.fill(slot, radius, ui.p.primary.with_alpha(0.14))?;
     ui.icon(slot, fallback_app_glyph(app_name), (slot.h * 0.54).clamp(13., 22.), ui.p.primary)
-}
-
-fn stroke_rounded(ui: &Panel<'_>, b: RectF, radius: f32, color: Rgba) -> Result<()> {
-    if b.w <= 0. || b.h <= 0. {
-        return Ok(());
-    }
-    let br = brush(ui.dc, color)?;
-    let rad = radius.min(b.w.min(b.h) * 0.5);
-    unsafe {
-        ui.dc.DrawRoundedRectangle(&rrect(ui.px(b), rad * ui.scale), &br, (1.0 * ui.scale).max(1.0), None);
-    }
-    Ok(())
-}
-
-fn measure_width(ui: &Panel<'_>, text: &str, size: f32, strong: bool) -> Result<f32> {
-    let fmt = ui.fonts.create_format(
-        FAMILY_SANS,
-        size * ui.scale,
-        if strong { FontEngine::weight_semibold() } else { FontEngine::weight_normal() },
-        DWRITE_TEXT_ALIGNMENT_LEADING,
-        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-        false,
-    )?;
-    let layout = ui.fonts.layout(&fmt, text, ui.bounds.w, ui.bounds.h)?;
-    let mut metrics = Default::default();
-    unsafe { layout.GetMetrics(&mut metrics)? };
-    Ok(metrics.width / ui.scale)
 }
 
 fn trim_ellipsis_tail(s: &mut String) {
@@ -753,6 +669,26 @@ fn trim_ellipsis_tail(s: &mut String) {
     }
 }
 
+fn collapse_whitespace<'a>(raw: &'a str) -> std::borrow::Cow<'a, str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return std::borrow::Cow::Borrowed("");
+    }
+    let has_run = trimmed.as_bytes().windows(2).any(|w| w[0].is_ascii_whitespace() && w[1].is_ascii_whitespace())
+        || trimmed.bytes().any(|b| matches!(b, b'\n' | b'\r' | b'\t'));
+    if !has_run && !trimmed.contains(|c: char| c.is_whitespace() && c != ' ') {
+        return std::borrow::Cow::Borrowed(trimmed);
+    }
+    let mut out = String::with_capacity(trimmed.len());
+    for word in trimmed.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
+    std::borrow::Cow::Owned(out)
+}
+
 /// Draws wrapped body text clamped to `max_lines` with a trailing ellipsis when truncated.
 fn draw_clamped_body(
     ui: &Panel<'_>,
@@ -762,7 +698,7 @@ fn draw_clamped_body(
     color: Rgba,
     max_lines: u32,
 ) -> Result<()> {
-    let clean: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let clean = collapse_whitespace(raw);
     if clean.is_empty() || bounds.w <= 1. || bounds.h <= 1. || max_lines == 0 {
         return Ok(());
     }
@@ -780,9 +716,17 @@ fn draw_clamped_body(
     unsafe { layout.GetMetrics(&mut metrics)? };
 
     if metrics.lineCount > max_lines {
-        let mut line_metrics = vec![DWRITE_LINE_METRICS::default(); metrics.lineCount as usize];
+        let count = metrics.lineCount as usize;
+        let mut stack_lm = [DWRITE_LINE_METRICS::default(); 8];
+        let mut heap_lm = Vec::new();
+        let line_metrics: &mut [DWRITE_LINE_METRICS] = if count <= stack_lm.len() {
+            &mut stack_lm[..count]
+        } else {
+            heap_lm.resize(count, DWRITE_LINE_METRICS::default());
+            heap_lm.as_mut_slice()
+        };
         let mut actual = 0u32;
-        unsafe { layout.GetLineMetrics(Some(&mut line_metrics), &mut actual)? };
+        unsafe { layout.GetLineMetrics(Some(line_metrics), &mut actual)? };
         let utf16_cap: usize = line_metrics
             .iter()
             .take((actual as usize).min(max_lines as usize))
@@ -798,19 +742,39 @@ fn draw_clamped_body(
             u16_seen += ch.len_utf16();
             byte_end = idx + ch.len_utf8();
         }
-        let mut prefix = clean[..byte_end].to_owned();
-        trim_ellipsis_tail(&mut prefix);
-        for _ in 0..24 {
-            let candidate = format!("{prefix}…");
-            let test_layout = ui.fonts.layout(&fmt, &candidate, px.w, px.h)?;
+        // Binary search on char boundaries with a single reused String buffer.
+        let mut probe = String::with_capacity(byte_end + '…'.len_utf8());
+        let (mut lo, mut hi) = (0usize, byte_end);
+        let mut best_layout = None;
+        while lo <= hi {
+            let mid = (lo + hi) / 2;
+            let mut end = mid;
+            while end > 0 && !clean.is_char_boundary(end) {
+                end -= 1;
+            }
+            probe.clear();
+            probe.push_str(&clean[..end]);
+            trim_ellipsis_tail(&mut probe);
+            let trimmed_len = probe.len();
+            probe.push('…');
+            let test_layout = ui.fonts.layout(&fmt, &probe, px.w, px.h)?;
             let mut m = Default::default();
             unsafe { test_layout.GetMetrics(&mut m)? };
-            layout = test_layout;
-            if m.lineCount <= max_lines || prefix.is_empty() {
+            if m.lineCount <= max_lines {
+                best_layout = Some(test_layout);
+                if trimmed_len == byte_end || mid == hi {
+                    break;
+                }
+                lo = mid + 1;
+            } else if end == 0 {
+                best_layout = Some(test_layout);
                 break;
+            } else {
+                hi = end - 1;
             }
-            prefix.pop();
-            trim_ellipsis_tail(&mut prefix);
+        }
+        if let Some(found) = best_layout {
+            layout = found;
         }
     }
 
@@ -1036,7 +1000,8 @@ mod tests {
             let factory: ID2D1Factory1 = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
             let fonts = FontEngine::new()?;
 
-            let cases: &[(&str, f32, Option<&NotificationItem>, &[NotificationItem], &[String], usize, f32, bool, bool, bool, bool)] = &[
+            type NotifCase<'a> = (&'a str, f32, Option<&'a NotificationItem>, &'a [NotificationItem], &'a [String], usize, f32, bool, bool, bool, bool);
+            let cases: &[NotifCase<'_>] = &[
                 // name, scale, toast, list, expanded, first, max_h, wifi, bt, mic_muted, light_mode
                 ("notif_collapsed_1x", 1.0, None, &items, &[], 0, 680., true, true, false, false),
                 ("notif_expanded_1x", 1.0, None, &items, &expanded, 0, 680., true, true, true, false),
@@ -1074,6 +1039,7 @@ mod tests {
                     &dc,
                     POINT::default(),
                     &fonts,
+                    &super::super::RenderCache::default(),
                     &base_snap,
                     toast,
                     exp,
@@ -1127,7 +1093,7 @@ mod tests {
                 if let Some(dir) = std::env::var_os("SHELL_RENDER_DIR") {
                     let mut pixels = vec![0u8; (pw * ph * 4) as usize];
                     bitmap.CopyPixels(std::ptr::null(), pw * 4, &mut pixels)?;
-                    for p in pixels.chunks_exact_mut(4) {
+                    for p in pixels.as_chunks_mut::<4>().0 {
                         let a = 255 - p[3] as u16;
                         for (v, c) in p.iter_mut().zip([
                             base_snap.palette.surface.b,

@@ -123,6 +123,7 @@ impl Dashboard {
         self.progress.step(dt)
     }
 
+    #[cfg(test)]
     pub fn previous_tab(&self) -> u8 {
         self.previous
     }
@@ -153,21 +154,6 @@ impl Dashboard {
         self.selected = tab;
         self.progress.snap(0.);
         self.progress.set_target(1., 0.36, AnimCurve::Standard);
-    }
-
-    /// Shows a tab at once, without sliding to it.
-    pub fn jump(&mut self, tab: u8) {
-        if tab as usize >= TABS {
-            return;
-        }
-        if tab == SETTINGS_TAB && self.selected != SETTINGS_TAB {
-            self.previous = self.selected;
-        }
-        let mut left = [None; TABS];
-        left[tab as usize] = Some(0.);
-        self.start = Frame { indicator: order(tab), left };
-        self.selected = tab;
-        self.progress.snap(1.);
     }
 
     pub fn frame(&self) -> Frame {

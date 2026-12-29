@@ -2,7 +2,7 @@
 //! Zero polling: OS invokes COM callbacks on volume/mute/device changes and pushes
 //! immutable `AudioState` snapshots over the bounded `EventSender`.
 
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
@@ -54,7 +54,7 @@ unsafe trait IPolicyConfig: IUnknown {
 const POLICY_CONFIG_CLIENT: GUID = GUID::from_u128(0x870af99c_171d_4f9e_af0d_e63df40c2bc9);
 
 /// Copies a COM-allocated string and frees it.
-unsafe fn take_string(text: PWSTR) -> Option<String> {
+pub(crate) unsafe fn take_co_task_pwstr(text: PWSTR) -> Option<String> {
     if text.is_null() {
         return None;
     }
@@ -66,14 +66,14 @@ unsafe fn take_string(text: PWSTR) -> Option<String> {
 }
 
 fn device_id(device: &IMMDevice) -> Option<String> {
-    unsafe { take_string(device.GetId().ok()?) }
+    unsafe { take_co_task_pwstr(device.GetId().ok()?) }
 }
 
 fn property_string(store: &IPropertyStore, key: &PROPERTYKEY) -> String {
     unsafe {
         store.GetValue(key).ok()
             .and_then(|value| PropVariantToStringAlloc(&value).ok())
-            .and_then(|text| take_string(text))
+            .and_then(|text| take_co_task_pwstr(text))
             .unwrap_or_default()
     }
 }
@@ -227,8 +227,17 @@ impl IMMNotificationClient_Impl for DeviceNotifyClient_Impl {
 static LAST_PEAK: AtomicU32 = AtomicU32::new(0.0f32.to_bits());
 static LAST_PEAK_REQUEST_MS: AtomicU64 = AtomicU64::new(0);
 static PEAK_DEVICE_GENERATION: AtomicU64 = AtomicU64::new(0);
+static AUDIO_NOTIFY_REGISTERED: AtomicBool = AtomicBool::new(false);
 static PEAK_EPOCH: OnceLock<Instant> = OnceLock::new();
 static PEAK_WAKER: OnceLock<mpsc::SyncSender<()>> = OnceLock::new();
+
+/// Returns the default render endpoint generation when the Core Audio
+/// notification client is active, or `None` if callers must fall back to polling.
+pub(crate) fn output_device_generation() -> Option<u64> {
+    AUDIO_NOTIFY_REGISTERED
+        .load(Ordering::Acquire)
+        .then(|| PEAK_DEVICE_GENERATION.load(Ordering::Acquire))
+}
 
 fn peak_now_ms() -> u64 {
     PEAK_EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64
@@ -258,6 +267,7 @@ fn audio_peak_thread(rx: Receiver<()>) {
             return;
         }
     }
+    let mut enumerator: Option<IMMDeviceEnumerator> = None;
     let mut meter: Option<IAudioMeterInformation> = None;
     let mut seen_generation = PEAK_DEVICE_GENERATION.load(Ordering::Acquire);
     while rx.recv().is_ok() {
@@ -271,12 +281,19 @@ fn audio_peak_thread(rx: Receiver<()>) {
                 seen_generation = generation;
             }
             if meter.is_none() {
-                meter = unsafe {
-                    CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL)
+                if enumerator.is_none() {
+                    enumerator = unsafe {
+                        CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()
+                    };
+                }
+                meter = enumerator.as_ref().and_then(|e| unsafe {
+                    e.GetDefaultAudioEndpoint(eRender, eConsole)
                         .ok()
-                        .and_then(|e| e.GetDefaultAudioEndpoint(eRender, eConsole).ok())
                         .and_then(|d| d.Activate::<IAudioMeterInformation>(CLSCTX_ALL, None).ok())
-                };
+                });
+                if meter.is_none() {
+                    enumerator = None;
+                }
             }
             let value = match meter.as_ref().map(|m| unsafe { m.GetPeakValue() }) {
                 Some(Ok(v)) => {
@@ -318,7 +335,9 @@ fn audio_thread(sender: EventSender, cmd_tx: Sender<AudioCommand>, rx: Receiver<
 
     let shared = Arc::new(Mutex::new(AudioState::default()));
     let dev_client: IMMNotificationClient = DeviceNotifyClient { cmd_tx }.into();
-    let _ = unsafe { enumerator.RegisterEndpointNotificationCallback(&dev_client) };
+    if unsafe { enumerator.RegisterEndpointNotificationCallback(&dev_client) }.is_ok() {
+        AUDIO_NOTIFY_REGISTERED.store(true, Ordering::Release);
+    }
 
     let render_cb: IAudioEndpointVolumeCallback = VolumeCallback {
         is_mic: false,

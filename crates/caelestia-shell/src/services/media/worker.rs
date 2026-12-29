@@ -38,26 +38,27 @@ pub(super) enum WorkerCommand {
 const MAX_COMMAND: usize = 64 * 1024;
 const MAX_QUEUED_COMMANDS: usize = 16;
 
-fn write_command(mut out: impl Write, cmd: &WorkerCommand) -> io::Result<()> {
-    let payload = serde_json::to_vec(cmd)?;
-    if payload.len() > MAX_COMMAND {
+fn write_command(mut out: impl Write, cmd: &WorkerCommand, buf: &mut Vec<u8>) -> io::Result<()> {
+    buf.clear();
+    serde_json::to_writer(&mut *buf, cmd)?;
+    if buf.len() > MAX_COMMAND {
         return Err(io::ErrorKind::InvalidData.into());
     }
-    out.write_all(&(payload.len() as u32).to_le_bytes())?;
-    out.write_all(&payload)?;
+    out.write_all(&(buf.len() as u32).to_le_bytes())?;
+    out.write_all(buf)?;
     out.flush()
 }
 
-fn read_command(mut input: impl Read) -> io::Result<WorkerCommand> {
+fn read_command(mut input: impl Read, buf: &mut Vec<u8>) -> io::Result<WorkerCommand> {
     let mut len_buf = [0u8; 4];
     input.read_exact(&mut len_buf)?;
     let len = u32::from_le_bytes(len_buf) as usize;
     if len == 0 || len > MAX_COMMAND {
         return Err(io::ErrorKind::InvalidData.into());
     }
-    let mut payload = vec![0u8; len];
-    input.read_exact(&mut payload)?;
-    serde_json::from_slice(&payload).map_err(|_| io::ErrorKind::InvalidData.into())
+    buf.resize(len, 0);
+    input.read_exact(buf)?;
+    serde_json::from_slice(buf).map_err(|_| io::ErrorKind::InvalidData.into())
 }
 
 fn decode_command(cmd: WorkerCommand) -> Option<MediaCommand> {
@@ -90,8 +91,14 @@ const NEW_ART: u8 = 1;
 const SAME_ART: u8 = 2;
 
 /// `sent` is the art the reader currently holds.
-fn write_update(mut out: impl Write, update: &Update, sent: &mut Option<SharedBitmap>) -> io::Result<()> {
-    let header = serde_json::to_vec(update)?;
+fn write_update(
+    mut out: impl Write,
+    update: &Update,
+    sent: &mut Option<SharedBitmap>,
+    header: &mut Vec<u8>,
+) -> io::Result<()> {
+    header.clear();
+    serde_json::to_writer(&mut *header, update)?;
     let art = match update {
         Update::Media(state) => state.art_bgra.as_ref(),
         _ => None,
@@ -106,7 +113,7 @@ fn write_update(mut out: impl Write, update: &Update, sent: &mut Option<SharedBi
     };
     out.write_all(&(header.len() as u32).to_le_bytes())?;
     out.write_all(&[kind])?;
-    out.write_all(&header)?;
+    out.write_all(header)?;
     if let Some(bitmap) = art && kind == NEW_ART {
         out.write_all(&bitmap.2)?;
     }
@@ -117,16 +124,20 @@ fn write_update(mut out: impl Write, update: &Update, sent: &mut Option<SharedBi
     out.flush()
 }
 
-fn read_update(mut input: impl Read, cached: &mut Option<SharedBitmap>) -> io::Result<Update> {
+fn read_update(
+    mut input: impl Read,
+    cached: &mut Option<SharedBitmap>,
+    header: &mut Vec<u8>,
+) -> io::Result<Update> {
     let mut prefix = [0; 5];
     input.read_exact(&mut prefix)?;
     let len = u32::from_le_bytes(prefix[..4].try_into().unwrap()) as usize;
     if len > MAX_HEADER || prefix[4] > SAME_ART {
         return Err(io::ErrorKind::InvalidData.into());
     }
-    let mut header = vec![0; len];
-    input.read_exact(&mut header)?;
-    let mut update = serde_json::from_slice(&header)?;
+    header.resize(len, 0);
+    input.read_exact(header)?;
+    let mut update = serde_json::from_slice(header)?;
     if let Update::Media(state) = &mut update {
         match prefix[4] {
             NEW_ART => {
@@ -147,8 +158,8 @@ fn read_update(mut input: impl Read, cached: &mut Option<SharedBitmap>) -> io::R
     Ok(update)
 }
 
-pub(super) fn publish(update: Update, sent_art: &mut Option<SharedBitmap>) {
-    if write_update(io::stdout().lock(), &update, sent_art).is_err() {
+pub(super) fn publish(update: Update, sent_art: &mut Option<SharedBitmap>, header: &mut Vec<u8>) {
+    if write_update(io::stdout().lock(), &update, sent_art, header).is_err() {
         std::process::exit(1);
     }
 }
@@ -158,7 +169,8 @@ pub fn run_worker() {
     let controls = tx.clone();
     thread::spawn(move || {
         let mut input = io::stdin().lock();
-        while let Ok(raw) = read_command(&mut input) {
+        let mut cmd_buf = Vec::with_capacity(256);
+        while let Ok(raw) = read_command(&mut input, &mut cmd_buf) {
             let Some(cmd) = decode_command(raw) else { continue };
             if controls.send(cmd).is_err() {
                 break;
@@ -310,8 +322,9 @@ fn supervise(sender: &EventSender, controller: &MediaController) -> io::Result<(
     let my_session = controller.connect_session();
     let writer_ctl = controller.clone();
     let writer = thread::spawn(move || {
+        let mut cmd_buf = Vec::with_capacity(256);
         while let Some(cmd) = writer_ctl.next_for_writer(my_session) {
-            if write_command(&mut output, &cmd).is_err() {
+            if write_command(&mut output, &cmd, &mut cmd_buf).is_err() {
                 break;
             }
         }
@@ -319,7 +332,8 @@ fn supervise(sender: &EventSender, controller: &MediaController) -> io::Result<(
     let (updates, events) = mpsc::sync_channel(4);
     let reader = thread::spawn(move || {
         let mut cached = None;
-        while let Ok(update) = read_update(&mut input, &mut cached) {
+        let mut header_buf = Vec::with_capacity(512);
+        while let Ok(update) = read_update(&mut input, &mut cached, &mut header_buf) {
             if updates.send(update).is_err() {
                 break;
             }
@@ -390,49 +404,26 @@ mod tests {
             ..Default::default()
         };
         let mut bytes = vec![];
-        let mut sent = None;
-        let mut lengths = vec![];
+        let (mut sent, mut lengths, mut header_buf) = (None, vec![], vec![]);
         for update in [
-            Update::Media(state.clone()),
-            Update::Alive,
-            Update::Pin { epoch: 1, pin: None },
-            Update::Timeline(None),
-            Update::Media(state),
-            Update::Media(MediaState::default()),
+            Update::Media(state.clone()), Update::Alive, Update::Pin { epoch: 1, pin: None },
+            Update::Timeline(None), Update::Media(state), Update::Media(MediaState::default()),
         ] {
             let start = bytes.len();
-            write_update(&mut bytes, &update, &mut sent).unwrap();
+            write_update(&mut bytes, &update, &mut sent, &mut header_buf).unwrap();
             lengths.push(bytes.len() - start);
         }
-        // The same art is not sent twice, even with other frames in between.
         assert!(lengths[0] > ART_BYTES && lengths[4] < 1024, "{lengths:?}");
-        let mut input = bytes.as_slice();
-        let mut cache = None;
-        let Update::Media(first) = read_update(&mut input, &mut cache).unwrap() else {
-            panic!()
-        };
+        let (mut input, mut cache) = (bytes.as_slice(), None);
+        let Update::Media(first) = read_update(&mut input, &mut cache, &mut header_buf).unwrap() else { panic!() };
         assert_eq!(first.title, "a\nb 🎵");
         assert!((first.timeline.unwrap().position - 2.).abs() < 0.1);
-        assert!(matches!(
-            read_update(&mut input, &mut cache),
-            Ok(Update::Alive)
-        ));
-        assert!(matches!(
-            read_update(&mut input, &mut cache),
-            Ok(Update::Pin { epoch: 1, pin: None })
-        ));
-        assert!(matches!(
-            read_update(&mut input, &mut cache),
-            Ok(Update::Timeline(None))
-        ));
-        let Update::Media(next) = read_update(&mut input, &mut cache).unwrap() else {
-            panic!()
-        };
-        assert!(Arc::ptr_eq(
-            &first.art_bgra.unwrap(),
-            &next.art_bgra.unwrap()
-        ));
-        read_update(&mut input, &mut cache).unwrap();
+        assert!(matches!(read_update(&mut input, &mut cache, &mut header_buf), Ok(Update::Alive)));
+        assert!(matches!(read_update(&mut input, &mut cache, &mut header_buf), Ok(Update::Pin { epoch: 1, pin: None })));
+        assert!(matches!(read_update(&mut input, &mut cache, &mut header_buf), Ok(Update::Timeline(None))));
+        let Update::Media(next) = read_update(&mut input, &mut cache, &mut header_buf).unwrap() else { panic!() };
+        assert!(Arc::ptr_eq(&first.art_bgra.unwrap(), &next.art_bgra.unwrap()));
+        read_update(&mut input, &mut cache, &mut header_buf).unwrap();
         assert!(cache.is_none());
     }
 
@@ -441,8 +432,9 @@ mod tests {
         // "Same art" is meaningless before any art has arrived.
         let mut orphan = vec![];
         let mut sent = Some(Arc::new((256, 256, vec![0; ART_BYTES])));
+        let mut header_buf = vec![];
         let state = MediaState { art_bgra: sent.clone(), ..Default::default() };
-        write_update(&mut orphan, &Update::Media(state), &mut sent).unwrap();
+        write_update(&mut orphan, &Update::Media(state), &mut sent, &mut header_buf).unwrap();
         assert!(orphan.len() < 1024);
         for data in [
             &[255, 255, 255, 255, 0][..],
@@ -451,7 +443,7 @@ mod tests {
             &[2, 0, 0, 0, 3, 123, 125],
             &orphan,
         ] {
-            assert!(read_update(data, &mut None).is_err());
+            assert!(read_update(data, &mut None, &mut header_buf).is_err());
         }
     }
 
@@ -460,19 +452,10 @@ mod tests {
         let ctl = MediaController::default();
         ctl.next();
         let sess = ctl.connect_session();
-        // Initial Init handshake is delivered first; disconnected `next()` was dropped.
-        assert_eq!(
-            ctl.next_for_writer(sess),
-            Some(WorkerCommand::Init {
-                epoch: 1,
-                preferred_players: vec![],
-                pin: None,
-            })
-        );
+        assert_eq!(ctl.next_for_writer(sess), Some(WorkerCommand::Init { epoch: 1, preferred_players: vec![], pin: None }));
         ctl.prev();
         ctl.play_pause();
-        assert_eq!(ctl.next_for_writer(sess), Some(WorkerCommand::Prev));
-        assert_eq!(ctl.next_for_writer(sess), Some(WorkerCommand::PlayPause));
+        assert_eq!((ctl.next_for_writer(sess), ctl.next_for_writer(sess)), (Some(WorkerCommand::Prev), Some(WorkerCommand::PlayPause)));
         ctl.disconnect_session(sess);
         assert_eq!(ctl.next_for_writer(sess), None);
     }
@@ -565,20 +548,21 @@ mod tests {
     fn commands_survive_the_command_pipe() {
         let ctl = MediaController::default();
         let sess = ctl.connect_session();
+        let mut cmd_buf = Vec::new();
         // Consume initial Init handshake.
         let init = ctl.next_for_writer(sess).unwrap();
         let mut init_buf = Vec::new();
-        write_command(&mut init_buf, &init).unwrap();
+        write_command(&mut init_buf, &init, &mut cmd_buf).unwrap();
         assert!(matches!(
-            decode_command(read_command(init_buf.as_slice()).unwrap()),
+            decode_command(read_command(init_buf.as_slice(), &mut cmd_buf).unwrap()),
             Some(MediaCommand::Init { epoch: 1, ref preferred_players, pin: None }) if preferred_players.is_empty()
         ));
 
         for wanted in [0., 0.25, 1.] {
             ctl.seek(wanted);
             let mut buf = Vec::new();
-            write_command(&mut buf, &ctl.next_for_writer(sess).unwrap()).unwrap();
-            let raw = read_command(buf.as_slice()).unwrap();
+            write_command(&mut buf, &ctl.next_for_writer(sess).unwrap(), &mut cmd_buf).unwrap();
+            let raw = read_command(buf.as_slice(), &mut cmd_buf).unwrap();
             let Some(MediaCommand::Seek(got)) = decode_command(raw) else {
                 panic!("seek frame did not decode");
             };
@@ -591,20 +575,20 @@ mod tests {
 
         let mut buf = Vec::new();
         for _ in 0..3 {
-            write_command(&mut buf, &ctl.next_for_writer(sess).unwrap()).unwrap();
+            write_command(&mut buf, &ctl.next_for_writer(sess).unwrap(), &mut cmd_buf).unwrap();
         }
         let mut cursor = buf.as_slice();
         // Coalesced preference updates are delivered first.
         assert!(matches!(
-            decode_command(read_command(&mut cursor).unwrap()),
+            decode_command(read_command(&mut cursor, &mut cmd_buf).unwrap()),
             Some(MediaCommand::SetPreferredPlayers(ref p)) if p == &["spotify", "vlc"]
         ));
         assert!(matches!(
-            decode_command(read_command(&mut cursor).unwrap()),
+            decode_command(read_command(&mut cursor, &mut cmd_buf).unwrap()),
             Some(MediaCommand::SelectSession { app_id, occurrence: 0 }) if app_id == "Spotify.exe"
         ));
         assert!(matches!(
-            decode_command(read_command(&mut cursor).unwrap()),
+            decode_command(read_command(&mut cursor, &mut cmd_buf).unwrap()),
             Some(MediaCommand::CycleSession(1))
         ));
 
@@ -618,17 +602,18 @@ mod tests {
                 preferred_players: vec!["spotify".into()],
                 pin: Some(pin.clone()),
             },
+            &mut cmd_buf,
         )
         .unwrap();
         assert!(matches!(
-            decode_command(read_command(pin_buf.as_slice()).unwrap()),
+            decode_command(read_command(pin_buf.as_slice(), &mut cmd_buf).unwrap()),
             Some(MediaCommand::Init { epoch: 7, preferred_players, pin: Some(got) })
                 if preferred_players == ["spotify"] && got == pin
         ));
 
         // Invalid / oversized frames are rejected cleanly.
-        assert!(read_command(&[0, 0, 0, 0][..]).is_err());
-        assert!(read_command(&[255, 255, 255, 255][..]).is_err());
+        assert!(read_command(&[0, 0, 0, 0][..], &mut cmd_buf).is_err());
+        assert!(read_command(&[255, 255, 255, 255][..], &mut cmd_buf).is_err());
         assert!(decode_command(WorkerCommand::Seek(f32::NAN)).is_none());
         ctl.disconnect_session(sess);
     }

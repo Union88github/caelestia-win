@@ -39,9 +39,7 @@ struct StaticSliceStream {
 }
 
 impl StaticSliceStream {
-    fn new(data: &'static [u8]) -> IStream {
-        Self { data, pos: AtomicUsize::new(0) }.into()
-    }
+    fn from_static(data: &'static [u8]) -> IStream { Self { data, pos: AtomicUsize::new(0) }.into() }
 }
 
 impl ISequentialStream_Impl for StaticSliceStream_Impl {
@@ -89,56 +87,19 @@ impl IStream_Impl for StaticSliceStream_Impl {
         Ok(())
     }
 
-    fn SetSize(&self, _libnewsize: u64) -> Result<()> {
-        Err(STG_E_ACCESSDENIED.into())
-    }
-
-    fn CopyTo(
-        &self,
-        _pstm: windows::core::Ref<'_, IStream>,
-        _cb: u64,
-        _pcbread: *mut u64,
-        _pcbwritten: *mut u64,
-    ) -> Result<()> {
-        Err(E_NOTIMPL.into())
-    }
-
-    fn Commit(&self, _grfcommitflags: &STGC) -> Result<()> {
-        Err(E_NOTIMPL.into())
-    }
-
-    fn Revert(&self) -> Result<()> {
-        Err(E_NOTIMPL.into())
-    }
-
-    fn LockRegion(&self, _liboffset: u64, _cb: u64, _dwlocktype: &LOCKTYPE) -> Result<()> {
-        Err(E_NOTIMPL.into())
-    }
-
-    fn UnlockRegion(&self, _liboffset: u64, _cb: u64, _dwlocktype: u32) -> Result<()> {
-        Err(E_NOTIMPL.into())
-    }
-
-    fn Stat(&self, pstatstg: *mut STATSTG, _grfstatflag: &STATFLAG) -> Result<()> {
-        if pstatstg.is_null() {
-            return Err(STG_E_INVALIDPOINTER.into());
-        }
-        unsafe {
-            *pstatstg = STATSTG {
-                r#type: STGTY_STREAM.0 as u32,
-                cbSize: self.data.len() as u64,
-                ..Default::default()
-            };
-        }
+    fn SetSize(&self, _: u64) -> Result<()> { Err(STG_E_ACCESSDENIED.into()) }
+    fn CopyTo(&self, _: windows::core::Ref<'_, IStream>, _: u64, _: *mut u64, _: *mut u64) -> Result<()> { Err(E_NOTIMPL.into()) }
+    fn Commit(&self, _: &STGC) -> Result<()> { Err(E_NOTIMPL.into()) }
+    fn Revert(&self) -> Result<()> { Err(E_NOTIMPL.into()) }
+    fn LockRegion(&self, _: u64, _: u64, _: &LOCKTYPE) -> Result<()> { Err(E_NOTIMPL.into()) }
+    fn UnlockRegion(&self, _: u64, _: u64, _: u32) -> Result<()> { Err(E_NOTIMPL.into()) }
+    fn Stat(&self, out: *mut STATSTG, _: &STATFLAG) -> Result<()> {
+        if out.is_null() { return Err(STG_E_INVALIDPOINTER.into()); }
+        unsafe { *out = STATSTG { r#type: STGTY_STREAM.0 as u32, cbSize: self.data.len() as u64, ..Default::default() }; }
         Ok(())
     }
-
     fn Clone(&self) -> Result<IStream> {
-        Ok(StaticSliceStream {
-            data: self.data,
-            pos: AtomicUsize::new(self.pos.load(Ordering::Relaxed)),
-        }
-        .into())
+        Ok(StaticSliceStream { data: self.data, pos: AtomicUsize::new(self.pos.load(Ordering::Relaxed)) }.into())
     }
 }
 
@@ -198,7 +159,7 @@ pub(super) struct Companion {
 impl Companion {
     fn new(dc: &ID2D1DeviceContext) -> Result<Self> {
         unsafe {
-            let stream = StaticSliceStream::new(GIF);
+            let stream = StaticSliceStream::from_static(GIF);
             let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
             let decoder = wic.CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnLoad)?;
             let count = decoder.GetFrameCount()?;
@@ -234,6 +195,7 @@ impl Companion {
             pending.push(i + w);
         }
         Self::remove_matte(pixels, w, pending);
+        pending.shrink_to(8192);
         Ok(())
     }
 
@@ -358,21 +320,17 @@ pub(super) fn draw(
     let outer_r = art_r * 1.085 + dp(5.0) + max_bar_len;
 
     // Keep the rays luminous over the dark starry harbor sky in both dark and light themes.
-    let mix_rgb = |a: Rgba, b: Rgba, t: f32| -> Rgba {
-        let ch = |x: u8, y: u8| (f32::from(x) + (f32::from(y) - f32::from(x)) * t).round() as u8;
-        Rgba::from_rgb(ch(a.r, b.r), ch(a.g, b.g), ch(a.b, b.b))
-    };
     let (top_col, mid_col, bot_col) = if pal.surface.r >= 128 {
         (
-            mix_rgb(pal.tertiary_container, Rgba::from_rgb(255, 250, 245), 0.20),
-            mix_rgb(pal.primary_container, Rgba::from_rgb(255, 245, 248), 0.24),
-            mix_rgb(pal.secondary_container, Rgba::from_rgb(245, 236, 255), 0.16).with_alpha(0.84),
+            panels::mix(pal.tertiary_container, Rgba::from_rgb(255, 250, 245), 0.20),
+            panels::mix(pal.primary_container, Rgba::from_rgb(255, 245, 248), 0.24),
+            panels::mix(pal.secondary_container, Rgba::from_rgb(245, 236, 255), 0.16).with_alpha(0.84),
         )
     } else {
         (
-            mix_rgb(pal.tertiary, Rgba::from_rgb(255, 244, 252), 0.16),
-            mix_rgb(pal.primary, Rgba::from_rgb(248, 240, 255), 0.26),
-            mix_rgb(pal.secondary, Rgba::from_rgb(218, 206, 255), 0.16).with_alpha(0.82),
+            panels::mix(pal.tertiary, Rgba::from_rgb(255, 244, 252), 0.16),
+            panels::mix(pal.primary, Rgba::from_rgb(248, 240, 255), 0.26),
+            panels::mix(pal.secondary, Rgba::from_rgb(218, 206, 255), 0.16).with_alpha(0.82),
         )
     };
     let has_spectrum = !snap.spectrum.is_empty();
@@ -477,9 +435,9 @@ fn transparent_frames_loop_on_one_bitmap() -> Result<()> {
             for index in 0..gif.count {
                 gif.show_frame(index)?;
                 assert_eq!(&gif.pixels[..4], &[0; 4]);
-                let visible = gif.pixels.chunks_exact(4).filter(|px| px[3] != 0).count();
+                let visible = gif.pixels.as_chunks::<4>().0.iter().filter(|px| px[3] != 0).count();
                 assert!((49_940..=51_143).contains(&visible), "frame {index} has {visible} visible pixels");
-                let contour = gif.pixels.chunks_exact(4).filter(|px| (1..255).contains(&px[3]));
+                let contour = gif.pixels.as_chunks::<4>().0.iter().filter(|px| (1..255).contains(&px[3]));
                 assert!(contour.clone().count() > 600, "missing edge cleanup in frame {index}");
                 assert!(contour.into_iter().all(|px| px[0] <= px[3] && px[1] <= px[3] && px[2] <= px[3]));
                 let pixel = |x: usize, y: usize| &gif.pixels[(y * 320 + x) * 4..][..4];

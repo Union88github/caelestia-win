@@ -34,12 +34,12 @@ pub fn fuzzy_score(query: &str, candidate: &str) -> Option<i32> {
                 pts += 25;
             } else if prev_match == Some(ci - 1) {
                 pts += 15;
-            } else if let Some(&(orig_idx, orig_ch)) = c_meta.get(ci) {
-                if orig_idx > 0 {
-                    let prev = c_orig[orig_idx - 1];
-                    if prev == ' ' || prev == '-' || prev == '_' || (orig_ch.is_uppercase() && prev.is_lowercase()) {
-                        pts += 18;
-                    }
+            } else if let Some(&(orig_idx, orig_ch)) = c_meta.get(ci)
+                && orig_idx > 0
+            {
+                let prev = c_orig[orig_idx - 1];
+                if prev == ' ' || prev == '-' || prev == '_' || (orig_ch.is_uppercase() && prev.is_lowercase()) {
+                    pts += 18;
                 }
             }
             score += pts;

@@ -52,7 +52,7 @@ pub enum PathCmd {
     EndClosed,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct PanelProtrusion {
     /// Span along the host edge (e.g. top..bottom for left/right panels, left..right for top/bottom).
     pub span_start: f32,
@@ -61,7 +61,7 @@ pub struct PanelProtrusion {
     pub depth: f32,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FrameGeometrySpec {
     pub width: f32,
     pub height: f32,
