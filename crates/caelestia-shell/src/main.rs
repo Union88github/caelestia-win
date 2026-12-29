@@ -224,15 +224,20 @@ fn hide_input_hwnd(hwnd: HWND) {
     }
 }
 
+fn revealed_input_ex_style(ex: u32, keep_click_through: bool) -> u32 {
+    if keep_click_through {
+        ex | WS_EX_TRANSPARENT.0
+    } else {
+        ex & !WS_EX_TRANSPARENT.0
+    }
+}
+
 fn show_input_hwnd(hwnd: HWND, rect: Option<(i32, i32, i32, i32)>) {
     unsafe {
-        #[cfg(not(test))]
-        {
-            let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
-            let next = ex & !WS_EX_TRANSPARENT.0;
-            if next != ex {
-                SetWindowLongW(hwnd, GWL_EXSTYLE, next as i32);
-            }
+        let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        let next = revealed_input_ex_style(ex, cfg!(test));
+        if next != ex {
+            SetWindowLongW(hwnd, GWL_EXSTYLE, next as i32);
         }
         let _ = EnableWindow(hwnd, true);
         let (x, y, w, h, flags) = match rect {
@@ -612,25 +617,18 @@ impl MonitorHost {
             hw
         };
 
-        set_monitor_input_hidden(mon_idx, initial_fullscreen);
+        set_monitor_input_hidden(mon_idx, true);
 
         // Invisible 1/255-alpha WS_EX_LAYERED input-catcher windows guarantee 100% reliable
         // Win32 mouse hit-testing across all edges on Windows 11 while remaining visually invisible.
-        let input_base = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED;
-        let input_ex = if initial_fullscreen {
-            input_base | WS_EX_TRANSPARENT
-        } else {
-            input_base | WS_EX_TOPMOST
-        };
-
-        #[cfg(test)]
-        let input_ex = input_ex | WS_EX_TRANSPARENT;
+        // Always start all input HWNDs locked down until the first frame commits.
+        let input_ex = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT;
         let bar_input_hwnd = unsafe {
             let hw = CreateWindowExW(
                 input_ex,
                 w!("CaelestiaShellWnd"),
                 w!("CaelestiaBarInput"),
-                style,
+                WS_POPUP,
                 desc.rect.left,
                 desc.rect.top,
                 bar_w_px as i32,
@@ -642,9 +640,7 @@ impl MonitorHost {
             )?;
             let _ = SetLayeredWindowAttributes(hw, COLORREF(0), 1, LWA_ALPHA);
             SetWindowLongPtrW(hw, GWLP_USERDATA, encode_userdata(mon_idx, InputRole::BarInput));
-            if initial_fullscreen {
-                hide_input_hwnd(hw);
-            }
+            hide_input_hwnd(hw);
             pending.0.push(hw);
             hw
         };
@@ -656,7 +652,7 @@ impl MonitorHost {
                 input_ex,
                 w!("CaelestiaShellWnd"),
                 w!("CaelestiaTopTrigger"),
-                style,
+                WS_POPUP,
                 trig_x,
                 desc.rect.top,
                 trig_w.max(60),
@@ -668,16 +664,14 @@ impl MonitorHost {
             )?;
             let _ = SetLayeredWindowAttributes(hw, COLORREF(0), 1, LWA_ALPHA);
             SetWindowLongPtrW(hw, GWLP_USERDATA, encode_userdata(mon_idx, InputRole::TopTrigger));
-            if initial_fullscreen {
-                hide_input_hwnd(hw);
-            }
+            hide_input_hwnd(hw);
             pending.0.push(hw);
             hw
         };
 
         let panel_input_hwnd = unsafe {
             let hw = CreateWindowExW(
-                input_base | WS_EX_TRANSPARENT,
+                input_ex,
                 w!("CaelestiaShellWnd"),
                 w!("CaelestiaPanelInput"),
                 WS_POPUP,
@@ -692,7 +686,6 @@ impl MonitorHost {
             )?;
             let _ = SetLayeredWindowAttributes(hw, COLORREF(0), 1, LWA_ALPHA);
             SetWindowLongPtrW(hw, GWLP_USERDATA, encode_userdata(mon_idx, InputRole::PanelInput));
-            // Panels always start closed, so keep panel_input_hwnd locked down.
             hide_input_hwnd(hw);
             pending.0.push(hw);
             hw
@@ -790,8 +783,8 @@ impl MonitorHost {
             panel_input_target: None,
             fullscreen_sources: FullscreenSources { shell: initial_fullscreen, motionwm: false, shell_exit_at: None },
             is_fullscreen: initial_fullscreen,
-            pending_input_reveal: false,
-            visibility_dirty: initial_fullscreen,
+            pending_input_reveal: !initial_fullscreen,
+            visibility_dirty: !initial_fullscreen,
             bar_dirty: true,
             panel_dirty: false,
             clip_dirty: true,
@@ -4565,5 +4558,13 @@ mod fullscreen_tests {
             );
             assert_eq!(GetCursor(), arrow, "revealed input HWND must set IDC_ARROW cursor");
         }
+    }
+
+    #[test]
+    fn revealed_input_ex_style_clears_transparent_in_prod_and_keeps_it_in_tests() {
+        let base = WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0 | WS_EX_LAYERED.0;
+        let locked = base | WS_EX_TRANSPARENT.0;
+        assert_eq!(revealed_input_ex_style(locked, false), base);
+        assert_eq!(revealed_input_ex_style(locked, true), locked);
     }
 }
