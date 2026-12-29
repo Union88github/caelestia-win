@@ -732,6 +732,7 @@ fn draw_zone_mods<'a>(
     has_layers: bool,
     mods: &ZoneMods<'a>,
     start_x: f32,
+    max_right: f32,
     gap: f32,
     pill_y: f32,
     pill_h: f32,
@@ -746,15 +747,78 @@ fn draw_zone_mods<'a>(
     out_hits: &mut Vec<HitRegion>,
     mon_w_px: f32,
 ) -> Result<()> {
-    let mut cx = start_x;
-    for m in mods.iter() {
-        draw_module(
-            dc, fonts, cache, snap, monitor, workspace, has_layers, m, cx, m.width, pill_y, pill_h,
-            bar_h_px, scale, compact, style, pill_bg, ws_trail, highlights, visualizer_rect, out_hits, mon_w_px,
-        )?;
-        cx += m.width + gap;
+    let clipped = mods.width(gap) > (max_right - start_x) + 0.5;
+    if clipped {
+        unsafe {
+            dc.PushAxisAlignedClip(
+                &D2D_RECT_F { left: start_x, top: 0.0, right: max_right.max(start_x), bottom: bar_h_px },
+                D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+            );
+        }
     }
-    Ok(())
+    let res = (|| -> Result<()> {
+        let mut cx = start_x;
+        for m in mods.iter() {
+            if cx >= max_right - 0.5 {
+                break;
+            }
+            let hit_before = out_hits.len();
+            let draw_w = m.width.min((max_right - cx).max(0.0));
+            draw_module(
+                dc, fonts, cache, snap, monitor, workspace, has_layers, m, cx, draw_w, pill_y, pill_h,
+                bar_h_px, scale, compact, style, pill_bg, ws_trail, highlights, visualizer_rect, out_hits, mon_w_px,
+            )?;
+            if clipped {
+                // Clamp emitted hit rects to this zone's non-overlapping budget.
+                let mut i = hit_before;
+                while i < out_hits.len() {
+                    let r = &mut out_hits[i].rect;
+                    let r_right = r.right().min(max_right);
+                    if r.x >= max_right - 0.5 || r_right <= r.x + 0.5 {
+                        out_hits.remove(i);
+                    } else {
+                        r.w = r_right - r.x;
+                        i += 1;
+                    }
+                }
+            }
+            cx += m.width + gap;
+        }
+        Ok(())
+    })();
+    if clipped {
+        unsafe { dc.PopAxisAlignedClip() };
+    }
+    res
+}
+
+/// Computes strictly non-overlapping `(start_x, width)` budgets for left, center, and right
+/// zones even when requested widths still exceed `max_r - min_x` at the 0.5 scale floor.
+fn non_overlapping_zones(
+    min_x: f32,
+    max_r: f32,
+    ideal_center_mid: f32,
+    gap: f32,
+    w: [f32; 3],
+) -> [(f32, f32); 3] {
+    let avail = (max_r - min_x).max(0.0);
+    let active = w.iter().filter(|&&v| v > 0.0).count();
+    let total_gaps = active.saturating_sub(1) as f32 * gap;
+    let content_avail = (avail - total_gaps).max(0.0);
+    let sum = w[0] + w[1] + w[2];
+    let (lw, cw, rw) = if sum <= content_avail + 0.5 || sum <= 0.0 {
+        (w[0], w[1], w[2])
+    } else {
+        let ratio = content_avail / sum;
+        (w[0] * ratio, w[1] * ratio, w[2] * ratio)
+    };
+    let left_x = min_x;
+    let right_x = if rw > 0.0 { (max_r - rw).max(min_x) } else { max_r };
+    let lo = if lw > 0.0 { left_x + lw + gap } else { min_x };
+    let hi_end = if rw > 0.0 { (right_x - gap).max(lo) } else { max_r };
+    let cw = cw.min((hi_end - lo).max(0.0));
+    let center_x = center_zone_x(ideal_center_mid - cw * 0.5, cw, lo, hi_end - cw, lo, hi_end);
+    [(left_x, lw), (center_x, cw), (right_x, rw)]
 }
 
 fn shrink_active_window(zones: &mut [ZoneMods<'_>; 3], excess: f32) -> f32 {
@@ -1017,16 +1081,16 @@ fn draw_bar_horizontal_inner(
             }
 
             let (lw, cw, rw) = (span(&zones[0], pads[0]), span(&zones[1], pads[1]), span(&zones[2], pads[2]));
-            let left_r = (!zones[0].is_empty()).then(|| RectF::new(min_x, gap_y, lw.min(avail_w), float_h));
-            let right_r = (!zones[2].is_empty()).then(|| { let w = rw.min(avail_w); RectF::new((max_r - w).max(min_x), gap_y, w, float_h) });
-            let center_r = (!zones[1].is_empty()).then(|| {
-                let cw_c = cw.min(if is_notch { mon_w_px } else { avail_w });
-                let cx = center_zone_x((mon_w_px - cw_c) * 0.5, cw_c, left_r.map_or(min_x, |r| r.right() + zone_gap), right_r.map_or(max_r, |r| r.x - zone_gap) - cw_c, if is_notch { 0.0 } else { min_x }, if is_notch { mon_w_px } else { max_r });
+            let [(lx, lw_b), (cx, cw_b), (rx, rw_b)] =
+                non_overlapping_zones(min_x, max_r, mon_w_px * 0.5, zone_gap, [lw, cw, rw]);
+            let left_r = (!zones[0].is_empty() && lw_b > 1.0).then(|| RectF::new(lx, gap_y, lw_b, float_h));
+            let right_r = (!zones[2].is_empty() && rw_b > 1.0).then(|| RectF::new(rx, gap_y, rw_b, float_h));
+            let center_r = (!zones[1].is_empty() && cw_b > 1.0).then(|| {
                 if is_notch {
                     let h = (bar_h_px - gap_y * 0.35).max(float_h);
-                    RectF::new(cx, if matches!(pos, BarPosition::Bottom) { bar_h_px - h } else { 0.0 }, cw_c, h)
+                    RectF::new(cx, if matches!(pos, BarPosition::Bottom) { bar_h_px - h } else { 0.0 }, cw_b, h)
                 } else {
-                    RectF::new(cx, gap_y, cw_c, float_h)
+                    RectF::new(cx, gap_y, cw_b, float_h)
                 }
             });
 
@@ -1047,7 +1111,8 @@ fn draw_bar_horizontal_inner(
                 } else {
                     draw_glass_pill(dc, r, float_h * 0.5, pal, surface_opacity, scale, has_layers, &mut glass_pills)?;
                 }
-                draw_zone_mods(dc, fonts, cache, snap, monitor, &mut workspace, has_layers, &zones[idx], r.x + pads[idx], mod_gap, r.y, r.h, bar_h_px, scale, compact, style, pill_bg, ws_trail, &mut highlights, &mut visualizer_rect, out_hits, mon_w_px)?;
+                let inner_max_r = (r.right() - pads[idx]).max(r.x + pads[idx]);
+                draw_zone_mods(dc, fonts, cache, snap, monitor, &mut workspace, has_layers, &zones[idx], r.x + pads[idx], inner_max_r, mod_gap, r.y, r.h, bar_h_px, scale, compact, style, pill_bg, ws_trail, &mut highlights, &mut visualizer_rect, out_hits, mon_w_px)?;
             }
         }
         BarStyle::Pills => {
@@ -1069,13 +1134,16 @@ fn draw_bar_horizontal_inner(
             }
 
             let (lw, cw, rw) = (pills_span(&zones[0]), pills_span(&zones[1]), pills_span(&zones[2]));
-            let right_start = if rw > 0.0 { (max_r - rw).max(min_x) } else { max_r };
-            let cx0 = center_zone_x((mon_w_px - cw) * 0.5, cw, if lw > 0.0 { min_x + lw + pill_gap } else { min_x }, (if rw > 0.0 { right_start - pill_gap } else { max_r }) - cw, min_x, max_r);
+            let spans = non_overlapping_zones(min_x, max_r, mon_w_px * 0.5, pill_gap, [lw, cw, rw]);
 
-            for (z, start_x) in [(&zones[0], min_x), (&zones[1], cx0), (&zones[2], right_start)] {
+            for (z, (start_x, budget)) in zones.iter().zip(spans) {
+                let zone_max_r = start_x + budget;
                 let mut cx = start_x;
                 for m in z.iter() {
                     let pw = (m.width + pill_pad * 2.0).max(float_h).min(avail_w);
+                    if cx + pw > zone_max_r + 0.5 {
+                        break;
+                    }
                     let pr = RectF::new(cx, gap_y, pw, float_h);
                     draw_glass_pill(dc, pr, float_h * 0.5, pal, surface_opacity, scale, has_layers, &mut glass_pills)?;
                     draw_module(dc, fonts, cache, snap, monitor, &mut workspace, has_layers, m, pr.x + (pr.w - m.width) * 0.5, m.width, pr.y, pr.h, bar_h_px, scale, compact, style, pill_bg, ws_trail, &mut highlights, &mut visualizer_rect, out_hits, mon_w_px)?;
@@ -1119,10 +1187,10 @@ fn draw_bar_horizontal_inner(
             }
 
             let (lw, cw, rw) = (zones[0].width(mod_gap), zones[1].width(mod_gap), zones[2].width(mod_gap));
-            let cx = center_zone_x(bar_rect.x + (bar_rect.w - cw) * 0.5, cw, if lw > 0.0 { inner_l + lw + mod_gap } else { inner_l }, (if rw > 0.0 { inner_r - rw - mod_gap } else { inner_r }) - cw, inner_l, inner_r);
-            for (z, sx) in [(&zones[0], inner_l), (&zones[1], cx), (&zones[2], (inner_r - rw).max(inner_l))] {
-                if !z.is_empty() {
-                    draw_zone_mods(dc, fonts, cache, snap, monitor, &mut workspace, has_layers, z, sx, mod_gap, bar_rect.y, bar_rect.h, bar_h_px, scale, compact, style, pill_bg, ws_trail, &mut highlights, &mut visualizer_rect, out_hits, mon_w_px)?;
+            let spans = non_overlapping_zones(inner_l, inner_r, bar_rect.x + bar_rect.w * 0.5, mod_gap, [lw, cw, rw]);
+            for (z, (sx, budget)) in zones.iter().zip(spans) {
+                if !z.is_empty() && budget > 1.0 {
+                    draw_zone_mods(dc, fonts, cache, snap, monitor, &mut workspace, has_layers, z, sx, sx + budget, mod_gap, bar_rect.y, bar_rect.h, bar_h_px, scale, compact, style, pill_bg, ws_trail, &mut highlights, &mut visualizer_rect, out_hits, mon_w_px)?;
                 }
             }
         }

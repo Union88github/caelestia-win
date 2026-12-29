@@ -539,7 +539,7 @@ pub(crate) fn draw_bar_visualizer(
         VisualizerStyle::Led => draw_led(dc, ax, scale, color_mode, n, peak_hold, state, pal),
         VisualizerStyle::Matrix => draw_matrix(dc, ax, scale, color_mode, n, glow, state, pal),
         VisualizerStyle::Dual => draw_dual(dc, cache, ax, scale, color_mode, n, glow, state, pal),
-        VisualizerStyle::Pulse => draw_pulse(dc, cache, ax, scale, color_mode, glow, state, pal),
+        VisualizerStyle::Pulse => draw_pulse(dc, cache, ax, scale, color_mode, n, glow, state, pal),
         VisualizerStyle::Waveform => draw_waveform(dc, cache, ax, scale, color_mode, n, glow, state, pal),
     }
 }
@@ -856,6 +856,18 @@ fn draw_dual(
 // 7. Pulse (Living Bass Orb + Beat Ripple Ring + Satellite Micro-Bars)
 // ============================================================================
 
+fn pulse_band_energies(levels: &[f32; MAX_VIZ_BARS], n: usize) -> (f32, f32, f32) {
+    let n = n.clamp(4, MAX_VIZ_BARS);
+    let avg = |lo: usize, hi: usize| -> f32 {
+        let count = hi.saturating_sub(lo).max(1);
+        let sum: f32 = (lo..lo + count).map(|i| levels[i.min(n - 1)].clamp(0.0, 1.0)).sum();
+        (sum / count as f32).clamp(0.0, 1.0)
+    };
+    let b1 = (n / 3).max(1);
+    let b2 = ((n * 2) / 3).max(b1 + 1).min(n - 1);
+    (avg(0, b1), avg(b1, b2), avg(b2, n))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_pulse(
     dc: &ID2D1DeviceContext,
@@ -863,15 +875,14 @@ fn draw_pulse(
     ax: VizAxis,
     scale: f32,
     color_mode: VisualizerColor,
+    n: usize,
     glow: bool,
     state: &VizAnimState,
     pal: &M3DarkPalette,
 ) -> Result<()> {
     let (cx, cy) = (ax.area.x + ax.area.w * 0.5, ax.area.y + ax.area.h * 0.5);
     let min_dim = ax.area.w.min(ax.area.h);
-    let bass = ((state.levels[0] + state.levels[1] + state.levels[2]) / 3.0).clamp(0.0, 1.0);
-    let mid = ((state.levels[4] + state.levels[5]) * 0.5).clamp(0.0, 1.0);
-    let high = ((state.levels[8] + state.levels[9]) * 0.5).clamp(0.0, 1.0);
+    let (bass, mid, high) = pulse_band_energies(&state.levels, n);
     let core_col = viz_color_at(color_mode, 0.25, 0.72, pal, state.album_accent);
     let ring_col = viz_color_at(color_mode, 0.78, 0.58, pal, state.album_accent);
     let max_r = (min_dim * 0.46).max(3.0 * scale);
@@ -1182,5 +1193,22 @@ mod tests {
             let p = std::path::Path::new(&dir).join("viz_all_styles_sheet.png");
             save_wic_png(&wic, &bmp, &p);
         }
+    }
+
+    #[test]
+    fn pulse_band_energies_respond_for_four_and_eight_bars() {
+        let mut levels = [0.0f32; MAX_VIZ_BARS];
+        levels[0] = 0.9;
+        levels[1] = 0.6;
+        levels[2] = 0.5;
+        levels[3] = 0.4;
+        let (b4, m4, h4) = pulse_band_energies(&levels, 4);
+        assert!(b4 > 0.8 && m4 > 0.5 && h4 > 0.4, "4 bars: b={b4} m={m4} h={h4}");
+
+        for (i, slot) in levels.iter_mut().enumerate().take(8) {
+            *slot = 0.8 - i as f32 * 0.05;
+        }
+        let (b8, m8, h8) = pulse_band_energies(&levels, 8);
+        assert!(b8 > 0.7 && m8 > 0.5 && h8 > 0.4, "8 bars: b={b8} m={m8} h={h8}");
     }
 }

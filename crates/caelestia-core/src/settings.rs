@@ -317,7 +317,7 @@ impl Slider {
             Self::BorderRounding => (0.0, 32.0),
             Self::PanelRounding => (8.0, 32.0),
             Self::PillGap => (2.0, 18.0),
-            Self::WorkspaceMaxIcons => (1.0, 8.0),
+            Self::WorkspaceMaxIcons => (0.0, 8.0),
             Self::VizWidth => (28.0, 160.0),
             Self::VizBars => (4.0, 24.0),
             Self::VizSensitivity => (0.5, 2.0),
@@ -334,7 +334,7 @@ impl Slider {
             Self::BorderRounding => cfg.appearance.border_rounding_dp,
             Self::PanelRounding => cfg.appearance.panel_rounding_dp,
             Self::PillGap => cfg.bar.pill_gap_dp,
-            Self::WorkspaceMaxIcons => cfg.bar.workspace_max_icons.clamp(1, 8) as f32,
+            Self::WorkspaceMaxIcons => cfg.bar.workspace_max_icons.min(8) as f32,
             Self::VizWidth => cfg.bar.viz_width_dp.clamp(28.0, 160.0),
             Self::VizBars => cfg.bar.viz_bars.clamp(4, 24) as f32,
             Self::VizSensitivity => cfg.bar.viz_sensitivity.clamp(0.5, 2.0),
@@ -365,7 +365,7 @@ impl Slider {
             Self::BorderRounding => Setting::BorderRounding(raw.round()),
             Self::PanelRounding => Setting::PanelRounding(raw.round()),
             Self::PillGap => Setting::PillGap(raw.round()),
-            Self::WorkspaceMaxIcons => Setting::WorkspaceMaxIcons(raw.round().clamp(1., 8.) as usize),
+            Self::WorkspaceMaxIcons => Setting::WorkspaceMaxIcons(raw.round().clamp(0., 8.) as usize),
             Self::VizWidth => Setting::VizWidth(raw.round()),
             Self::VizBars => Setting::VizBars(raw.round().clamp(4., 24.) as usize),
             Self::VizSensitivity => Setting::VizSensitivity((raw * 20.).round() / 20.),
@@ -788,6 +788,12 @@ hover_close_delay_ms = 9223372036854775807
         assert!(live.appearance.surface_opacity.is_finite());
         assert!(live.bar.width_dp.is_finite());
         assert!(live.bar.pill_gap_dp.is_finite());
+
+        // WorkspaceMaxIcons = 0 ("dots only") must round-trip cleanly through Slider.
+        Slider::WorkspaceMaxIcons.at(0.0).apply(&mut live);
+        assert_eq!(live.bar.workspace_max_icons, 0);
+        assert_eq!(Slider::WorkspaceMaxIcons.value(&live), 0.0);
+        assert_eq!(Slider::WorkspaceMaxIcons.fraction(&live), 0.0);
     }
 
     #[test]

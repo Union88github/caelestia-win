@@ -18,7 +18,7 @@ use windows::UI::Composition::{
     CompositionRoundedRectangleGeometry, CompositionStretch, CompositionSurfaceBrush,
     ContainerVisual, SpriteVisual,
 };
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::ID2D1DeviceContext;
 use windows::Win32::System::WinRT::Composition::{
     ICompositionDrawingSurfaceInterop, ICompositorDesktopInterop,
@@ -29,11 +29,11 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongPtrW, LoadCursorW,
-    RegisterClassW, SendMessageW, SetCursor, SetForegroundWindow, SetWindowLongPtrW, ShowWindow,
-    CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HTCAPTION, IDC_ARROW, IDC_HAND, SW_SHOW,
-    WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCLBUTTONDOWN, WM_SETCURSOR, WNDCLASSW,
-    WS_EX_NOREDIRECTIONBITMAP, WS_POPUP,
+    RegisterClassW, SendMessageW, SetCursor, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
+    ShowWindow, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HTCAPTION, IDC_ARROW, IDC_HAND,
+    SWP_NOACTIVATE, SWP_NOZORDER, SW_SHOW, WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY,
+    WM_DPICHANGED, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_NCLBUTTONDOWN, WM_SETCURSOR, WNDCLASSW, WS_EX_NOREDIRECTIONBITMAP, WS_POPUP,
 };
 use windows_numerics::Vector2;
 
@@ -164,6 +164,8 @@ pub enum SettingsWindowEvent {
     Closed,
     /// Visual state changed and requires a repaint.
     RedrawNeeded,
+    /// Monitor DPI changed (e.g. window dragged across monitors with different scaling).
+    DpiChanged { width_px: i32, height_px: i32, raw_scale: f32 },
 }
 
 struct WindowInputState {
@@ -443,6 +445,29 @@ unsafe extern "system" fn settings_wnd_proc(
             if wake { invoke_wake(cell); }
             return LRESULT(0);
         }
+        WM_DPICHANGED => {
+            let new_dpi = (wparam.0 & 0xFFFF) as u32;
+            let rect_ptr = lparam.0 as *const RECT;
+            if !rect_ptr.is_null() && new_dpi > 0 {
+                let rc = unsafe { *rect_ptr };
+                let w = (rc.right - rc.left).max(1);
+                let h = (rc.bottom - rc.top).max(1);
+                let raw_scale = new_dpi as f32 / 96.0;
+                unsafe {
+                    let _ = SetWindowPos(hwnd, None, rc.left, rc.top, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+                }
+                if let Ok(mut st) = cell.try_borrow_mut() {
+                    st.scale = effective_scale(w as f32, h as f32, raw_scale);
+                    st.hits.clear();
+                    st.hovered_idx = None;
+                    st.dragging_slider = None;
+                    st.dirty = true;
+                    st.push_event(SettingsWindowEvent::DpiChanged { width_px: w, height_px: h, raw_scale });
+                }
+                invoke_wake(cell);
+            }
+            return LRESULT(0);
+        }
         WM_CLOSE => {
             if cell.try_borrow_mut().ok().is_some_and(|mut st| st.request_close()) {
                 invoke_wake(cell);
@@ -473,14 +498,16 @@ pub struct SettingsWindow {
     height_px: i32,
     scale: f32,
     tint: Rgba,
+    blur_sigma_dp: f32,
     blur_sigma_px: f32,
     target: Option<DesktopWindowTarget>,
-    _root: ContainerVisual,
+    root: ContainerVisual,
     blur_visual: SpriteVisual,
+    tint_visual: SpriteVisual,
     tint_brush: CompositionColorBrush,
-    _content_visual: SpriteVisual,
+    content_visual: SpriteVisual,
     content_surface: CompositionDrawingSurface,
-    _clip_geom: CompositionRoundedRectangleGeometry,
+    clip_geom: CompositionRoundedRectangleGeometry,
     input: Rc<RefCell<WindowInputState>>,
     scratch_hits: Vec<PanelHitRegion>,
 }
@@ -601,14 +628,16 @@ impl SettingsWindow {
             height_px,
             scale,
             tint,
+            blur_sigma_dp,
             blur_sigma_px,
             target: Some(target),
-            _root: root,
+            root,
             blur_visual,
+            tint_visual,
             tint_brush,
-            _content_visual: content_visual,
+            content_visual,
             content_surface,
-            _clip_geom: clip_geom,
+            clip_geom,
             input,
             scratch_hits: Vec::new(),
         })
@@ -685,11 +714,48 @@ impl SettingsWindow {
             self.tint_brush.SetColor(dcomp_color(tint))?;
             self.tint = tint;
         }
+        self.blur_sigma_dp = blur_sigma_dp;
         let sigma_px = effective_blur_sigma_dp(blur_sigma_dp) * self.scale;
         if (sigma_px - self.blur_sigma_px).abs() > 0.01 {
             apply_blur(gfx, &self.blur_visual, sigma_px)?;
             self.blur_sigma_px = sigma_px;
         }
+        Ok(())
+    }
+
+    /// Resizes composition visuals, rounded clip, backing surface, and blur sigma after `WM_DPICHANGED`.
+    pub fn handle_dpi_changed(
+        &mut self,
+        gfx: &GraphicsEngine,
+        width_px: i32,
+        height_px: i32,
+        raw_scale: f32,
+    ) -> Result<()> {
+        let w = width_px.max(1);
+        let h = height_px.max(1);
+        let next_scale = effective_scale(w as f32, h as f32, raw_scale);
+        self.width_px = w;
+        self.height_px = h;
+        self.scale = next_scale;
+
+        let size_f = Vector2::new(w as f32, h as f32);
+        let radius_px = (CORNER_RADIUS_DP * next_scale).min(size_f.X * 0.5).min(size_f.Y * 0.5);
+        self.root.SetSize(size_f)?;
+        self.clip_geom.SetSize(size_f)?;
+        self.clip_geom.SetCornerRadius(Vector2::new(radius_px, radius_px))?;
+        self.blur_visual.SetSize(size_f)?;
+        self.tint_visual.SetSize(size_f)?;
+        self.content_visual.SetSize(size_f)?;
+        self.content_surface.Resize(SizeInt32 { Width: w, Height: h })?;
+
+        let sigma_px = effective_blur_sigma_dp(self.blur_sigma_dp) * next_scale;
+        if (sigma_px - self.blur_sigma_px).abs() > 0.01 {
+            apply_blur(gfx, &self.blur_visual, sigma_px)?;
+            self.blur_sigma_px = sigma_px;
+        }
+        let mut st = self.input.borrow_mut();
+        st.scale = next_scale;
+        st.dirty = true;
         Ok(())
     }
 

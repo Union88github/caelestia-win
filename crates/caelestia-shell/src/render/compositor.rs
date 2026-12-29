@@ -1208,6 +1208,8 @@ impl MonitorVisualTree {
         let offset = self.panel_brush.Offset()?;
         layer.visual.SetOffset(self.panel_visual.Offset()?)?;
         layer.visual.SetSize(self.panel_visual.Size()?)?;
+        layer.visual.SetCenterPoint(self.panel_visual.CenterPoint()?)?;
+        layer.visual.SetScale(self.panel_visual.Scale()?)?;
         layer.visual.SetOpacity(strength * self.panel_visual.Opacity()?)?;
         layer.reveal(RectF::new(tile.x + offset.X, tile.y + offset.Y, tile.w, tile.h))?;
         let radius = tile.w * 0.3;

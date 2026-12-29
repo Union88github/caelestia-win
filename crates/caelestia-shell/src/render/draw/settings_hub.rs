@@ -588,7 +588,7 @@ impl<'a> HubCtx<'a> {
             Slider::FrameOpacity | Slider::CardOpacity | Slider::VizSensitivity => {
                 stack_fmt!(16, "{:.0}%", slider.value(cfg) * 100.0)
             }
-            Slider::WorkspaceMaxIcons => stack_fmt!(16, "{}", cfg.bar.workspace_max_icons.clamp(1, 8)),
+            Slider::WorkspaceMaxIcons => stack_fmt!(16, "{}", cfg.bar.workspace_max_icons.min(8)),
             Slider::VizBars => stack_fmt!(16, "{}", cfg.bar.viz_bars.clamp(4, 24)),
             _ => stack_fmt!(16, "{:.0} dp", slider.value(cfg)),
         };
@@ -1334,7 +1334,7 @@ fn draw_page_workspaces(
         "Style: {}  ·  Feel: {}  ·  Max icons: {}  ·  Trail: {}",
         cur_ws.as_str(),
         cfg.bar.ws_anim().as_str(),
-        cfg.bar.workspace_max_icons.clamp(1, 8),
+        cfg.bar.workspace_max_icons.min(8),
         if cfg.bar.workspace_trail { "on" } else { "off" }
     );
     ctx.text(r(sum_card.x + 62.0, sum_card.y + 40.0, sum_card.w - 78.0, 16.0), summary.as_str(), 11.2, p.on_surface_variant, DWRITE_TEXT_ALIGNMENT_LEADING, FontEngine::weight_normal())?;
@@ -2043,17 +2043,19 @@ fn draw_page_about(
     let mut sy = ctx.card_header(x + 18.0, y + 14.0, w - 36.0, "terminal", "Keyboard Shortcuts", None)?;
     let hk = &snap.config.hotkeys;
     let bindings = [
-        ("Dashboard", if hk.dashboard.trim().is_empty() { "Alt+Shift+D" } else { hk.dashboard.trim() }),
-        ("Notifications", if hk.notifications.trim().is_empty() { "Alt+Shift+N" } else { hk.notifications.trim() }),
-        ("Session Drawer", if hk.session.trim().is_empty() { "Alt+Shift+P" } else { hk.session.trim() }),
+        ("Dashboard", hk.dashboard.trim()),
+        ("Notifications", hk.notifications.trim()),
+        ("Session Drawer", hk.session.trim()),
     ];
-    for (i, (label, keys)) in bindings.into_iter().enumerate() {
+    for (i, (label, raw_keys)) in bindings.into_iter().enumerate() {
+        let disabled = raw_keys.is_empty();
+        let keys = if disabled { "Disabled" } else { raw_keys };
         ctx.text(r(x + 18.0, sy, 220.0, 32.0), label, 12.6, p.on_surface, DWRITE_TEXT_ALIGNMENT_LEADING, FontEngine::weight_medium())?;
         let kw = (keys.len() as f32 * 7.2 + 24.0).max(96.0);
         let kbd = r(x + w - 18.0 - kw, sy + 4.0, kw, 24.0);
         ctx.fill(kbd, 7.0, p.surface_container_high)?;
         ctx.stroke(kbd, 7.0, 1.0, p.outline_variant.with_alpha(0.45))?;
-        ctx.rubik(kbd, keys, 11.0, p.primary, DWRITE_TEXT_ALIGNMENT_CENTER, FontEngine::weight_semibold())?;
+        ctx.rubik(kbd, keys, 11.0, if disabled { p.on_surface_variant } else { p.primary }, DWRITE_TEXT_ALIGNMENT_CENTER, FontEngine::weight_semibold())?;
         sy += 34.0;
         if i + 1 < bindings.len() {
             ctx.line(x + 18.0, sy, w - 36.0, p.outline_variant.with_alpha(0.16))?;

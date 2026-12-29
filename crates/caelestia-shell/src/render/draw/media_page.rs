@@ -126,11 +126,11 @@ fn draw_controls(
             (a - dp(62.0), dp(62.0), dp(24.0), a + dp(6.0), dp(24.0), dp(15.0), card_r.y + inner_h * 0.415, card_r.y + inner_h * 0.645, card_r.bottom() - dp(78.0))
         }
     };
-    for (txt, sz, weight, v_align, rect, col) in [
-        (m_title, title_sz, FontEngine::weight_semibold(), DWRITE_PARAGRAPH_ALIGNMENT_FAR, RectF::new(rx, title_y, rw, title_h), pal.on_surface),
-        (m_artist, artist_sz, FontEngine::weight_normal(), DWRITE_PARAGRAPH_ALIGNMENT_NEAR, RectF::new(rx, artist_y, rw, artist_h), pal.primary),
+    for (txt, sz, weight, v_align, rect, col, wrap) in [
+        (m_title, title_sz, FontEngine::weight_semibold(), DWRITE_PARAGRAPH_ALIGNMENT_FAR, RectF::new(rx, title_y, rw, title_h), pal.on_surface, true),
+        (m_artist, artist_sz, FontEngine::weight_normal(), DWRITE_PARAGRAPH_ALIGNMENT_NEAR, RectF::new(rx, artist_y, rw, artist_h), pal.primary, false),
     ] {
-        draw_text(dc, fonts, txt, FAMILY_SANS, sz, weight, DWRITE_TEXT_ALIGNMENT_CENTER, v_align, rect, col, true)?;
+        draw_text(dc, fonts, txt, FAMILY_SANS, sz, weight, DWRITE_TEXT_ALIGNMENT_CENTER, v_align, rect, col, wrap)?;
     }
     if let Some(l) = lyrics {
         if l.synced {

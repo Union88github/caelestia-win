@@ -1099,18 +1099,21 @@ fn hidden_compositor_reveal() -> Result<()> {
         assert_eq!(tree.panel_visual.Children()?.Count()?, 0);
         tree.set_panel_bounds(None, None, 0., 0., false, false)?;
         assert!(!tree.panel_visual.IsVisible()?);
-        // Draw a partially revealed popout after the large dashboard. Its
-        // hidden portion must also be ready when only the brush offset changes.
+        // Draw a partially revealed popout after the large dashboard. Switching to
+        // a much smaller panel shrinks the retained backing and requires a full
+        // initialization paint first; subsequent paints use the bounded update rect.
         let small = (212.5, 74.);
         let reveal = RectF::new(60., 100., 40., small.1);
         tree.set_panel_bounds(Some(reveal), Some(small), 0.3, 0.2, false, false)?;
-        let update = tree.panel_update_rect(small, 0).unwrap();
-        assert_eq!((update.left, update.top, update.right, update.bottom), (0, 0, 215, 76));
+        assert_eq!(tree.panel_size, (256, 128));
+        assert_ne!(Some(tree.panel_size), backing);
+        assert!(tree.panel_update_rect(small, 0).is_none());
         tree.draw_panel_from(small, 0, |dc, _, _| {
             dc.Clear(None);
             Ok(())
         })?;
-        assert_eq!(Some(tree.panel_size), backing);
+        let update = tree.panel_update_rect(small, 0).unwrap();
+        assert_eq!((update.left, update.top, update.right, update.bottom), (0, 0, 215, 76));
         let large = (dash_w + 128., dash_h);
         tree.set_panel_bounds(Some(open), Some(large), 1., 1., false, true)?;
         assert!(tree.panel_update_rect(large, 100).is_none());

@@ -620,6 +620,8 @@ struct MonitorHost {
     panel_rect: Option<RectF>,
     panel_target_size: Option<(f32, f32)>,
     panel_input_target: Option<RectF>,
+    /// Last `(progress, nudge_dir)` applied to `set_floating_panel_bounds` for exact inverse hit-testing.
+    floating_panel_xform: Option<(f32, (f32, f32))>,
     fullscreen_sources: FullscreenSources,
     is_fullscreen: bool,
     pending_input_reveal: bool,
@@ -810,6 +812,7 @@ impl MonitorHost {
             panel_rect: None,
             panel_target_size: None,
             panel_input_target: None,
+            floating_panel_xform: None,
             fullscreen_sources: FullscreenSources { shell: initial_fullscreen, motionwm: false, shell_exit_at: None },
             is_fullscreen: initial_fullscreen,
             pending_input_reveal: !initial_fullscreen,
@@ -1106,13 +1109,22 @@ impl MonitorHost {
         let reveal = self.panel_rect?;
         let mut u = x + target.x.floor() - reveal.x;
         let mut v = y + target.y.floor() - reveal.y;
-        if !RectF::new(0., 0., reveal.w, reveal.h).contains(u, v) {
-            return None;
-        }
         if self.bar_borderless {
-            if self.dash_open || (self.popout_anim.to > 0.5 && self.popout_content.value > 0.5) || self.right_anim.to > 0.5 {
-                return Some((u, v));
+            if !(self.dash_open || (self.popout_anim.to > 0.5 && self.popout_content.value > 0.5) || self.right_anim.to > 0.5) {
+                return None;
             }
+            // Exact inverse of `set_floating_panel_bounds`: directional 8px nudge + center-anchored scale.
+            if let Some((prog, nd)) = self.floating_panel_xform {
+                let p = prog.clamp(0.0, 1.0);
+                let s = 0.93 + 0.07 * p;
+                let nudge = 8.0 * (1.0 - p);
+                let (cx, cy) = (reveal.w * 0.5, reveal.h * 0.5);
+                u = cx + (u - nd.0 * nudge - cx) / s;
+                v = cy + (v - nd.1 * nudge - cy) / s;
+            }
+            return RectF::new(0., 0., reveal.w, reveal.h).contains(u, v).then_some((u, v));
+        }
+        if !RectF::new(0., 0., reveal.w, reveal.h).contains(u, v) {
             return None;
         }
         if self.dash_open {
@@ -1344,6 +1356,8 @@ struct ShellApp {
     devices_ctl: DeviceListController,
     /// Settings changed on the Settings page and not yet written to the file.
     unsaved: Vec<Setting>,
+    /// Set when a "Reset defaults" write is still pending (or failed transiently and needs retry).
+    reset_pending: bool,
     save_at: Option<Instant>,
     save_retries: u8,
     saved_config_rev: u64,
@@ -1480,6 +1494,7 @@ impl ShellApp {
             lyrics_ctl,
             devices_ctl,
             unsaved: Vec::new(),
+            reset_pending: false,
             save_at: None,
             save_retries: 0,
             saved_config_rev: 0,
@@ -1760,12 +1775,32 @@ impl ShellApp {
         }
     }
 
+    fn enter_dashboard_tab(&mut self, tab: u8, entered_media: bool, entered_perf: bool) {
+        if entered_perf {
+            let _ = self.gauge_request.try_send((true, true));
+            self.last_gauge_sample = Instant::now();
+        }
+        if entered_media {
+            self.retry_failed_lyrics();
+        }
+        let _ = tab;
+        self.sync_lyrics();
+    }
+
     fn open_dashboard_tab(&mut self, mon_idx: usize, tab: u8) {
+        let (mut was_open, mut entered_media, mut entered_perf) = (false, false, false);
         if let Some(h) = self.hosts.get_mut(mon_idx) {
+            was_open = h.dash_open;
+            entered_media = tab == 1 && (!was_open || h.dashboard.tab() != 1);
+            entered_perf = tab == 2 && (!was_open || h.dashboard.tab() != 2);
             h.dashboard.select(tab);
             h.panel_dirty = true;
         }
-        self.open_dashboard(mon_idx);
+        if was_open {
+            self.enter_dashboard_tab(tab, entered_media, entered_perf);
+        } else {
+            self.open_dashboard(mon_idx);
+        }
     }
 
     fn open_dashboard(&mut self, mon_idx: usize) {
@@ -2067,6 +2102,14 @@ impl ShellApp {
         self.sync_lyrics();
     }
 
+    fn flash_settings_saved(&mut self) {
+        self.settings_hub.saved_flash = 1.0;
+        self.settings_saved_flash_at = Some(Instant::now() + Duration::from_millis(1600));
+        if let Some(win) = &mut self.settings_window {
+            win.mark_dirty();
+        }
+    }
+
     /// Applies a change from the Settings page at once and saves it shortly after.
     fn change_setting(&mut self, setting: Setting, defer_rebuild: bool) {
         let mut changes = vec![setting];
@@ -2084,18 +2127,19 @@ impl ShellApp {
         self.unsaved.extend(changes);
         self.save_retries = 0;
         self.save_at = Some(Instant::now() + SAVE_DELAY);
-        self.settings_hub.saved_flash = 1.0;
-        self.settings_saved_flash_at = Some(Instant::now() + Duration::from_millis(1600));
         self.apply_config_inner(next, defer_rebuild);
     }
 
     fn save_settings(&mut self) {
         self.save_at = None;
-        if self.unsaved.is_empty() {
+        if self.unsaved.is_empty() && !self.reset_pending {
             return;
         }
-        let mut scratch = self.config.clone();
         let mut fields = Vec::new();
+        if self.reset_pending {
+            fields.extend_from_slice(caelestia_core::settings::reset_defaults_fields());
+        }
+        let mut scratch = self.config.clone();
         for setting in &self.unsaved {
             for field in setting.apply_fields(&mut scratch) {
                 if !fields.contains(&field) {
@@ -2105,18 +2149,21 @@ impl ShellApp {
         }
         if fields.is_empty() {
             self.unsaved.clear();
+            self.reset_pending = false;
             self.save_retries = 0;
             return;
         }
         match save_fields(&self.config, &fields) {
             Ok(rev) => {
                 self.unsaved.clear();
+                self.reset_pending = false;
                 self.save_retries = 0;
                 self.saved_config_rev = rev;
+                self.flash_settings_saved();
             }
             Err(err) => {
                 eprintln!("Could not save the settings: {err}");
-                // Keep pending edits for later retries, external fixes, or shutdown.
+                // Keep pending edits/reset for later retries, external fixes, or shutdown.
                 if self.save_retries < 3 {
                     let delay_ms = 1000u64 << self.save_retries;
                     self.save_retries += 1;
@@ -2176,18 +2223,9 @@ impl ShellApp {
         next.media.lyrics = defaults.media.lyrics;
         self.apply_config(next);
         self.unsaved.clear();
-        self.save_at = None;
-        let fields = caelestia_core::settings::reset_defaults_fields();
-        match save_fields(&self.config, fields) {
-            Ok(rev) => {
-                self.saved_config_rev = rev;
-            }
-            Err(err) => {
-                eprintln!("Could not save reset defaults: {err}");
-            }
-        }
-        self.settings_hub.saved_flash = 1.0;
-        self.settings_saved_flash_at = Some(Instant::now() + Duration::from_millis(1600));
+        self.reset_pending = true;
+        self.save_retries = 0;
+        self.save_settings();
         if let Some(win) = &mut self.settings_window {
             win.mark_dirty();
         }
@@ -2228,11 +2266,7 @@ impl ShellApp {
                         let target = !self.startup_enabled;
                         if let Ok(enabled) = services::startup::set_enabled(target) {
                             self.startup_enabled = enabled;
-                            self.settings_hub.saved_flash = 1.0;
-                            self.settings_saved_flash_at = Some(Instant::now() + Duration::from_millis(1600));
-                            if let Some(win) = &mut self.settings_window {
-                                win.mark_dirty();
-                            }
+                            self.flash_settings_saved();
                         }
                     }
                     PanelClickAction::EditConfig => {
@@ -2273,6 +2307,16 @@ impl ShellApp {
                         self.settings_hub.hovered = idx;
                         if let Some(win) = &mut self.settings_window {
                             win.mark_dirty();
+                        }
+                    }
+                }
+                SettingsWindowEvent::DpiChanged { width_px, height_px, raw_scale } => {
+                    self.settings_hub.hovered = None;
+                    if let Some(win) = &mut self.settings_window {
+                        if let Err(err) = win.handle_dpi_changed(&self.gfx, width_px, height_px, raw_scale) {
+                            eprintln!("Settings DPI resize failed: {err}");
+                        } else {
+                            let _ = self.gfx.commit();
                         }
                     }
                 }
@@ -3011,9 +3055,7 @@ impl ShellApp {
                     hm.dashboard.select(tab);
                     hm.panel_dirty = true;
                 }
-                if entered_perf { let _ = self.gauge_request.try_send((true, true)); self.last_gauge_sample = Instant::now(); }
-                if entered_media { self.retry_failed_lyrics(); }
-                self.sync_lyrics();
+                self.enter_dashboard_tab(tab, entered_media, entered_perf);
             }
             PanelClickAction::CalendarPrev | PanelClickAction::CalendarNext | PanelClickAction::CalendarToday => {
                 if let Some(hm) = self.hosts.get_mut(mon_idx) {
@@ -3485,11 +3527,12 @@ impl ShellApp {
             // Dedicated tiny visualizer overlay (never triggers bar_dirty or full-bar repaints).
             let has_standalone_viz = h.mod_flags.has_visualizer();
             let viz_signal_live = snap.media.playing || (has_standalone_viz && has_audio_energy);
-            let viz_waiting_hide = has_standalone_viz
-                && snap.config.bar.viz_hide_when_silent
-                && h.viz_state.is_audible();
+            let hide_silent_cfg = has_standalone_viz && snap.config.bar.viz_hide_when_silent;
+            let viz_waiting_hide = hide_silent_cfg && h.viz_state.is_audible();
             let viz_active = viz_signal_live || !h.viz_state.is_settled_silent() || viz_waiting_hide;
-            let viz_needs_step = h.tree.has_viz_rect() && (viz_active || bar_was_dirty);
+            let viz_has_rect = h.tree.has_viz_rect();
+            let viz_needs_step = (viz_has_rect && (viz_active || bar_was_dirty))
+                || (hide_silent_cfg && (viz_waiting_hide || !h.viz_state.is_settled_silent()));
             if viz_needs_step && (bar_viz_due || bar_was_dirty) {
                 let bcfg = &snap.config.bar;
                 h.viz_state.step(
@@ -3501,31 +3544,36 @@ impl ShellApp {
                     viz_signal_live,
                     snap.media.art_bgra.as_ref(),
                 );
-                let scale = h.desc.scale();
-                let horiz = h.tree.viz_is_horizontal();
-                let cache = &h.render_cache;
-                let viz_state = &h.viz_state;
-                if h.tree.paint_viz(|dc, _off, local| {
-                    bar_visualizer::draw_bar_visualizer(
-                        dc,
-                        cache,
-                        local,
-                        scale,
-                        horiz,
-                        bcfg.viz_style_kind(),
-                        bcfg.viz_color_kind(),
-                        bcfg.viz_bars,
-                        bcfg.viz_peak_hold,
-                        bcfg.viz_glow,
-                        viz_state,
-                        snap.palette,
-                    )
-                })? {
-                    needs_commit = true;
+                if viz_has_rect {
+                    let scale = h.desc.scale();
+                    let horiz = h.tree.viz_is_horizontal();
+                    let cache = &h.render_cache;
+                    let viz_state = &h.viz_state;
+                    if h.tree.paint_viz(|dc, _off, local| {
+                        bar_visualizer::draw_bar_visualizer(
+                            dc,
+                            cache,
+                            local,
+                            scale,
+                            horiz,
+                            bcfg.viz_style_kind(),
+                            bcfg.viz_color_kind(),
+                            bcfg.viz_bars,
+                            bcfg.viz_peak_hold,
+                            bcfg.viz_glow,
+                            viz_state,
+                            snap.palette,
+                        )
+                    })? {
+                        needs_commit = true;
+                        painted_viz = true;
+                    }
+                } else {
+                    // Advance the timer reference even when hidden so silence_secs steps accurately.
                     painted_viz = true;
                 }
             }
-            if has_standalone_viz && snap.config.bar.viz_hide_when_silent {
+            if hide_silent_cfg {
                 let audible_now = viz_signal_live || h.viz_state.is_audible();
                 if audible_now != h.viz_was_audible {
                     h.viz_was_audible = audible_now;
@@ -3533,10 +3581,10 @@ impl ShellApp {
                     any_animating = true;
                 }
             }
-            let still_waiting_hide = has_standalone_viz
-                && snap.config.bar.viz_hide_when_silent
-                && h.viz_state.is_audible();
-            if h.tree.has_viz_rect() && (viz_signal_live || !h.viz_state.is_settled_silent() || still_waiting_hide) {
+            let still_waiting_hide = hide_silent_cfg && h.viz_state.is_audible();
+            if (viz_has_rect && (viz_signal_live || !h.viz_state.is_settled_silent()))
+                || still_waiting_hide
+            {
                 any_viz_animating = true;
             }
 
@@ -3561,6 +3609,7 @@ impl ShellApp {
                         h.clip_dirty = false;
                         h.panel_rect = panel_rect;
                         h.panel_target_size = target_sz;
+                        h.floating_panel_xform = panel_rect.map(|_| (slide_prog, nudge_dir));
                         h.tree.set_floating_panel_bounds(
                             panel_rect,
                             slide_prog,
@@ -3575,6 +3624,7 @@ impl ShellApp {
                         }
                     }
                 } else {
+                    h.floating_panel_xform = None;
                     if h.clip_dirty {
                         h.tree.update_clip(gfx, &spec, panel_rect)?;
                         h.clip_dirty = false;
