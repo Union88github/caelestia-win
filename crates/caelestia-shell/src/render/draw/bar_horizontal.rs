@@ -756,25 +756,26 @@ fn clamp_hits_and_highlights_x(
     }
 }
 
-/// Applies `[min_x, max_x]` compositor clip bounds to `WorkspaceInk` and `visualizer_rect`
-/// whenever a module overflows its horizontal zone budget.
+/// Applies `[min_x, max_x]` compositor clip bounds to `WorkspaceInk` (when `clip_workspace`)
+/// and `visualizer_rect` (when `clip_viz`) if a module overflows its horizontal budget.
 fn bound_compositor_overlays_x(
     workspace: &mut Option<WorkspaceInk>,
-    is_workspace: bool,
+    clip_workspace: bool,
     visualizer_rect: &mut Option<RectF>,
+    clip_viz: bool,
     min_x: f32,
     max_x: f32,
     bar_h_px: f32,
 ) {
     let min_x = min_x.max(0.0);
     let max_x = max_x.max(min_x);
-    if is_workspace
+    if clip_workspace
         && let Some(ink) = workspace.as_mut()
         && (ink.bounds.x < min_x - 0.5 || ink.bounds.right() > max_x + 0.5)
     {
         ink.clip_bounds = Some(RectF::new(min_x, 0.0, max_x - min_x, bar_h_px));
     }
-    if let Some(vr) = *visualizer_rect {
+    if clip_viz && let Some(vr) = *visualizer_rect {
         let vl = vr.x.max(min_x);
         let vrr = vr.right().min(max_x);
         if vrr - vl < 4.0 {
@@ -836,11 +837,14 @@ fn draw_zone_mods<'a>(
                 bar_h_px, scale, compact, style, pill_bg, ws_trail, highlights, visualizer_rect, out_hits, mon_w_px,
             )?;
             clamp_hits_and_highlights_x(out_hits, highlights, hit_before, mod_l, mod_r);
-            if matches!(m.kind, ModKind::Workspaces) || (!viz_was_some && visualizer_rect.is_some()) {
+            let clip_ws = matches!(m.kind, ModKind::Workspaces);
+            let clip_viz = !viz_was_some && visualizer_rect.is_some();
+            if clip_ws || clip_viz {
                 bound_compositor_overlays_x(
                     workspace,
-                    matches!(m.kind, ModKind::Workspaces),
+                    clip_ws,
                     visualizer_rect,
+                    clip_viz,
                     mod_l,
                     mod_r,
                     bar_h_px,
@@ -1153,8 +1157,10 @@ fn draw_bar_horizontal_inner(
                     }
                     mod_res?;
                     clamp_hits_and_highlights_x(out_hits, &mut highlights, hit_before, mod_l, mod_r);
-                    if matches!(m.kind, ModKind::Workspaces) || (!viz_was_some && visualizer_rect.is_some()) {
-                        bound_compositor_overlays_x(&mut workspace, matches!(m.kind, ModKind::Workspaces), &mut visualizer_rect, mod_l, mod_r, bar_h_px);
+                    let clip_ws = matches!(m.kind, ModKind::Workspaces);
+                    let clip_viz = !viz_was_some && visualizer_rect.is_some();
+                    if clip_ws || clip_viz {
+                        bound_compositor_overlays_x(&mut workspace, clip_ws, &mut visualizer_rect, clip_viz, mod_l, mod_r, bar_h_px);
                     }
                     cx += mw;
                 }
@@ -1274,8 +1280,10 @@ fn draw_bar_horizontal_inner(
                     }
                     mod_res?;
                     clamp_hits_and_highlights_x(out_hits, &mut highlights, hit_before, inner_l, inner_r);
-                    if matches!(m.kind, ModKind::Workspaces) || (!viz_was_some && visualizer_rect.is_some()) {
-                        bound_compositor_overlays_x(&mut workspace, matches!(m.kind, ModKind::Workspaces), &mut visualizer_rect, inner_l, inner_r, bar_h_px);
+                    let clip_ws = matches!(m.kind, ModKind::Workspaces);
+                    let clip_viz = !viz_was_some && visualizer_rect.is_some();
+                    if clip_ws || clip_viz {
+                        bound_compositor_overlays_x(&mut workspace, clip_ws, &mut visualizer_rect, clip_viz, inner_l, inner_r, bar_h_px);
                     }
                     cx += pw + pill_gap;
                 }
@@ -2052,6 +2060,90 @@ mod tests {
                             "{style_name}: indicator {ind:?} escaped clip {clip:?}"
                         );
                     }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn visualizer_before_workspaces_preserves_visualizer_rect() -> Result<()> {
+        unsafe {
+            CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
+            let wic: IWICImagingFactory =
+                CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
+            let factory: ID2D1Factory1 =
+                D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
+            let fonts = FontEngine::new()?;
+            let cache = RenderCache::default();
+
+            let (pal, mut cfg, mwm, audio, media, network, bt, battery, locks, weather, gauges, notifs, tray, wifi) =
+                make_state();
+            let bitmap = wic.CreateBitmap(1920, 52, &GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad)?;
+            let target = factory.CreateWicBitmapRenderTarget(&bitmap, &D2D1_RENDER_TARGET_PROPERTIES::default())?;
+            let dc: ID2D1DeviceContext = target.cast()?;
+
+            let layouts: [&[&str]; 2] = [
+                &["visualizer", "workspaces", "spacer", "clock", "spacer", "status_icons", "power"],
+                &["media", "spacer", "workspaces", "spacer", "clock", "power"],
+            ];
+            for style_name in ["island", "islands", "pills", "floating", "notch", "edge"] {
+                cfg.bar.style = style_name.into();
+                cfg.bar.position = "top".into();
+                let snap = RenderSnapshot {
+                    palette: &pal,
+                    wall_luminance: 0.25,
+                    config: &cfg,
+                    motionwm: &mwm,
+                    audio: &audio,
+                    media: &media,
+                    network: &network,
+                    bluetooth: &bt,
+                    battery: &battery,
+                    lock_keys: &locks,
+                    weather: &weather,
+                    gauges: &gauges,
+                    notifications: &notifs,
+                    tray_icons: &tray,
+                    active_icon: None,
+                    active_preview: None,
+                    brightness_pct: 0.8,
+                    wifi_radio: Some(true),
+                    keep_awake: false,
+                    startup_enabled: false,
+                    wifi: &wifi,
+                    bluetooth_devices: &[],
+                    lyrics: None,
+                    spectrum: &[0.4, 0.8, 0.5, 0.7],
+                };
+                for layout in layouts {
+                    let mods: Vec<String> = layout.iter().map(|s| (*s).into()).collect();
+                    let mut hits = Vec::new();
+                    let mut trail = WorkspaceTrailAnim::new();
+                    let mut layers = BarLayers::default();
+                    dc.BeginDraw();
+                    let res = draw_bar_horizontal(
+                        &dc,
+                        POINT { x: 0, y: 0 },
+                        &fonts,
+                        &cache,
+                        &snap,
+                        "TEST",
+                        1920.0,
+                        52.0,
+                        1.0,
+                        false,
+                        &mods,
+                        &mut trail,
+                        Some(&mut layers),
+                        &mut hits,
+                    );
+                    dc.EndDraw(None, None)?;
+                    res?;
+                    let vr = layers.visualizer_rect.unwrap_or_else(|| {
+                        panic!("{style_name} ({layout:?}): expected visualizer_rect to survive workspaces")
+                    });
+                    assert!(vr.w >= 24.0 && vr.h >= 12.0, "{style_name}: shrunken visualizer_rect {vr:?}");
                 }
             }
         }

@@ -74,17 +74,17 @@ pub fn effective_scale(width_px: f32, height_px: f32, raw_scale: f32) -> f32 {
     (raw * fit).max(0.5)
 }
 
-/// Bounds a `WM_DPICHANGED` suggested window rectangle so moving between mixed-DPI monitors
-/// (e.g., 100% <-> 200%) never exceeds the destination monitor's work area while preserving
-/// the suggested origin to avoid boundary-drag oscillation.
+/// Computes the target window rectangle for `WM_DPICHANGED` at `raw_scale` (restoring the
+/// native `960x620 dp` window size on larger displays and clamping to the destination work area
+/// on smaller/portrait displays) while preserving the suggested origin to avoid drag oscillation.
 pub fn clamp_dpi_rect(suggested: RECT, work: Option<RECT>, raw_scale: f32) -> RECT {
-    let mut w = (suggested.right - suggested.left).max(1);
-    let mut h = (suggested.bottom - suggested.top).max(1);
+    let scale = raw_scale.max(0.5);
+    let mut w = (WINDOW_WIDTH_DP * scale).round().max(1.0) as i32;
+    let mut h = (WINDOW_HEIGHT_DP * scale).round().max(1.0) as i32;
     if let Some(area) = work
         && area.right > area.left
         && area.bottom > area.top
     {
-        let scale = raw_scale.max(0.5);
         let margin = (MONITOR_MARGIN_DP * scale).round() as i32;
         let max_w = ((area.right - area.left) - margin).max(1);
         let max_h = ((area.bottom - area.top) - margin).max(1);
@@ -1038,9 +1038,10 @@ mod tests {
         let eff = effective_scale(1760.0, 840.0, 2.0);
         assert!((eff - (840.0 / WINDOW_HEIGHT_DP)).abs() < 1e-4);
 
-        // 200% -> 100% onto a 1080p @ 100% display: suggested 960x620 fits untouched.
+        // 200% -> 100% onto a 1080p @ 100% display: even if coming from a clamped small 200%
+        // display (880x420 suggested), restores full native 960x620 size on the 100% display.
         let work_1080_100 = RECT { left: 0, top: 0, right: 1920, bottom: 1040 };
-        let suggested_100 = RECT { left: 300, top: 180, right: 300 + 960, bottom: 180 + 620 };
+        let suggested_100 = RECT { left: 300, top: 180, right: 300 + 880, bottom: 180 + 420 };
         let r100 = clamp_dpi_rect(suggested_100, Some(work_1080_100), 1.0);
         assert_eq!((r100.left, r100.top, r100.right - r100.left, r100.bottom - r100.top), (300, 180, 960, 620));
         assert!((effective_scale(960.0, 620.0, 1.0) - 1.0).abs() < 1e-5);
@@ -1055,9 +1056,29 @@ mod tests {
             CreateDispatcherQueueController, DispatcherQueueOptions, DQTAT_COM_STA,
             DQTYPE_THREAD_CURRENT,
         };
-        use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
+        use windows::Win32::UI::HiDpi::{
+            SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{
+            DispatchMessageW, GetWindowRect, PeekMessageW, TranslateMessage, MSG, PM_REMOVE,
+            SWP_NOSIZE,
+        };
 
         let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        let prev_dpi_ctx =
+            unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+        struct RestoreDpi(windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT);
+        impl Drop for RestoreDpi {
+            fn drop(&mut self) {
+                if !self.0.is_invalid() {
+                    unsafe {
+                        let _ = SetThreadDpiAwarenessContext(self.0);
+                    }
+                }
+            }
+        }
+        let _dpi_guard = RestoreDpi(prev_dpi_ctx);
+
         let _controller = unsafe {
             CreateDispatcherQueueController(DispatcherQueueOptions {
                 dwSize: std::mem::size_of::<DispatcherQueueOptions>() as u32,
@@ -1067,6 +1088,89 @@ mod tests {
         };
         let hinst: HINSTANCE = unsafe { GetModuleHandleW(None)?.into() };
         let gfx = GraphicsEngine::new()?;
+
+        // Part A: If the machine has 2+ monitors at different DPIs, move a real HWND between
+        // them via SetWindowPos so Windows itself generates genuine WM_DPICHANGED both ways.
+        let monitors = crate::platform::monitors::enumerate_monitors();
+        if let Some((mon_a, mon_b)) = monitors
+            .iter()
+            .enumerate()
+            .find_map(|(i, a)| monitors[i + 1..].iter().find(|b| b.dpi != a.dpi).map(|b| (a, b)))
+        {
+            let mut real_win = SettingsWindow::open_inner(
+                hinst,
+                &gfx,
+                mon_a,
+                Rgba::new(20, 18, 28, 240),
+                22.0,
+                false,
+                || {},
+            )?;
+            let pump = |hwnd: HWND| unsafe {
+                let mut msg = MSG::default();
+                while PeekMessageW(&mut msg, Some(hwnd), 0, 0, PM_REMOVE).as_bool() {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            };
+            for target_mon in [mon_b, mon_a] {
+                let mut cur = RECT::default();
+                unsafe { GetWindowRect(real_win.hwnd, &mut cur)? };
+                let cur_w = cur.right - cur.left;
+                let cur_h = cur.bottom - cur.top;
+                let cx = target_mon.rect.left + ((target_mon.rect.right - target_mon.rect.left) - cur_w) / 2;
+                let cy = target_mon.rect.top + ((target_mon.rect.bottom - target_mon.rect.top) - cur_h) / 2;
+                unsafe {
+                    let _ = SetWindowPos(
+                        real_win.hwnd,
+                        None,
+                        cx,
+                        cy,
+                        0,
+                        0,
+                        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
+                pump(real_win.hwnd);
+                let ev = real_win.drain_events().into_iter().rev().find_map(|e| match e {
+                    SettingsWindowEvent::DpiChanged { width_px, height_px, raw_scale } => {
+                        Some((width_px, height_px, raw_scale))
+                    }
+                    _ => None,
+                });
+                let (ev_w, ev_h, ev_raw) = ev.unwrap_or_else(|| {
+                    panic!(
+                        "OS did not deliver WM_DPICHANGED moving to {} (dpi={})",
+                        target_mon.device_name, target_mon.dpi
+                    )
+                });
+                assert!((ev_raw - target_mon.scale()).abs() < 1e-4);
+                real_win.handle_dpi_changed(&gfx, ev_w, ev_h, ev_raw)?;
+                let mut rc = RECT::default();
+                unsafe { GetWindowRect(real_win.hwnd, &mut rc)? };
+                assert_eq!((rc.right - rc.left, rc.bottom - rc.top), (ev_w, ev_h));
+                assert!(ev_w <= target_mon.work.right - target_mon.work.left);
+                assert!(ev_h <= target_mon.work.bottom - target_mon.work.top);
+                let surf_sz = real_win.content_surface.SizeInt32()?;
+                assert_eq!((surf_sz.Width, surf_sz.Height), (ev_w, ev_h));
+                real_win.render_with(|dc, _, _, _, _, _| {
+                    unsafe { dc.Clear(None) };
+                    Ok(())
+                })?;
+                gfx.commit()?;
+                eprintln!(
+                    "REAL CROSS-MONITOR MOVE -> {} ({} DPI, scale={:.2}): window={}x{}, eff_scale={:.3}",
+                    target_mon.device_name,
+                    target_mon.dpi,
+                    ev_raw,
+                    ev_w,
+                    ev_h,
+                    real_win.scale()
+                );
+            }
+        }
+
+        // Part B: Direct 100% (96 DPI) <-> 200% (192 DPI) round-trip verification.
         let mon_100 = make_mon(0, 0, 1920, 1080, 96);
         let mut win = SettingsWindow::open_inner(
             hinst,
