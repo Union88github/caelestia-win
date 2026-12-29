@@ -980,25 +980,8 @@ impl MonitorVisualTree {
     // surface or re-upload the tray, title or app icons.
     pub fn move_bar(&mut self, gfx: &GraphicsEngine, trail: &WorkspaceTrailAnim, feedback: &[TimedAnim]) -> Result<()> {
         if let Some(ink) = &self.layers.workspace {
-            let r = ink.bounds;
-            let cross = ink.indicator_cross_size();
-            let min = cross.min(8. * ink.scale);
             let horizontal = self.bar_horizontal;
-            let rect = |motion: &WorkspaceTrailAnim| {
-                if horizontal {
-                    let h = cross.min(r.h);
-                    let cy = r.y + (r.h - h) * 0.5;
-                    let left = motion.start.value.clamp(0., (r.w - min).max(0.));
-                    let right = motion.end.value.clamp(left + min, r.w.max(left + min));
-                    RectF::new(r.x + left, cy, right - left, h)
-                } else {
-                    let w = cross.min(r.w);
-                    let cx = r.x + (r.w - w) * 0.5;
-                    let top = motion.start.value.clamp(0., (r.h - min).max(0.));
-                    let bottom = motion.end.value.clamp(top + min, r.h.max(top + min));
-                    RectF::new(cx, r.y + top, w, bottom - top)
-                }
-            };
+            let rect = |motion: &WorkspaceTrailAnim| ink.clipped_indicator_rect(motion, horizontal);
             let mut settled = *trail;
             settled.step(1.);
             let target = rect(&settled);
@@ -1007,34 +990,38 @@ impl MonitorVisualTree {
                     let _ = self.indicator.clip.StopAnimation(&HSTRING::from("Offset"));
                     let _ = self.indicator.clip.StopAnimation(&HSTRING::from("Size"));
                 }
-                let start_rect = rect(trail);
-                self.indicator.reveal(start_rect)?;
-                let radius = ink.indicator_corner_radius(target).min(ink.indicator_corner_radius(start_rect));
-                self.indicator.clip.SetCornerRadius(Vector2::new(radius, radius))?;
-                if trail.is_active() {
-                    // Schedule both edges in one composition batch. DWM can
-                    // interpolate them even while the UI thread is painting a panel.
-                    let c = &gfx.compositor;
-                    let offset = c.CreateVector2KeyFrameAnimation()?;
-                    let size = c.CreateVector2KeyFrameAnimation()?;
-                    let linear = c.CreateLinearEasingFunction()?;
-                    let duration = [trail.start, trail.end].iter().filter(|a| a.active)
-                        .map(|a| a.duration - a.elapsed).fold(0.001_f32, f32::max);
-                    let time = windows::Foundation::TimeSpan { Duration: (duration * 10_000_000.) as i64 };
-                    offset.SetDuration(time)?;
-                    size.SetDuration(time)?;
-                    // Subdivide at 60 Hz; DWM linearly interpolates between keyframes.
-                    let samples = (duration * 60.).ceil().clamp(6., 32.) as u32;
-                    for i in 0..=samples {
-                        let t = i as f32 / samples as f32;
-                        let mut sample = *trail;
-                        sample.step(t * duration);
-                        let p = rect(&sample);
-                        offset.InsertKeyFrameWithEasingFunction(t, Vector2::new(p.x, p.y), &linear)?;
-                        size.InsertKeyFrameWithEasingFunction(t, Vector2::new(p.w, p.h), &linear)?;
+                if !trail.is_active() && (target.w <= 0.5 || target.h <= 0.5) {
+                    self.indicator.visual.SetIsVisible(false)?;
+                } else {
+                    let start_rect = rect(trail);
+                    self.indicator.reveal(start_rect)?;
+                    let radius = ink.indicator_corner_radius(target).min(ink.indicator_corner_radius(start_rect));
+                    self.indicator.clip.SetCornerRadius(Vector2::new(radius, radius))?;
+                    if trail.is_active() {
+                        // Schedule both edges in one composition batch. DWM can
+                        // interpolate them even while the UI thread is painting a panel.
+                        let c = &gfx.compositor;
+                        let offset = c.CreateVector2KeyFrameAnimation()?;
+                        let size = c.CreateVector2KeyFrameAnimation()?;
+                        let linear = c.CreateLinearEasingFunction()?;
+                        let duration = [trail.start, trail.end].iter().filter(|a| a.active)
+                            .map(|a| a.duration - a.elapsed).fold(0.001_f32, f32::max);
+                        let time = windows::Foundation::TimeSpan { Duration: (duration * 10_000_000.) as i64 };
+                        offset.SetDuration(time)?;
+                        size.SetDuration(time)?;
+                        // Subdivide at 60 Hz; DWM linearly interpolates between keyframes.
+                        let samples = (duration * 60.).ceil().clamp(6., 32.) as u32;
+                        for i in 0..=samples {
+                            let t = i as f32 / samples as f32;
+                            let mut sample = *trail;
+                            sample.step(t * duration);
+                            let p = rect(&sample);
+                            offset.InsertKeyFrameWithEasingFunction(t, Vector2::new(p.x, p.y), &linear)?;
+                            size.InsertKeyFrameWithEasingFunction(t, Vector2::new(p.w, p.h), &linear)?;
+                        }
+                        self.indicator.clip.StartAnimation(&HSTRING::from("Offset"), &offset)?;
+                        self.indicator.clip.StartAnimation(&HSTRING::from("Size"), &size)?;
                     }
-                    self.indicator.clip.StartAnimation(&HSTRING::from("Offset"), &offset)?;
-                    self.indicator.clip.StartAnimation(&HSTRING::from("Size"), &size)?;
                 }
                 self.indicator_target = Some(target);
             }

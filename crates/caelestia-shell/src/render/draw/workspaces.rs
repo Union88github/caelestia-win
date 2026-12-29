@@ -63,6 +63,7 @@ fn pack_label(s: &str) -> ([u8; MAX_SLOT_LABEL], u8) {
 
 pub struct WorkspaceInk {
     pub bounds: RectF,
+    pub clip_bounds: Option<RectF>,
     pub scale: f32,
     horizontal: bool,
     compact: bool,
@@ -88,6 +89,7 @@ impl PartialEq for WorkspaceInk {
             WorkspaceStyle::Dots | WorkspaceStyle::Lines | WorkspaceStyle::Pacman
         );
         self.bounds == other.bounds
+            && self.clip_bounds == other.clip_bounds
             && self.scale == other.scale
             && self.horizontal == other.horizontal
             && self.compact == other.compact
@@ -259,6 +261,7 @@ impl WorkspaceInk {
 
         Some(Self {
             bounds,
+            clip_bounds: None,
             scale,
             horizontal,
             compact,
@@ -318,9 +321,38 @@ impl WorkspaceInk {
         }
     }
 
+    pub fn clipped_indicator_rect(&self, motion: &WorkspaceTrailAnim, horizontal: bool) -> RectF {
+        let r = self.bounds;
+        let cross = self.indicator_cross_size();
+        let min = cross.min(8. * self.scale);
+        let raw = if horizontal {
+            let h = cross.min(r.h);
+            let cy = r.y + (r.h - h) * 0.5;
+            let left = motion.start.value.clamp(0., (r.w - min).max(0.));
+            let right = motion.end.value.clamp(left + min, r.w.max(left + min));
+            RectF::new(r.x + left, cy, right - left, h)
+        } else {
+            let w = cross.min(r.w);
+            let cx = r.x + (r.w - w) * 0.5;
+            let top = motion.start.value.clamp(0., (r.h - min).max(0.));
+            let bottom = motion.end.value.clamp(top + min, r.h.max(top + min));
+            RectF::new(cx, r.y + top, w, bottom - top)
+        };
+        if let Some(clip) = self.clip_bounds {
+            let l = raw.x.max(clip.x);
+            let t = raw.y.max(clip.y);
+            let rr = raw.right().min(clip.right());
+            let b = raw.bottom().min(clip.bottom());
+            RectF::new(l, t, (rr - l).max(0.0), (b - t).max(0.0))
+        } else {
+            raw
+        }
+    }
+
     pub(super) fn place(&mut self, pill: RectF, active: usize, trail: &mut WorkspaceTrailAnim, enabled: bool) {
-        self.bounds.x = pill.x + (pill.w - self.bounds.w) * 0.5;
-        self.bounds.y = pill.y + (pill.h - self.bounds.h) * 0.5;
+        self.bounds.x = pill.x + (pill.w - self.bounds.w).max(0.0) * 0.5;
+        self.bounds.y = pill.y + (pill.h - self.bounds.h).max(0.0) * 0.5;
+        self.clip_bounds = None;
         let slot = &self.slots[active.min(self.slots.len() - 1)];
         trail.set_bounds_styled(slot.pos, slot.pos + slot.len, enabled, self.anim);
     }
@@ -377,24 +409,44 @@ impl WorkspaceInk {
             dc.SetTransform(&Matrix3x2::translation(offset.x as f32, offset.y as f32));
             dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
         }
-        match self.style {
+        if let Some(clip) = self.clip_bounds {
+            unsafe {
+                dc.Clear(Some(&col(Rgba::new(0, 0, 0, 0))));
+                dc.PushAxisAlignedClip(
+                    &D2D_RECT_F { left: clip.x, top: clip.y, right: clip.right(), bottom: clip.bottom() },
+                    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                );
+            }
+        }
+        let res = match self.style {
             WorkspaceStyle::Dots | WorkspaceStyle::Lines => {
                 unsafe { dc.Clear(Some(&col(self.fill))) };
+                Ok(())
             }
             WorkspaceStyle::Pacman => {
                 unsafe { dc.Clear(Some(&col(Rgba::new(0, 0, 0, 0)))) };
                 if let Some((slot, rect)) = self.slots.iter().zip(self.slots()).nth(self.active_idx) {
-                    self.draw_slot(dc, fonts, slot, rect, self.fill, true)?;
+                    self.draw_slot(dc, fonts, slot, rect, self.fill, true)
+                } else {
+                    Ok(())
                 }
             }
             _ => {
                 unsafe { dc.Clear(Some(&col(self.fill))) };
+                let mut err = Ok(());
                 for (slot, rect) in self.slots.iter().zip(self.slots()) {
-                    self.draw_slot(dc, fonts, slot, rect, self.ink, true)?;
+                    if let Err(e) = self.draw_slot(dc, fonts, slot, rect, self.ink, true) {
+                        err = Err(e);
+                        break;
+                    }
                 }
+                err
             }
+        };
+        if self.clip_bounds.is_some() {
+            unsafe { dc.PopAxisAlignedClip() };
         }
-        Ok(())
+        res
     }
 
     fn draw_slot(

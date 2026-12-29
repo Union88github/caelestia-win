@@ -20,6 +20,9 @@ use windows::UI::Composition::{
 };
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::ID2D1DeviceContext;
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MonitorFromRect, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+};
 use windows::Win32::System::WinRT::Composition::{
     ICompositionDrawingSurfaceInterop, ICompositorDesktopInterop,
 };
@@ -69,6 +72,52 @@ pub fn effective_scale(width_px: f32, height_px: f32, raw_scale: f32) -> f32 {
         .min(height_px / (WINDOW_HEIGHT_DP * raw))
         .min(1.0);
     (raw * fit).max(0.5)
+}
+
+/// Bounds a `WM_DPICHANGED` suggested window rectangle so moving between mixed-DPI monitors
+/// (e.g., 100% <-> 200%) never exceeds the destination monitor's work area while preserving
+/// the suggested origin to avoid boundary-drag oscillation.
+pub fn clamp_dpi_rect(suggested: RECT, work: Option<RECT>, raw_scale: f32) -> RECT {
+    let mut w = (suggested.right - suggested.left).max(1);
+    let mut h = (suggested.bottom - suggested.top).max(1);
+    if let Some(area) = work
+        && area.right > area.left
+        && area.bottom > area.top
+    {
+        let scale = raw_scale.max(0.5);
+        let margin = (MONITOR_MARGIN_DP * scale).round() as i32;
+        let max_w = ((area.right - area.left) - margin).max(1);
+        let max_h = ((area.bottom - area.top) - margin).max(1);
+        w = w.min(max_w);
+        h = h.min(max_h);
+    }
+    RECT {
+        left: suggested.left,
+        top: suggested.top,
+        right: suggested.left + w,
+        bottom: suggested.top + h,
+    }
+}
+
+fn monitor_work_for_rect(rc: &RECT) -> Option<RECT> {
+    let hmon = unsafe { MonitorFromRect(rc, MONITOR_DEFAULTTONEAREST) };
+    if hmon.is_invalid() {
+        return None;
+    }
+    let mut mi = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if unsafe { GetMonitorInfoW(hmon, &mut mi) }.as_bool() {
+        let area = if mi.rcWork.right > mi.rcWork.left && mi.rcWork.bottom > mi.rcWork.top {
+            mi.rcWork
+        } else {
+            mi.rcMonitor
+        };
+        Some(area)
+    } else {
+        None
+    }
 }
 
 /// Computes `(x, y, width, height, scale)` in physical pixels for centering the
@@ -449,10 +498,11 @@ unsafe extern "system" fn settings_wnd_proc(
             let new_dpi = (wparam.0 & 0xFFFF) as u32;
             let rect_ptr = lparam.0 as *const RECT;
             if !rect_ptr.is_null() && new_dpi > 0 {
-                let rc = unsafe { *rect_ptr };
+                let suggested = unsafe { *rect_ptr };
+                let raw_scale = new_dpi as f32 / 96.0;
+                let rc = clamp_dpi_rect(suggested, monitor_work_for_rect(&suggested), raw_scale);
                 let w = (rc.right - rc.left).max(1);
                 let h = (rc.bottom - rc.top).max(1);
-                let raw_scale = new_dpi as f32 / 96.0;
                 unsafe {
                     let _ = SetWindowPos(hwnd, None, rc.left, rc.top, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
                 }
@@ -521,6 +571,18 @@ impl SettingsWindow {
         mon: &MonitorDesc,
         tint: Rgba,
         blur_sigma_dp: f32,
+        on_msg: impl Fn() + Send + Sync + 'static,
+    ) -> Result<Self> {
+        Self::open_inner(hinst, gfx, mon, tint, blur_sigma_dp, true, on_msg)
+    }
+
+    fn open_inner(
+        hinst: HINSTANCE,
+        gfx: &GraphicsEngine,
+        mon: &MonitorDesc,
+        tint: Rgba,
+        blur_sigma_dp: f32,
+        show: bool,
         on_msg: impl Fn() + Send + Sync + 'static,
     ) -> Result<Self> {
         ensure_window_class(hinst)?;
@@ -616,9 +678,11 @@ impl SettingsWindow {
         children.InsertAtTop(&content_visual)?;
 
         guard.armed = false;
-        unsafe {
-            let _ = ShowWindow(hwnd, SW_SHOW);
-            let _ = SetForegroundWindow(hwnd);
+        if show {
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_SHOW);
+                let _ = SetForegroundWindow(hwnd);
+            }
         }
 
         Ok(Self {
@@ -956,5 +1020,148 @@ mod tests {
         assert_eq!(effective_blur_sigma_dp(12.0), 18.0);
         assert_eq!(effective_blur_sigma_dp(18.0), 18.0);
         assert_eq!(effective_blur_sigma_dp(26.0), 26.0);
+    }
+
+    #[test]
+    fn dpi_change_math_100_to_200_and_200_to_100() {
+        // 100% -> 200% onto a 4K @ 200% monitor: suggested 1920x1240 fits untouched.
+        let work_4k = RECT { left: 1920, top: 0, right: 1920 + 3840, bottom: 2080 };
+        let suggested_200 = RECT { left: 2100, top: 200, right: 2100 + 1920, bottom: 200 + 1240 };
+        let r200 = clamp_dpi_rect(suggested_200, Some(work_4k), 2.0);
+        assert_eq!((r200.left, r200.top, r200.right - r200.left, r200.bottom - r200.top), (2100, 200, 1920, 1240));
+        assert!((effective_scale(1920.0, 1240.0, 2.0) - 2.0).abs() < 1e-5);
+
+        // 100% -> 200% onto a smaller 1080p @ 200% display: oversized 1920x1240 clamps to fit.
+        let work_1080_200 = RECT { left: 0, top: 0, right: 1920, bottom: 1000 };
+        let r_clamped = clamp_dpi_rect(RECT { left: 40, top: 40, right: 40 + 1920, bottom: 40 + 1240 }, Some(work_1080_200), 2.0);
+        assert_eq!((r_clamped.right - r_clamped.left, r_clamped.bottom - r_clamped.top), (1760, 840));
+        let eff = effective_scale(1760.0, 840.0, 2.0);
+        assert!((eff - (840.0 / WINDOW_HEIGHT_DP)).abs() < 1e-4);
+
+        // 200% -> 100% onto a 1080p @ 100% display: suggested 960x620 fits untouched.
+        let work_1080_100 = RECT { left: 0, top: 0, right: 1920, bottom: 1040 };
+        let suggested_100 = RECT { left: 300, top: 180, right: 300 + 960, bottom: 180 + 620 };
+        let r100 = clamp_dpi_rect(suggested_100, Some(work_1080_100), 1.0);
+        assert_eq!((r100.left, r100.top, r100.right - r100.left, r100.bottom - r100.top), (300, 180, 960, 620));
+        assert!((effective_scale(960.0, 620.0, 1.0) - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    #[ignore = "Requires a live Windows desktop session with Direct3D 11 / DirectComposition"]
+    fn settings_window_dpi_changed_100_to_200_and_back() -> Result<()> {
+        use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows::Win32::System::WinRT::{
+            CreateDispatcherQueueController, DispatcherQueueOptions, DQTAT_COM_STA,
+            DQTYPE_THREAD_CURRENT,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
+
+        let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        let _controller = unsafe {
+            CreateDispatcherQueueController(DispatcherQueueOptions {
+                dwSize: std::mem::size_of::<DispatcherQueueOptions>() as u32,
+                threadType: DQTYPE_THREAD_CURRENT,
+                apartmentType: DQTAT_COM_STA,
+            })?
+        };
+        let hinst: HINSTANCE = unsafe { GetModuleHandleW(None)?.into() };
+        let gfx = GraphicsEngine::new()?;
+        let mon_100 = make_mon(0, 0, 1920, 1080, 96);
+        let mut win = SettingsWindow::open_inner(
+            hinst,
+            &gfx,
+            &mon_100,
+            Rgba::new(20, 18, 28, 240),
+            22.0,
+            false,
+            || {},
+        )?;
+        assert_eq!((win.width_px, win.height_px), (960, 620));
+        assert!((win.scale() - 1.0).abs() < 1e-5);
+
+        let verify_step = |win: &mut SettingsWindow, dpi: u32, suggested: RECT| -> Result<(i32, i32, f32)> {
+            let wp = WPARAM(((dpi as usize) << 16) | (dpi as usize));
+            unsafe {
+                let _ = SendMessageW(
+                    win.hwnd,
+                    WM_DPICHANGED,
+                    Some(wp),
+                    Some(LPARAM(&suggested as *const RECT as isize)),
+                );
+            }
+            let events = win.drain_events();
+            let (ev_w, ev_h, ev_raw) = events
+                .into_iter()
+                .rev()
+                .find_map(|e| match e {
+                    SettingsWindowEvent::DpiChanged { width_px, height_px, raw_scale } => Some((width_px, height_px, raw_scale)),
+                    _ => None,
+                })
+                .expect("expected SettingsWindowEvent::DpiChanged");
+
+            let mut actual_rc = RECT::default();
+            unsafe { GetWindowRect(win.hwnd, &mut actual_rc)? };
+            assert_eq!(actual_rc.right - actual_rc.left, ev_w);
+            assert_eq!(actual_rc.bottom - actual_rc.top, ev_h);
+            assert!((ev_raw - (dpi as f32 / 96.0)).abs() < 1e-5);
+
+            win.handle_dpi_changed(&gfx, ev_w, ev_h, ev_raw)?;
+            let expected_scale = effective_scale(ev_w as f32, ev_h as f32, ev_raw);
+            assert_eq!((win.width_px, win.height_px), (ev_w, ev_h));
+            assert!((win.scale() - expected_scale).abs() < 1e-5);
+
+            let root_sz = win.root.Size()?;
+            let clip_sz = win.clip_geom.Size()?;
+            let clip_rad = win.clip_geom.CornerRadius()?;
+            let blur_sz = win.blur_visual.Size()?;
+            let tint_sz = win.tint_visual.Size()?;
+            let content_sz = win.content_visual.Size()?;
+            let surf_sz = win.content_surface.SizeInt32()?;
+            assert_eq!((root_sz.X as i32, root_sz.Y as i32), (ev_w, ev_h));
+            assert_eq!((clip_sz.X as i32, clip_sz.Y as i32), (ev_w, ev_h));
+            assert_eq!((blur_sz.X as i32, blur_sz.Y as i32), (ev_w, ev_h));
+            assert_eq!((tint_sz.X as i32, tint_sz.Y as i32), (ev_w, ev_h));
+            assert_eq!((content_sz.X as i32, content_sz.Y as i32), (ev_w, ev_h));
+            assert_eq!((surf_sz.Width, surf_sz.Height), (ev_w, ev_h));
+            let expected_rad = (CORNER_RADIUS_DP * expected_scale)
+                .min(ev_w as f32 * 0.5)
+                .min(ev_h as f32 * 0.5);
+            assert!((clip_rad.X - expected_rad).abs() < 0.05);
+            assert!((win.blur_sigma_px - (22.0 * expected_scale)).abs() < 0.05);
+
+            win.render_with(|dc, _off, w, h, s, hits| {
+                assert_eq!((w as i32, h as i32), (ev_w, ev_h));
+                assert!((s - expected_scale).abs() < 1e-5);
+                unsafe { dc.Clear(None) };
+                hits.push(PanelHitRegion {
+                    rect: RectF::new(w - 40.0 * s, 10.0 * s, 30.0 * s, 30.0 * s),
+                    action: PanelClickAction::CloseSettings,
+                });
+                Ok(())
+            })?;
+            gfx.commit()?;
+            assert!(!win.is_dirty());
+            Ok((ev_w, ev_h, expected_scale))
+        };
+
+        // Direction 1: 100% -> 200% (192 DPI)
+        let (w200, h200, s200) = verify_step(
+            &mut win,
+            192,
+            RECT { left: 100, top: 80, right: 100 + 1920, bottom: 80 + 1240 },
+        )?;
+        assert!(w200 > 960 && h200 > 620 && s200 > 1.0, "expected upscaled 200% window: {w200}x{h200} @ {s200}");
+
+        // Direction 2: 200% -> 100% (96 DPI)
+        let (w100, h100, s100) = verify_step(
+            &mut win,
+            96,
+            RECT { left: 120, top: 100, right: 120 + 960, bottom: 100 + 620 },
+        )?;
+        assert_eq!((w100, h100), (960, 620));
+        assert!((s100 - 1.0).abs() < 1e-5);
+
+        Ok(())
     }
 }

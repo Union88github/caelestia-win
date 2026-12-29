@@ -2110,6 +2110,15 @@ impl ShellApp {
         }
     }
 
+    fn clear_settings_saved_flash(&mut self) {
+        let changed = self.settings_saved_flash_at.take().is_some()
+            || self.settings_hub.saved_flash != 0.0;
+        self.settings_hub.saved_flash = 0.0;
+        if changed && let Some(win) = &mut self.settings_window {
+            win.mark_dirty();
+        }
+    }
+
     /// Applies a change from the Settings page at once and saves it shortly after.
     fn change_setting(&mut self, setting: Setting, defer_rebuild: bool) {
         let mut changes = vec![setting];
@@ -2127,6 +2136,7 @@ impl ShellApp {
         self.unsaved.extend(changes);
         self.save_retries = 0;
         self.save_at = Some(Instant::now() + SAVE_DELAY);
+        self.clear_settings_saved_flash();
         self.apply_config_inner(next, defer_rebuild);
     }
 
@@ -2163,6 +2173,7 @@ impl ShellApp {
             }
             Err(err) => {
                 eprintln!("Could not save the settings: {err}");
+                self.clear_settings_saved_flash();
                 // Keep pending edits/reset for later retries, external fixes, or shutdown.
                 if self.save_retries < 3 {
                     let delay_ms = 1000u64 << self.save_retries;
@@ -2225,6 +2236,7 @@ impl ShellApp {
         self.unsaved.clear();
         self.reset_pending = true;
         self.save_retries = 0;
+        self.clear_settings_saved_flash();
         self.save_settings();
         if let Some(win) = &mut self.settings_window {
             win.mark_dirty();
@@ -2266,7 +2278,11 @@ impl ShellApp {
                         let target = !self.startup_enabled;
                         if let Ok(enabled) = services::startup::set_enabled(target) {
                             self.startup_enabled = enabled;
-                            self.flash_settings_saved();
+                            if self.unsaved.is_empty() && !self.reset_pending {
+                                self.flash_settings_saved();
+                            } else if let Some(win) = &mut self.settings_window {
+                                win.mark_dirty();
+                            }
                         }
                     }
                     PanelClickAction::EditConfig => {
@@ -2313,10 +2329,16 @@ impl ShellApp {
                 SettingsWindowEvent::DpiChanged { width_px, height_px, raw_scale } => {
                     self.settings_hub.hovered = None;
                     if let Some(win) = &mut self.settings_window {
+                        let prev_scale = win.scale();
                         if let Err(err) = win.handle_dpi_changed(&self.gfx, width_px, height_px, raw_scale) {
                             eprintln!("Settings DPI resize failed: {err}");
                         } else {
-                            let _ = self.gfx.commit();
+                            let next_scale = win.scale();
+                            if prev_scale > 0.0 && (next_scale - prev_scale).abs() > 1e-4 {
+                                let scaled = self.settings_hub.scroll_px * (next_scale / prev_scale);
+                                self.settings_hub.scroll_px = scaled;
+                                win.set_scroll_px(scaled);
+                            }
                         }
                     }
                 }

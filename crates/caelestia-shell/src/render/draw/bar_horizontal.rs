@@ -721,6 +721,70 @@ fn center_zone_x(ideal: f32, cw: f32, lo: f32, hi: f32, min_x: f32, max_r: f32) 
     if hi >= lo { ideal.clamp(lo, hi) } else { ideal.clamp(min_x, (max_r - cw).max(min_x)) }
 }
 
+/// Clamps emitted hit regions and their 1-to-1 hover highlight capsules against both
+/// horizontal boundaries `[min_x, max_x]`, dropping entries fully outside the zone.
+fn clamp_hits_and_highlights_x(
+    out_hits: &mut Vec<HitRegion>,
+    highlights: &mut Vec<(RectF, Rgba)>,
+    start_idx: usize,
+    min_x: f32,
+    max_x: f32,
+) {
+    let aligned = out_hits.len() == highlights.len();
+    let mut i = start_idx;
+    while i < out_hits.len() {
+        let r = &mut out_hits[i].rect;
+        let left = r.x.max(min_x);
+        let right = r.right().min(max_x);
+        if right <= left + 0.5 {
+            out_hits.remove(i);
+            if aligned && i < highlights.len() {
+                highlights.remove(i);
+            }
+        } else {
+            r.x = left;
+            r.w = right - left;
+            if aligned && i < highlights.len() {
+                let hr = &mut highlights[i].0;
+                let hl = hr.x.max(min_x);
+                let hrr = hr.right().min(max_x);
+                hr.x = hl;
+                hr.w = (hrr - hl).max(0.0);
+            }
+            i += 1;
+        }
+    }
+}
+
+/// Applies `[min_x, max_x]` compositor clip bounds to `WorkspaceInk` and `visualizer_rect`
+/// whenever a module overflows its horizontal zone budget.
+fn bound_compositor_overlays_x(
+    workspace: &mut Option<WorkspaceInk>,
+    is_workspace: bool,
+    visualizer_rect: &mut Option<RectF>,
+    min_x: f32,
+    max_x: f32,
+    bar_h_px: f32,
+) {
+    let min_x = min_x.max(0.0);
+    let max_x = max_x.max(min_x);
+    if is_workspace
+        && let Some(ink) = workspace.as_mut()
+        && (ink.bounds.x < min_x - 0.5 || ink.bounds.right() > max_x + 0.5)
+    {
+        ink.clip_bounds = Some(RectF::new(min_x, 0.0, max_x - min_x, bar_h_px));
+    }
+    if let Some(vr) = *visualizer_rect {
+        let vl = vr.x.max(min_x);
+        let vrr = vr.right().min(max_x);
+        if vrr - vl < 4.0 {
+            *visualizer_rect = None;
+        } else if vl > vr.x + 0.1 || vrr < vr.right() - 0.1 {
+            *visualizer_rect = Some(RectF::new(vl, vr.y, vrr - vl, vr.h));
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_zone_mods<'a>(
     dc: &ID2D1DeviceContext,
@@ -764,23 +828,23 @@ fn draw_zone_mods<'a>(
             }
             let hit_before = out_hits.len();
             let draw_w = m.width.min((max_right - cx).max(0.0));
+            let mod_l = cx.max(start_x);
+            let mod_r = (cx + draw_w).min(max_right).max(mod_l);
+            let viz_was_some = visualizer_rect.is_some();
             draw_module(
                 dc, fonts, cache, snap, monitor, workspace, has_layers, m, cx, draw_w, pill_y, pill_h,
                 bar_h_px, scale, compact, style, pill_bg, ws_trail, highlights, visualizer_rect, out_hits, mon_w_px,
             )?;
-            if clipped {
-                // Clamp emitted hit rects to this zone's non-overlapping budget.
-                let mut i = hit_before;
-                while i < out_hits.len() {
-                    let r = &mut out_hits[i].rect;
-                    let r_right = r.right().min(max_right);
-                    if r.x >= max_right - 0.5 || r_right <= r.x + 0.5 {
-                        out_hits.remove(i);
-                    } else {
-                        r.w = r_right - r.x;
-                        i += 1;
-                    }
-                }
+            clamp_hits_and_highlights_x(out_hits, highlights, hit_before, mod_l, mod_r);
+            if matches!(m.kind, ModKind::Workspaces) || (!viz_was_some && visualizer_rect.is_some()) {
+                bound_compositor_overlays_x(
+                    workspace,
+                    matches!(m.kind, ModKind::Workspaces),
+                    visualizer_rect,
+                    mod_l,
+                    mod_r,
+                    bar_h_px,
+                );
             }
             cx += m.width + gap;
         }
@@ -1036,27 +1100,70 @@ fn draw_bar_horizontal_inner(
                 1.0
             };
             let placed_mods_w = fixed_ws_w + scalable_mods_w * width_scale;
-            let mut cx = cap.x + h_pad + ((avail_inner - (placed_mods_w + cur_gaps_w)) * 0.5).max(0.0);
+            let inner_l = cap.x + h_pad;
+            let inner_r = (cap.right() - h_pad).max(inner_l);
+            let island_clipped = placed_mods_w + cur_gaps_w > avail_inner + 0.5;
+            if island_clipped {
+                unsafe {
+                    dc.PushAxisAlignedClip(
+                        &D2D_RECT_F { left: inner_l, top: 0.0, right: inner_r, bottom: bar_h_px },
+                        D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                    );
+                }
+            }
+            let mut cx = inner_l + ((avail_inner - (placed_mods_w + cur_gaps_w)) * 0.5).max(0.0);
             let div_h = dp(14.0).min(float_h - dp(12.0)).max(dp(6.0));
             let div_y = cap.y + (cap.h - div_h) * 0.5;
             let div_br = brush(dc, pal.on_surface.with_alpha(0.14))?;
 
-            for i in 0..mods.len {
-                let m = mods.buf[i].as_ref().unwrap();
-                if i > 0 {
-                    if needs_divider(&mods.buf[i - 1].as_ref().unwrap().kind, &m.kind) {
-                        if div_gap >= dp(1.0) {
-                            fill_rr_with(dc, RectF::new(cx + div_gap, div_y, div_w, div_h), div_w * 0.5, &div_br.cast()?);
+            let island_res = (|| -> Result<()> {
+                for i in 0..mods.len {
+                    let m = mods.buf[i].as_ref().unwrap();
+                    if i > 0 {
+                        if needs_divider(&mods.buf[i - 1].as_ref().unwrap().kind, &m.kind) {
+                            if div_gap >= dp(1.0) && cx + div_gap < inner_r {
+                                fill_rr_with(dc, RectF::new(cx + div_gap, div_y, div_w, div_h), div_w * 0.5, &div_br.cast()?);
+                            }
+                            cx += div_gap * 2.0 + div_w;
+                        } else {
+                            cx += mod_gap;
                         }
-                        cx += div_gap * 2.0 + div_w;
-                    } else {
-                        cx += mod_gap;
                     }
+                    if cx >= inner_r - 0.5 {
+                        break;
+                    }
+                    let mw = if matches!(m.kind, ModKind::Workspaces) { m.width } else { m.width * width_scale };
+                    let draw_w = mw.min((inner_r - cx).max(0.0));
+                    let mod_l = cx.max(inner_l);
+                    let mod_r = (cx + draw_w).min(inner_r).max(mod_l);
+                    let mod_clipped = draw_w < m.width - 0.5;
+                    if mod_clipped {
+                        unsafe {
+                            dc.PushAxisAlignedClip(
+                                &D2D_RECT_F { left: mod_l, top: 0.0, right: mod_r, bottom: bar_h_px },
+                                D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                            );
+                        }
+                    }
+                    let hit_before = out_hits.len();
+                    let viz_was_some = visualizer_rect.is_some();
+                    let mod_res = draw_module(dc, fonts, cache, snap, monitor, &mut workspace, has_layers, m, cx, draw_w, cap.y, cap.h, bar_h_px, scale, compact, style, pill_bg, ws_trail, &mut highlights, &mut visualizer_rect, out_hits, mon_w_px);
+                    if mod_clipped {
+                        unsafe { dc.PopAxisAlignedClip() };
+                    }
+                    mod_res?;
+                    clamp_hits_and_highlights_x(out_hits, &mut highlights, hit_before, mod_l, mod_r);
+                    if matches!(m.kind, ModKind::Workspaces) || (!viz_was_some && visualizer_rect.is_some()) {
+                        bound_compositor_overlays_x(&mut workspace, matches!(m.kind, ModKind::Workspaces), &mut visualizer_rect, mod_l, mod_r, bar_h_px);
+                    }
+                    cx += mw;
                 }
-                let mw = if matches!(m.kind, ModKind::Workspaces) { m.width } else { m.width * width_scale };
-                draw_module(dc, fonts, cache, snap, monitor, &mut workspace, has_layers, m, cx, mw, cap.y, cap.h, bar_h_px, scale, compact, style, pill_bg, ws_trail, &mut highlights, &mut visualizer_rect, out_hits, mon_w_px)?;
-                cx += mw;
+                Ok(())
+            })();
+            if island_clipped {
+                unsafe { dc.PopAxisAlignedClip() };
             }
+            island_res?;
         }
         BarStyle::Islands | BarStyle::Notch => {
             let is_notch = matches!(style, BarStyle::Notch);
@@ -1140,13 +1247,36 @@ fn draw_bar_horizontal_inner(
                 let zone_max_r = start_x + budget;
                 let mut cx = start_x;
                 for m in z.iter() {
-                    let pw = (m.width + pill_pad * 2.0).max(float_h).min(avail_w);
-                    if cx + pw > zone_max_r + 0.5 {
+                    let pw = (m.width + pill_pad * 2.0).max(float_h).min(budget);
+                    if pw <= 1.0 || cx + pw > zone_max_r + 0.5 {
                         break;
                     }
                     let pr = RectF::new(cx, gap_y, pw, float_h);
                     draw_glass_pill(dc, pr, float_h * 0.5, pal, surface_opacity, scale, has_layers, &mut glass_pills)?;
-                    draw_module(dc, fonts, cache, snap, monitor, &mut workspace, has_layers, m, pr.x + (pr.w - m.width) * 0.5, m.width, pr.y, pr.h, bar_h_px, scale, compact, style, pill_bg, ws_trail, &mut highlights, &mut visualizer_rect, out_hits, mon_w_px)?;
+                    let inner_l = pr.x + pill_pad.min(pr.w * 0.25);
+                    let inner_r = (pr.right() - pill_pad.min(pr.w * 0.25)).max(inner_l);
+                    let pill_clipped = m.width > (inner_r - inner_l) + 0.5;
+                    if pill_clipped {
+                        unsafe {
+                            dc.PushAxisAlignedClip(
+                                &D2D_RECT_F { left: inner_l, top: 0.0, right: inner_r, bottom: bar_h_px },
+                                D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                            );
+                        }
+                    }
+                    let mod_x = if pill_clipped { inner_l } else { pr.x + (pr.w - m.width) * 0.5 };
+                    let mod_w = m.width.min((inner_r - mod_x).max(0.0));
+                    let hit_before = out_hits.len();
+                    let viz_was_some = visualizer_rect.is_some();
+                    let mod_res = draw_module(dc, fonts, cache, snap, monitor, &mut workspace, has_layers, m, mod_x, mod_w, pr.y, pr.h, bar_h_px, scale, compact, style, pill_bg, ws_trail, &mut highlights, &mut visualizer_rect, out_hits, mon_w_px);
+                    if pill_clipped {
+                        unsafe { dc.PopAxisAlignedClip() };
+                    }
+                    mod_res?;
+                    clamp_hits_and_highlights_x(out_hits, &mut highlights, hit_before, inner_l, inner_r);
+                    if matches!(m.kind, ModKind::Workspaces) || (!viz_was_some && visualizer_rect.is_some()) {
+                        bound_compositor_overlays_x(&mut workspace, matches!(m.kind, ModKind::Workspaces), &mut visualizer_rect, inner_l, inner_r, bar_h_px);
+                    }
                     cx += pw + pill_gap;
                 }
             }
@@ -1787,6 +1917,142 @@ mod tests {
             }
             if let Some(dir) = std::env::var_os("SHELL_RENDER_DIR") {
                 save_png(&wic, &exp_n, &std::path::Path::new(&dir).join("audit_horiz_island_narrow.png"), 520, 52)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn narrow_overflow_with_wide_workspaces_prevents_hit_and_indicator_overlap() -> Result<()> {
+        unsafe {
+            CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
+            let wic: IWICImagingFactory =
+                CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
+            let factory: ID2D1Factory1 =
+                D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
+            let fonts = FontEngine::new()?;
+            let cache = RenderCache::default();
+
+            let (pal, mut cfg, mut mwm, audio, media, network, bt, battery, locks, weather, gauges, notifs, tray, wifi) =
+                make_state();
+            // Wide 8-workspace setup that exceeds zone budgets even at the 0.5 scale floor.
+            let mut wide_ws = Vec::new();
+            for i in 1..=8 {
+                wide_ws.push(MotionWmWorkspace {
+                    id: i.to_string(),
+                    name: i.to_string(),
+                    display_name: i.to_string(),
+                    has_focus: i == 8,
+                    is_displayed: i == 8,
+                    window_count: 3,
+                    window_processes: vec!["code.exe".into(), "chrome.exe".into(), "pwsh.exe".into()],
+                    ..Default::default()
+                });
+            }
+            if let Some(mon) = mwm.monitors.get_mut("TEST") {
+                mon.workspaces = wide_ws;
+                mon.active_workspace_idx = 7;
+            }
+
+            // Place workspaces in the center zone (bounded on both left & right) AND test left zone.
+            let layouts: [&[&str]; 2] = [
+                &["logo", "active_window", "spacer", "workspaces", "spacer", "clock", "status_icons", "power"],
+                &["logo", "workspaces", "spacer", "clock", "media", "spacer", "status_icons", "power"],
+            ];
+            let styles = ["islands", "notch", "floating", "edge", "pills", "island"];
+            let mon_w = 340u32;
+            let bar_h = 48u32;
+            let bitmap = wic.CreateBitmap(mon_w, bar_h, &GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad)?;
+            let target = factory.CreateWicBitmapRenderTarget(&bitmap, &D2D1_RENDER_TARGET_PROPERTIES::default())?;
+            let dc: ID2D1DeviceContext = target.cast()?;
+
+            for style_name in styles {
+                cfg.bar.style = style_name.into();
+                cfg.bar.position = "top".into();
+                cfg.bar.workspace_style = "apps".into();
+                let snap = RenderSnapshot {
+                    palette: &pal,
+                    wall_luminance: 0.25,
+                    config: &cfg,
+                    motionwm: &mwm,
+                    audio: &audio,
+                    media: &media,
+                    network: &network,
+                    bluetooth: &bt,
+                    battery: &battery,
+                    lock_keys: &locks,
+                    weather: &weather,
+                    gauges: &gauges,
+                    notifications: &notifs,
+                    tray_icons: &tray,
+                    active_icon: None,
+                    active_preview: None,
+                    brightness_pct: 0.8,
+                    wifi_radio: Some(true),
+                    keep_awake: false,
+                    startup_enabled: false,
+                    wifi: &wifi,
+                    bluetooth_devices: &[],
+                    lyrics: None,
+                    spectrum: &[0.4, 0.8, 0.5, 0.7],
+                };
+                for layout in layouts {
+                    let mods: Vec<String> = layout.iter().map(|s| (*s).into()).collect();
+                    let mut hits = Vec::new();
+                    let mut trail = WorkspaceTrailAnim::new();
+                    let mut layers = BarLayers::default();
+                    dc.BeginDraw();
+                    let res = draw_bar_horizontal(
+                        &dc,
+                        POINT { x: 0, y: 0 },
+                        &fonts,
+                        &cache,
+                        &snap,
+                        "TEST",
+                        mon_w as f32,
+                        bar_h as f32,
+                        1.0,
+                        false,
+                        &mods,
+                        &mut trail,
+                        Some(&mut layers),
+                        &mut hits,
+                    );
+                    dc.EndDraw(None, None)?;
+                    res?;
+
+                    assert_eq!(
+                        layers.highlights.len(),
+                        hits.len(),
+                        "{style_name}: highlights/hits desync"
+                    );
+                    // Every pair of hits must be strictly non-overlapping (both left & right bounds).
+                    for i in 0..hits.len() {
+                        assert!(hits[i].rect.x >= -0.5 && hits[i].rect.right() <= mon_w as f32 + 0.5);
+                        for j in (i + 1)..hits.len() {
+                            let a = hits[i].rect;
+                            let b = hits[j].rect;
+                            let disjoint = a.right() <= b.x + 0.5 || b.right() <= a.x + 0.5;
+                            assert!(
+                                disjoint,
+                                "{style_name}: overlapping hits {:?} ({:?}) vs {:?} ({:?})",
+                                hits[i].action, a, hits[j].action, b
+                            );
+                        }
+                    }
+                    // When workspaces overflow their zone, the compositor indicator must be clipped.
+                    if let Some(ink) = &layers.workspace
+                        && let Some(clip) = ink.clip_bounds
+                    {
+                        let mut settled = trail;
+                        settled.step(1.0);
+                        let ind = ink.clipped_indicator_rect(&settled, true);
+                        assert!(
+                            ind.w <= 0.5 || (ind.x >= clip.x - 0.5 && ind.right() <= clip.right() + 0.5),
+                            "{style_name}: indicator {ind:?} escaped clip {clip:?}"
+                        );
+                    }
+                }
             }
         }
         Ok(())
