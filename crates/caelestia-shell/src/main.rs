@@ -12,7 +12,7 @@ use std::cell::RefCell;
 use std::env;
 use std::mem::{size_of, zeroed};
 use std::path::PathBuf;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use windows::core::{w, Result};
@@ -38,19 +38,23 @@ use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
-use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    EnableWindow, IsWindowEnabled, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos,
-    GetWindowLongPtrW, IsWindowVisible, LoadCursorW, MsgWaitForMultipleObjectsEx, PeekMessageW, RegisterClassW,
-    SetCursor, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    TranslateMessage, WindowFromPoint, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA,
-    HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW, LWA_ALPHA, MSG, MWMO_INPUTAVAILABLE, PM_REMOVE,
-    PBT_POWERSETTINGCHANGE, QS_ALLINPUT, SPI_SETDESKWALLPAPER, SPI_SETWORKAREA, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_SHOWNA,
-    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_NCHITTEST, WM_POWERBROADCAST, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE,
-    WM_ENDSESSION, WM_QUERYENDSESSION,
-    WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
+    GetWindowLongPtrW, GetWindowLongW, IsWindowVisible, LoadCursorW, MsgWaitForMultipleObjectsEx,
+    PeekMessageW, RegisterClassW, SetCursor, SetLayeredWindowAttributes, SetWindowLongPtrW,
+    SetWindowLongW, SetWindowPos, ShowWindow, TranslateMessage, WindowFromPoint, CS_DBLCLKS,
+    CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, GWL_EXSTYLE, HTTRANSPARENT, HWND_NOTOPMOST,
+    HWND_TOPMOST, IDC_ARROW, LWA_ALPHA, MA_NOACTIVATE, MA_NOACTIVATEANDEAT, MSG,
+    MWMO_INPUTAVAILABLE, PBT_POWERSETTINGCHANGE, PM_REMOVE, QS_ALLINPUT, SPI_SETDESKWALLPAPER,
+    SPI_SETWORKAREA, SWP_FRAMECHANGED, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNA, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_HOTKEY,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_NCHITTEST, WM_POWERBROADCAST, WM_QUERYENDSESSION, WM_RBUTTONUP, WM_SETCURSOR,
+    WM_SETTINGCHANGE, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
 };
 
 use caelestia_core::anim::{step_all, AnimCurve, TimedAnim, WorkspaceTrailAnim};
@@ -154,8 +158,96 @@ thread_local! {
     static UI_QUEUE: RefCell<Vec<QueuedUiMsg>> = const { RefCell::new(Vec::new()) };
 }
 
-static UI_TOPOLOGY_GENERATION: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
+static UI_TOPOLOGY_GENERATION: AtomicU64 = AtomicU64::new(0);
+struct MonitorHiddenMask(AtomicU64);
+
+impl MonitorHiddenMask {
+    const fn new() -> Self {
+        Self(AtomicU64::new(0))
+    }
+
+    fn set(&self, mon_idx: usize, hidden: bool) {
+        if mon_idx >= 64 {
+            return;
+        }
+        let bit = 1u64 << mon_idx;
+        if hidden {
+            self.0.fetch_or(bit, Ordering::Release);
+        } else {
+            self.0.fetch_and(!bit, Ordering::Release);
+        }
+    }
+
+    fn is_hidden(&self, mon_idx: usize) -> bool {
+        if mon_idx >= 64 {
+            return false;
+        }
+        (self.0.load(Ordering::Acquire) & (1u64 << mon_idx)) != 0
+    }
+
+    fn clear(&self) {
+        self.0.store(0, Ordering::Release);
+    }
+}
+
+static FULLSCREEN_HIDDEN_MASK: MonitorHiddenMask = MonitorHiddenMask::new();
+
+fn set_monitor_input_hidden(mon_idx: usize, hidden: bool) {
+    FULLSCREEN_HIDDEN_MASK.set(mon_idx, hidden);
+}
+
+fn is_monitor_input_hidden(mon_idx: usize) -> bool {
+    FULLSCREEN_HIDDEN_MASK.is_hidden(mon_idx)
+}
+
+fn clear_monitor_input_hidden() {
+    FULLSCREEN_HIDDEN_MASK.clear();
+}
+
+fn hide_input_hwnd(hwnd: HWND) {
+    unsafe {
+        let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        let next = ex | WS_EX_TRANSPARENT.0;
+        if next != ex {
+            SetWindowLongW(hwnd, GWL_EXSTYLE, next as i32);
+        }
+        let _ = EnableWindow(hwnd, false);
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_NOTOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_HIDEWINDOW | SWP_FRAMECHANGED,
+        );
+    }
+}
+
+fn show_input_hwnd(hwnd: HWND, rect: Option<(i32, i32, i32, i32)>) {
+    unsafe {
+        #[cfg(not(test))]
+        {
+            let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+            let next = ex & !WS_EX_TRANSPARENT.0;
+            if next != ex {
+                SetWindowLongW(hwnd, GWL_EXSTYLE, next as i32);
+            }
+        }
+        let _ = EnableWindow(hwnd, true);
+        let (x, y, w, h, flags) = match rect {
+            Some((x, y, w, h)) => (x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_FRAMECHANGED),
+            None => (
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_FRAMECHANGED,
+            ),
+        };
+        let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, w, h, flags);
+    }
+}
 
 fn push_ui(msg: UiMsg) {
     let generation = UI_TOPOLOGY_GENERATION.load(Ordering::Acquire);
@@ -213,13 +305,25 @@ unsafe extern "system" fn shell_wnd_proc(
             return LRESULT(0);
         }
         WM_NCHITTEST => {
-            if role == 0 {
+            if role == InputRole::Visual as u8 || is_monitor_input_hidden(mon_idx) {
                 return LRESULT(HTTRANSPARENT as isize);
             }
         }
+        WM_MOUSEACTIVATE => {
+            if role == InputRole::Visual as u8 || is_monitor_input_hidden(mon_idx) {
+                return LRESULT(MA_NOACTIVATEANDEAT as isize);
+            }
+            return LRESULT(MA_NOACTIVATE as isize);
+        }
         WM_SETCURSOR => {
             // Panel mouse movement sets the appropriate cursor after hit testing.
-            if role == InputRole::PanelInput as u8 { return LRESULT(1); }
+            // Never flash IDC_ARROW on the visual overlay or while input is hidden.
+            if role == InputRole::Visual as u8
+                || role == InputRole::PanelInput as u8
+                || is_monitor_input_hidden(mon_idx)
+            {
+                return LRESULT(1);
+            }
             unsafe {
                 if let Ok(cur) = LoadCursorW(None, IDC_ARROW) {
                     SetCursor(Some(cur));
@@ -250,6 +354,9 @@ unsafe extern "system" fn shell_wnd_proc(
             push_ui(UiMsg::Hotkey(wparam.0 as i32));
         }
         WM_MOUSEMOVE => {
+            if is_monitor_input_hidden(mon_idx) {
+                return LRESULT(0);
+            }
             let x = (lparam.0 & 0xFFFF) as i16 as f32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
             let left_down = (wparam.0 & 0x0001) != 0; // MK_LBUTTON
@@ -263,6 +370,9 @@ unsafe extern "system" fn shell_wnd_proc(
             return LRESULT(0);
         }
         WM_MOUSELEAVE => {
+            if is_monitor_input_hidden(mon_idx) {
+                return LRESULT(0);
+            }
             match role {
                 1 => push_ui(UiMsg::BarMouseLeave { mon_idx }),
                 3 => push_ui(UiMsg::PanelMouseLeave { mon_idx }),
@@ -271,6 +381,9 @@ unsafe extern "system" fn shell_wnd_proc(
             return LRESULT(0);
         }
         WM_LBUTTONDOWN => {
+            if is_monitor_input_hidden(mon_idx) {
+                return LRESULT(0);
+            }
             if role == 3 {
                 let x = (lparam.0 & 0xFFFF) as i16 as f32;
                 let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
@@ -279,6 +392,9 @@ unsafe extern "system" fn shell_wnd_proc(
             return LRESULT(0);
         }
         WM_LBUTTONUP | WM_RBUTTONUP | WM_LBUTTONDBLCLK => {
+            if is_monitor_input_hidden(mon_idx) {
+                return LRESULT(0);
+            }
             let x = (lparam.0 & 0xFFFF) as i16 as f32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
             let right = msg == WM_RBUTTONUP;
@@ -291,6 +407,9 @@ unsafe extern "system" fn shell_wnd_proc(
             return LRESULT(0);
         }
         WM_MOUSEWHEEL => {
+            if is_monitor_input_hidden(mon_idx) {
+                return LRESULT(0);
+            }
             let delta = ((wparam.0 >> 16) & 0xFFFF) as i16;
             let screen_y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
             if role == 1 {
@@ -326,19 +445,48 @@ enum ActivePanelSlot {
     Popout,
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Debug, Default)]
 struct FullscreenSources {
     shell: bool,
     motionwm: bool,
+    shell_exit_at: Option<Instant>,
 }
 
 impl FullscreenSources {
     fn active(self, hide_on_fullscreen: bool) -> bool {
         hide_on_fullscreen && (self.shell || self.motionwm)
     }
+
+    fn update_shell(&mut self, detected: bool, display_changed: bool, now: Instant) -> Option<Instant> {
+        if detected {
+            self.shell = true;
+            self.shell_exit_at = None;
+            None
+        } else if !self.shell {
+            self.shell_exit_at = None;
+            None
+        } else if display_changed {
+            let dl = now + FULLSCREEN_EXIT_DEBOUNCE;
+            self.shell_exit_at = Some(dl);
+            Some(dl)
+        } else if let Some(dl) = self.shell_exit_at {
+            if now >= dl {
+                self.shell = false;
+                self.shell_exit_at = None;
+                None
+            } else {
+                Some(dl)
+            }
+        } else {
+            let dl = now + FULLSCREEN_EXIT_DEBOUNCE;
+            self.shell_exit_at = Some(dl);
+            Some(dl)
+        }
+    }
 }
 
 struct MonitorHost {
+    mon_idx: usize,
     desc: MonitorDesc,
     visual_hwnd: HWND,
     bar_input_hwnd: HWND,
@@ -402,6 +550,7 @@ struct MonitorHost {
     panel_input_target: Option<RectF>,
     fullscreen_sources: FullscreenSources,
     is_fullscreen: bool,
+    pending_input_reveal: bool,
     visibility_dirty: bool,
     bar_dirty: bool,
     panel_dirty: bool,
@@ -463,9 +612,16 @@ impl MonitorHost {
             hw
         };
 
+        set_monitor_input_hidden(mon_idx, initial_fullscreen);
+
         // Invisible 1/255-alpha WS_EX_LAYERED input-catcher windows guarantee 100% reliable
         // Win32 mouse hit-testing across all edges on Windows 11 while remaining visually invisible.
-        let input_ex = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED;
+        let input_base = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED;
+        let input_ex = if initial_fullscreen {
+            input_base | WS_EX_TRANSPARENT
+        } else {
+            input_base | WS_EX_TOPMOST
+        };
 
         #[cfg(test)]
         let input_ex = input_ex | WS_EX_TRANSPARENT;
@@ -486,6 +642,9 @@ impl MonitorHost {
             )?;
             let _ = SetLayeredWindowAttributes(hw, COLORREF(0), 1, LWA_ALPHA);
             SetWindowLongPtrW(hw, GWLP_USERDATA, encode_userdata(mon_idx, InputRole::BarInput));
+            if initial_fullscreen {
+                hide_input_hwnd(hw);
+            }
             pending.0.push(hw);
             hw
         };
@@ -509,13 +668,16 @@ impl MonitorHost {
             )?;
             let _ = SetLayeredWindowAttributes(hw, COLORREF(0), 1, LWA_ALPHA);
             SetWindowLongPtrW(hw, GWLP_USERDATA, encode_userdata(mon_idx, InputRole::TopTrigger));
+            if initial_fullscreen {
+                hide_input_hwnd(hw);
+            }
             pending.0.push(hw);
             hw
         };
 
         let panel_input_hwnd = unsafe {
             let hw = CreateWindowExW(
-                input_ex,
+                input_base | WS_EX_TRANSPARENT,
                 w!("CaelestiaShellWnd"),
                 w!("CaelestiaPanelInput"),
                 WS_POPUP,
@@ -530,6 +692,8 @@ impl MonitorHost {
             )?;
             let _ = SetLayeredWindowAttributes(hw, COLORREF(0), 1, LWA_ALPHA);
             SetWindowLongPtrW(hw, GWLP_USERDATA, encode_userdata(mon_idx, InputRole::PanelInput));
+            // Panels always start closed, so keep panel_input_hwnd locked down.
+            hide_input_hwnd(hw);
             pending.0.push(hw);
             hw
         };
@@ -565,6 +729,7 @@ impl MonitorHost {
         pending.0.clear();
 
         Ok(Self {
+            mon_idx,
             desc,
             visual_hwnd,
             bar_input_hwnd,
@@ -623,8 +788,9 @@ impl MonitorHost {
             panel_rect: None,
             panel_target_size: None,
             panel_input_target: None,
-            fullscreen_sources: FullscreenSources { shell: initial_fullscreen, motionwm: false },
+            fullscreen_sources: FullscreenSources { shell: initial_fullscreen, motionwm: false, shell_exit_at: None },
             is_fullscreen: initial_fullscreen,
+            pending_input_reveal: false,
             visibility_dirty: initial_fullscreen,
             bar_dirty: true,
             panel_dirty: false,
@@ -860,35 +1026,55 @@ impl MonitorHost {
     }
 
     fn sync_panel_input_hwnd(&self, rect: Option<RectF>) {
-        unsafe {
-            if let Some(r) = rect {
-                if r.w > 20.0 && r.h > 20.0 && !self.is_fullscreen {
-                    let _ = SetWindowPos(
-                        self.panel_input_hwnd,
-                        Some(HWND_TOPMOST),
-                        self.desc.rect.left + r.x.floor() as i32,
-                        self.desc.rect.top + r.y.floor() as i32,
-                        r.w.ceil() as i32,
-                        r.h.ceil() as i32,
-                        SWP_NOACTIVATE,
-                    );
-                    let _ = ShowWindow(self.panel_input_hwnd, SW_SHOWNA);
-                    return;
-                }
-            }
-            let _ = ShowWindow(self.panel_input_hwnd, SW_HIDE);
+        if let Some(r) = rect
+            && r.w > 20.0
+            && r.h > 20.0
+            && !self.is_fullscreen
+            && !self.pending_input_reveal
+        {
+            show_input_hwnd(
+                self.panel_input_hwnd,
+                Some((
+                    self.desc.rect.left + r.x.floor() as i32,
+                    self.desc.rect.top + r.y.floor() as i32,
+                    r.w.ceil() as i32,
+                    r.h.ceil() as i32,
+                )),
+            );
+            return;
         }
+        hide_input_hwnd(self.panel_input_hwnd);
     }
 
     fn apply_fullscreen(&mut self, hide_on_fullscreen: bool) -> bool {
         let fs = self.fullscreen_sources.active(hide_on_fullscreen);
         if self.is_fullscreen == fs {
+            if fs {
+                set_monitor_input_hidden(self.mon_idx, true);
+                unsafe {
+                    for hwnd in [self.bar_input_hwnd, self.top_trigger_hwnd, self.panel_input_hwnd] {
+                        let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+                        if IsWindowVisible(hwnd).as_bool()
+                            || IsWindowEnabled(hwnd).as_bool()
+                            || (ex & WS_EX_TRANSPARENT.0) == 0
+                            || (ex & WS_EX_TOPMOST.0) != 0
+                        {
+                            hide_input_hwnd(hwnd);
+                        }
+                    }
+                }
+            }
             return false;
         }
         self.is_fullscreen = fs;
         self.visibility_dirty = true;
         self.clip_dirty = true;
         if fs {
+            self.pending_input_reveal = false;
+            set_monitor_input_hidden(self.mon_idx, true);
+            hide_input_hwnd(self.bar_input_hwnd);
+            hide_input_hwnd(self.top_trigger_hwnd);
+            hide_input_hwnd(self.panel_input_hwnd);
             self.dash_open = false;
             self.dash_anim.snap(0.0);
             self.popout_anim.snap(0.0);
@@ -911,29 +1097,26 @@ impl MonitorHost {
             self.panel_rect = None;
             self.panel_target_size = None;
             self.panel_input_target = None;
+            let _ = self.tree.set_visible(false);
+            unsafe {
+                let _ = ShowWindow(self.visual_hwnd, SW_HIDE);
+            }
         } else {
+            // Keep input HWNDs locked down until render_hosts commits the visual frame.
+            self.pending_input_reveal = true;
             self.bar_dirty = true;
-        }
-        let _ = self.tree.set_visible(!fs);
-        unsafe {
-            let cmd = if fs { SW_HIDE } else { SW_SHOWNA };
-            let _ = ShowWindow(self.visual_hwnd, cmd);
-            let _ = ShowWindow(self.bar_input_hwnd, cmd);
-            let _ = ShowWindow(self.top_trigger_hwnd, cmd);
-            if fs {
-                let _ = ShowWindow(self.panel_input_hwnd, SW_HIDE);
-            } else {
-                for hwnd in [self.visual_hwnd, self.bar_input_hwnd, self.top_trigger_hwnd] {
-                    let _ = SetWindowPos(
-                        hwnd,
-                        Some(HWND_TOPMOST),
-                        0,
-                        0,
-                        0,
-                        0,
-                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                    );
-                }
+            let _ = self.tree.set_visible(true);
+            unsafe {
+                let _ = ShowWindow(self.visual_hwnd, SW_SHOWNA);
+                let _ = SetWindowPos(
+                    self.visual_hwnd,
+                    Some(HWND_TOPMOST),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
             }
         }
         true
@@ -958,7 +1141,9 @@ impl MonitorHost {
 
 const APPBAR_SETTLE: Duration = Duration::from_secs(1);
 const FULLSCREEN_SETTLE: Duration = Duration::from_millis(200);
+const FULLSCREEN_EXIT_DEBOUNCE: Duration = Duration::from_millis(200);
 const FULLSCREEN_FALLBACK_RECHECK: Duration = Duration::from_secs(2);
+const INPUT_REVEAL_RETRY_DELAY: Duration = Duration::from_millis(50);
 const MEDIA_FRAME_INTERVAL: Duration = Duration::from_millis(33);
 /// Long enough that reopening a panel straight away keeps the driver's buffers.
 const GPU_TRIM_DELAY: Duration = Duration::from_secs(3);
@@ -1078,6 +1263,8 @@ struct ShellApp {
     pending_monitor_rebuild: bool,
     pending_appbar_check: bool,
     fullscreen_recheck_at: Option<Instant>,
+    input_reveal_retry_at: Option<Instant>,
+    input_reveal_failures: u8,
     device_recovery_retry_at: Option<Instant>,
     register_appbars: bool,
     appbar_check: Option<Instant>,
@@ -1197,6 +1384,8 @@ impl ShellApp {
             pending_monitor_rebuild: false,
             pending_appbar_check: false,
             fullscreen_recheck_at: None,
+            input_reveal_retry_at: None,
+            input_reveal_failures: 0,
             device_recovery_retry_at: None,
             register_appbars,
             appbar_check: None,
@@ -1220,21 +1409,31 @@ impl ShellApp {
     }
 
     fn probe_fullscreen(&mut self, monitors: &[MonitorDesc], display_changed: bool) -> bool {
+        let now = Instant::now();
         let detected = detect_fullscreen_monitors(monitors);
         let mut entered_fullscreen = false;
+        let mut earliest_exit: Option<Instant> = None;
         for h in &mut self.hosts {
             let current = monitors.iter().zip(&detected)
                 .find(|(m, _)| m.device_name == h.desc.device_name);
-            // A mode switch can temporarily invalidate the foreground window and HMONITOR.
-            // Keep an existing hide until the settle probe can confirm the exit.
-            h.fullscreen_sources.shell = current.is_some_and(|(_, fs)| *fs)
-                || (display_changed && h.fullscreen_sources.shell);
+            // A mode switch or transient overlay can temporarily invalidate the
+            // foreground window and HMONITOR. Debounce exits before revealing inputs.
+            if let Some(dl) = h.fullscreen_sources.update_shell(
+                current.is_some_and(|(_, fs)| *fs),
+                display_changed,
+                now,
+            ) {
+                earliest_exit = Some(earliest_exit.map_or(dl, |cur| cur.min(dl)));
+            }
             if let Some((m, _)) = current {
                 h.desc.hmon = m.hmon;
             }
             if h.apply_fullscreen(self.config.interaction.hide_on_fullscreen) && h.is_fullscreen {
                 entered_fullscreen = true;
             }
+        }
+        if let Some(dl) = earliest_exit {
+            self.fullscreen_recheck_at = Some(self.fullscreen_recheck_at.map_or(dl, |cur| cur.min(dl)));
         }
         if entered_fullscreen && self.hosts.iter().all(MonitorHost::panels_closed) {
             self.gpu_trim_at.get_or_insert_with(|| Instant::now() + GPU_TRIM_DELAY);
@@ -1283,6 +1482,7 @@ impl ShellApp {
             hotkeys::unregister_all(h.visual_hwnd);
             h.destroy();
         }
+        clear_monitor_input_hidden();
         set_fullscreen_active(false);
     }
 
@@ -1300,7 +1500,7 @@ impl ShellApp {
         let detected = detect_fullscreen_monitors(&mons);
         for (idx, (desc, shell)) in mons.into_iter().zip(detected).enumerate() {
             let motionwm = self.motionwm.monitors.get(&desc.device_name).is_some_and(|m| m.has_fullscreen);
-            let sources = FullscreenSources { shell, motionwm };
+            let sources = FullscreenSources { shell, motionwm, shell_exit_at: None };
             let mut host = MonitorHost::create(
                 idx,
                 desc,
@@ -2176,6 +2376,7 @@ impl ShellApp {
                 let mut entered_fullscreen = false;
                 if let Some(h) = self.hosts.iter_mut().find(|h| h.desc.device_name == monitor_device) {
                     h.fullscreen_sources.shell = is_fullscreen;
+                    h.fullscreen_sources.shell_exit_at = None;
                     if h.apply_fullscreen(self.config.interaction.hide_on_fullscreen) && h.is_fullscreen {
                         entered_fullscreen = true;
                     }
@@ -2239,7 +2440,8 @@ impl ShellApp {
         match msg {
             UiMsg::DisplayChanged | UiMsg::FullscreenProbe => {
                 self.refresh_fullscreen(matches!(msg, UiMsg::DisplayChanged));
-                self.fullscreen_recheck_at = Some(Instant::now() + FULLSCREEN_SETTLE);
+                let settle = Instant::now() + FULLSCREEN_SETTLE;
+                self.fullscreen_recheck_at = Some(self.fullscreen_recheck_at.map_or(settle, |cur| cur.min(settle)));
             }
             UiMsg::WorkAreaChanged => self.schedule_appbar_check(),
             UiMsg::WallpaperChanged => {
@@ -2760,8 +2962,12 @@ impl ShellApp {
             self.fullscreen_recheck_at = None;
             self.refresh_fullscreen(false);
             if self.any_fullscreen() {
-                self.fullscreen_recheck_at = Some(now + FULLSCREEN_FALLBACK_RECHECK);
+                let fallback = now + FULLSCREEN_FALLBACK_RECHECK;
+                self.fullscreen_recheck_at = Some(self.fullscreen_recheck_at.map_or(fallback, |cur| cur.min(fallback)));
             }
+        }
+        if self.input_reveal_retry_at.is_some_and(|dl| now >= dl) {
+            self.input_reveal_retry_at = None;
         }
         if self.appbar_check.is_some_and(|deadline| now >= deadline) {
             self.ensure_appbars();
@@ -2779,6 +2985,7 @@ impl ShellApp {
                     h.panel_rect = None;
                     h.panel_target_size = None;
                     h.panel_input_target = None;
+                    h.sync_panel_input_hwnd(None);
                     h.panel_hits.clear();
                 }
                 self.fonts.trim_idle();
@@ -2949,7 +3156,7 @@ impl ShellApp {
         let mut any_animating = false;
         let mut needs_commit = false;
         for h in hosts.iter_mut() {
-            needs_commit |= h.visibility_dirty;
+            needs_commit |= h.visibility_dirty || h.pending_input_reveal;
             if h.is_fullscreen {
                 continue;
             }
@@ -3163,6 +3370,15 @@ impl ShellApp {
             gfx.commit()?;
             for h in hosts {
                 h.visibility_dirty = false;
+                if h.pending_input_reveal && !h.is_fullscreen {
+                    h.pending_input_reveal = false;
+                    set_monitor_input_hidden(h.mon_idx, false);
+                    show_input_hwnd(h.bar_input_hwnd, None);
+                    show_input_hwnd(h.top_trigger_hwnd, None);
+                    if h.panel_input_target.is_some() {
+                        h.sync_panel_input_hwnd(h.panel_input_target);
+                    }
+                }
             }
         }
         Ok(any_animating)
@@ -3171,8 +3387,8 @@ impl ShellApp {
     fn next_wait_ms(&self, now: Instant) -> u32 {
         let mut wait = ms_until_next_clock_tick(self.config.bar.clock_show_seconds);
         let deadlines = [
-            self.appbar_check, self.fullscreen_recheck_at, self.device_recovery_retry_at, self.gpu_trim_at,
-            self.save_at, self.screenshot_at,
+            self.appbar_check, self.fullscreen_recheck_at, self.device_recovery_retry_at,
+            self.input_reveal_retry_at, self.gpu_trim_at, self.save_at, self.screenshot_at,
         ];
         for deadline in deadlines.into_iter().flatten()
         {
@@ -3266,11 +3482,29 @@ impl ShellApp {
             let mut animating = false;
             if self.device_recovery_retry_at.is_none() {
                 match self.render_dirty(dt) {
-                    Ok(a) => animating = a,
+                    Ok(a) => {
+                        self.input_reveal_retry_at = None;
+                        self.input_reveal_failures = 0;
+                        animating = a;
+                    }
                     Err(e) if is_device_lost_err(&e) || self.gfx.is_device_lost() => {
+                        self.input_reveal_retry_at = None;
+                        self.input_reveal_failures = 0;
                         self.device_recovery_retry_at = Some(now);
                     }
-                    Err(_) => animating = self.hosts.iter().any(|h| h.is_animating(self.media.playing)),
+                    Err(err) => {
+                        if self.hosts.iter().any(|h| h.pending_input_reveal && !h.is_fullscreen) {
+                            self.input_reveal_failures = self.input_reveal_failures.saturating_add(1);
+                            if self.input_reveal_failures >= 3 {
+                                self.input_reveal_failures = 0;
+                                self.input_reveal_retry_at = None;
+                                self.retry_device_recovery(err);
+                            } else {
+                                self.input_reveal_retry_at = Some(now + INPUT_REVEAL_RETRY_DELAY);
+                            }
+                        }
+                        animating = self.hosts.iter().any(|h| h.is_animating(self.media.playing));
+                    }
                 }
             }
             if self.device_recovery_retry_at.is_some_and(|deadline| now >= deadline) {
@@ -4078,5 +4312,258 @@ mod fullscreen_tests {
         assert_eq!(monitor_work(false, true, true), MonitorWork::Rebuild);
         assert_eq!(monitor_work(false, false, true), MonitorWork::CheckAppbars);
         assert_eq!(monitor_work(false, false, false), MonitorWork::Wait);
+    }
+
+    #[test]
+    fn shell_exit_debounce_absorbs_transient_flaps_and_mode_switches() {
+        let t0 = Instant::now();
+        let mut sources = FullscreenSources::default();
+
+        // Instant enter.
+        assert_eq!(sources.update_shell(true, false, t0), None);
+        assert!(sources.shell);
+        assert_eq!(sources.shell_exit_at, None);
+
+        // Transient false arms debounce and keeps fullscreen active.
+        let dl1 = sources.update_shell(false, false, t0 + Duration::from_millis(10));
+        assert_eq!(dl1, Some(t0 + Duration::from_millis(10) + FULLSCREEN_EXIT_DEBOUNCE));
+        assert!(sources.shell);
+        assert!(sources.active(true));
+
+        // Bounce back to true cancels pending exit.
+        assert_eq!(sources.update_shell(true, false, t0 + Duration::from_millis(100)), None);
+        assert!(sources.shell);
+        assert_eq!(sources.shell_exit_at, None);
+
+        // Display change refreshes debounce deadline while staying fullscreen.
+        let t1 = t0 + Duration::from_millis(200);
+        let dl2 = sources.update_shell(false, true, t1);
+        assert_eq!(dl2, Some(t1 + FULLSCREEN_EXIT_DEBOUNCE));
+        assert!(sources.shell);
+
+        let t2 = t1 + Duration::from_millis(100);
+        let dl3 = sources.update_shell(false, true, t2);
+        assert_eq!(dl3, Some(t2 + FULLSCREEN_EXIT_DEBOUNCE));
+        assert!(sources.shell);
+
+        // Sustained false before deadline still holds fullscreen.
+        let t_before = t2 + FULLSCREEN_EXIT_DEBOUNCE - Duration::from_millis(1);
+        assert_eq!(sources.update_shell(false, false, t_before), dl3);
+        assert!(sources.shell);
+
+        // Disabling hide_on_fullscreen exits immediately even while debouncing.
+        assert!(!sources.active(false));
+
+        // Sustained false at/after deadline confirms exit.
+        let t_at = t2 + FULLSCREEN_EXIT_DEBOUNCE;
+        assert_eq!(sources.update_shell(false, false, t_at), None);
+        assert!(!sources.shell);
+        assert_eq!(sources.shell_exit_at, None);
+        assert!(!sources.active(true));
+    }
+
+    #[test]
+    fn repeated_non_display_change_probes_do_not_starve_shell_exit_debounce() {
+        let t0 = Instant::now();
+        let mut sources = FullscreenSources::default();
+        assert_eq!(sources.update_shell(true, false, t0), None);
+        let initial_dl = sources.update_shell(false, false, t0 + Duration::from_millis(10));
+        assert_eq!(initial_dl, Some(t0 + Duration::from_millis(10) + FULLSCREEN_EXIT_DEBOUNCE));
+
+        for offset in [40, 80, 120, 160, 209] {
+            let dl = sources.update_shell(false, false, t0 + Duration::from_millis(offset));
+            assert_eq!(dl, initial_dl);
+            assert!(sources.shell);
+        }
+
+        assert_eq!(
+            sources.update_shell(false, false, t0 + Duration::from_millis(10) + FULLSCREEN_EXIT_DEBOUNCE),
+            None
+        );
+        assert!(!sources.shell);
+        assert_eq!(sources.shell_exit_at, None);
+    }
+
+    #[test]
+    fn disabling_hide_on_fullscreen_exits_immediately_while_debounce_armed() {
+        let t0 = Instant::now();
+        let mut sources = FullscreenSources::default();
+        assert_eq!(sources.update_shell(true, false, t0), None);
+        let dl = sources.update_shell(false, false, t0 + Duration::from_millis(10));
+        assert!(dl.is_some());
+        assert!(sources.shell_exit_at.is_some());
+        assert!(sources.active(true));
+        assert!(!sources.active(false));
+    }
+
+    #[test]
+    fn monitor_input_hidden_mask_tracks_bits_and_ignores_out_of_range() {
+        let mask = MonitorHiddenMask::new();
+        assert!(!mask.is_hidden(0));
+        assert!(!mask.is_hidden(63));
+        assert!(!mask.is_hidden(64));
+        assert!(!mask.is_hidden(usize::MAX));
+
+        mask.set(0, true);
+        mask.set(63, true);
+        mask.set(64, true);
+        mask.set(usize::MAX, true);
+        assert!(mask.is_hidden(0));
+        assert!(!mask.is_hidden(1));
+        assert!(mask.is_hidden(63));
+        assert!(!mask.is_hidden(64));
+        assert!(!mask.is_hidden(usize::MAX));
+
+        mask.set(0, false);
+        assert!(!mask.is_hidden(0));
+        assert!(mask.is_hidden(63));
+
+        mask.clear();
+        assert!(!mask.is_hidden(63));
+    }
+
+    #[test]
+    fn win32_input_hwnd_lockdown_blocks_hittest_activation_and_cursor() {
+        use windows::Win32::Foundation::{GetLastError, ERROR_CLASS_ALREADY_EXISTS};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetCursor, SendMessageW, HTCLIENT, IDC_WAIT,
+        };
+
+        const TEST_MON_IDX: usize = 62;
+
+        struct InputHwndGuard(HWND);
+        impl Drop for InputHwndGuard {
+            fn drop(&mut self) {
+                set_monitor_input_hidden(TEST_MON_IDX, false);
+                unsafe {
+                    let _ = DestroyWindow(self.0);
+                }
+            }
+        }
+
+        let hinst: HINSTANCE = unsafe { GetModuleHandleW(None).expect("GetModuleHandleW").into() };
+        let wc = WNDCLASSW {
+            style: CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS,
+            lpfnWndProc: Some(shell_wnd_proc),
+            hInstance: hinst,
+            hCursor: unsafe { LoadCursorW(None, IDC_ARROW).unwrap_or_default() },
+            lpszClassName: w!("CaelestiaShellWnd"),
+            ..Default::default()
+        };
+        let atom = unsafe { RegisterClassW(&wc) };
+        if atom == 0 {
+            let err = unsafe { GetLastError() };
+            assert_eq!(
+                err, ERROR_CLASS_ALREADY_EXISTS,
+                "RegisterClassW(CaelestiaShellWnd) failed: {err:?}"
+            );
+        }
+
+        let hw = unsafe {
+            CreateWindowExW(
+                WS_EX_TOPMOST
+                    | WS_EX_TOOLWINDOW
+                    | WS_EX_NOACTIVATE
+                    | WS_EX_LAYERED
+                    | WS_EX_TRANSPARENT,
+                w!("CaelestiaShellWnd"),
+                w!("CaelestiaBarInputTest"),
+                WS_POPUP | WS_VISIBLE,
+                0,
+                0,
+                48,
+                100,
+                None,
+                None,
+                Some(hinst),
+                None,
+            )
+            .expect("CreateWindowExW(bar_input_hwnd)")
+        };
+        let _guard = InputHwndGuard(hw);
+
+        unsafe {
+            SetLayeredWindowAttributes(hw, COLORREF(0), 1, LWA_ALPHA)
+                .expect("SetLayeredWindowAttributes");
+            SetWindowLongPtrW(hw, GWLP_USERDATA, encode_userdata(TEST_MON_IDX, InputRole::BarInput));
+        }
+
+        let sentinel = unsafe { LoadCursorW(None, IDC_WAIT).expect("LoadCursorW(IDC_WAIT)") };
+        let arrow = unsafe { LoadCursorW(None, IDC_ARROW).expect("LoadCursorW(IDC_ARROW)") };
+        assert_ne!(sentinel, arrow);
+
+        // Locked-down (fullscreen hidden) state.
+        set_monitor_input_hidden(TEST_MON_IDX, true);
+        hide_input_hwnd(hw);
+        unsafe {
+            assert!(!IsWindowVisible(hw).as_bool(), "hidden input HWND must not be visible");
+            assert!(!IsWindowEnabled(hw).as_bool(), "hidden input HWND must not be enabled");
+
+            let ex = GetWindowLongW(hw, GWL_EXSTYLE) as u32;
+            assert_ne!(ex & WS_EX_TRANSPARENT.0, 0, "hidden input HWND must keep WS_EX_TRANSPARENT");
+            assert_eq!(ex & WS_EX_TOPMOST.0, 0, "hidden input HWND must drop WS_EX_TOPMOST");
+
+            assert_eq!(
+                SendMessageW(hw, WM_NCHITTEST, Some(WPARAM(0)), Some(LPARAM(0))),
+                LRESULT(HTTRANSPARENT as isize),
+                "hidden input HWND WM_NCHITTEST must return HTTRANSPARENT"
+            );
+            assert_eq!(
+                SendMessageW(hw, WM_MOUSEACTIVATE, Some(WPARAM(0)), Some(LPARAM(0))),
+                LRESULT(MA_NOACTIVATEANDEAT as isize),
+                "hidden input HWND WM_MOUSEACTIVATE must return MA_NOACTIVATEANDEAT"
+            );
+
+            SetCursor(Some(sentinel));
+            assert_eq!(
+                SendMessageW(hw, WM_SETCURSOR, Some(WPARAM(hw.0 as usize)), Some(LPARAM(1))),
+                LRESULT(1),
+                "hidden input HWND WM_SETCURSOR must return 1"
+            );
+            let cur_hidden = GetCursor();
+            assert_eq!(cur_hidden, sentinel, "hidden input HWND must preserve sentinel cursor");
+            assert_ne!(cur_hidden, arrow, "hidden input HWND must not flash IDC_ARROW");
+
+            assert_ne!(
+                WindowFromPoint(POINT { x: 24, y: 50 }),
+                hw,
+                "hidden input HWND must not be returned by WindowFromPoint"
+            );
+        }
+
+        // Revealed (normal) state.
+        set_monitor_input_hidden(TEST_MON_IDX, false);
+        show_input_hwnd(hw, None);
+        unsafe {
+            assert!(IsWindowVisible(hw).as_bool(), "revealed input HWND must be visible");
+            assert!(IsWindowEnabled(hw).as_bool(), "revealed input HWND must be enabled");
+
+            let ex = GetWindowLongW(hw, GWL_EXSTYLE) as u32;
+            assert_ne!(ex & WS_EX_TOPMOST.0, 0, "revealed input HWND must restore WS_EX_TOPMOST");
+            assert_ne!(
+                ex & WS_EX_TRANSPARENT.0,
+                0,
+                "revealed input HWND must remain WS_EX_TRANSPARENT under #[cfg(test)]"
+            );
+
+            assert_eq!(
+                SendMessageW(hw, WM_NCHITTEST, Some(WPARAM(0)), Some(LPARAM(0))),
+                LRESULT(HTCLIENT as isize),
+                "revealed input HWND WM_NCHITTEST must return HTCLIENT"
+            );
+            assert_eq!(
+                SendMessageW(hw, WM_MOUSEACTIVATE, Some(WPARAM(0)), Some(LPARAM(0))),
+                LRESULT(MA_NOACTIVATE as isize),
+                "revealed input HWND WM_MOUSEACTIVATE must return MA_NOACTIVATE"
+            );
+
+            SetCursor(Some(sentinel));
+            assert_eq!(
+                SendMessageW(hw, WM_SETCURSOR, Some(WPARAM(hw.0 as usize)), Some(LPARAM(1))),
+                LRESULT(1),
+                "revealed input HWND WM_SETCURSOR must return 1"
+            );
+            assert_eq!(GetCursor(), arrow, "revealed input HWND must set IDC_ARROW cursor");
+        }
     }
 }

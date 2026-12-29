@@ -15,9 +15,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CHILDID_SELF, EVENT_OBJECT_CLOAKED, EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE,
     EVENT_OBJECT_SHOW, EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
     EVENT_SYSTEM_MINIMIZESTART, EnumWindows, GA_ROOT, GWL_EXSTYLE, GWL_STYLE, GetAncestor,
-    GetClassNameW, GetForegroundWindow, GetWindowLongW, GetWindowRect, GetWindowThreadProcessId,
-    IsIconic, IsWindowVisible, OBJID_WINDOW, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
-    WS_CAPTION, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_MAXIMIZE,
+    GetClassNameW, GetForegroundWindow, GetLayeredWindowAttributes, GetWindowLongW, GetWindowRect,
+    GetWindowThreadProcessId, IsIconic, IsWindowVisible, LAYERED_WINDOW_ATTRIBUTES_FLAGS,
+    LWA_ALPHA, OBJID_WINDOW, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WS_CAPTION,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+    WS_MAXIMIZE,
 };
 use windows::core::BOOL;
 
@@ -205,6 +207,7 @@ pub struct WindowCandidate {
     pub is_shell_or_desktop: bool,
     pub is_tool_or_transparent_overlay: bool,
     pub is_maximized_titled: bool,
+    pub is_topmost: bool,
 }
 
 impl WindowCandidate {
@@ -323,6 +326,16 @@ fn candidate(hwnd: HWND, own_pid: u32) -> Option<WindowCandidate> {
             return None;
         }
         let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        if ex & WS_EX_LAYERED.0 != 0 {
+            let mut alpha = 0u8;
+            let mut flags = LAYERED_WINDOW_ATTRIBUTES_FLAGS::default();
+            if GetLayeredWindowAttributes(hwnd, None, Some(&mut alpha), Some(&mut flags)).is_ok()
+                && (flags.0 & LWA_ALPHA.0) != 0
+                && alpha == 0
+            {
+                return None;
+            }
+        }
         let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
         let len = GetClassNameW(hwnd, &mut class).max(0) as usize;
         let _ = DwmGetWindowAttribute(
@@ -349,14 +362,34 @@ fn candidate(hwnd: HWND, own_pid: u32) -> Option<WindowCandidate> {
             cloaked: cloaked != 0,
             monitor_hmon: MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST).0 as isize,
             is_shell_or_desktop: shell_class(&String::from_utf16_lossy(&class[..len])),
-            is_tool_or_transparent_overlay: ex & (WS_EX_TRANSPARENT.0 | WS_EX_TOOLWINDOW.0) != 0,
+            is_tool_or_transparent_overlay: ex
+                & (WS_EX_TRANSPARENT.0 | WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0)
+                != 0,
             is_maximized_titled: style & WS_MAXIMIZE.0 != 0 && style & WS_CAPTION.0 == WS_CAPTION.0,
+            is_topmost: ex & WS_EX_TOPMOST.0 != 0,
         };
         win.eligible(own_pid).then_some(win)
     }
 }
 
-pub fn detect_fullscreen_monitors(monitors: &[MonitorDesc]) -> Vec<bool> {
+fn record_z_order_candidate(
+    win: WindowCandidate,
+    rects: &[RECT],
+    top: &mut [Option<WindowCandidate>],
+) {
+    for (&rect, slot) in rects.iter().zip(top.iter_mut()) {
+        // Skip non-foreground, non-covering topmost overlays/HUDs so they do not
+        // hide a borderless fullscreen window underneath them in Z order.
+        if slot.is_none()
+            && win.intersects(rect)
+            && (!win.is_topmost || rect_covers(win.rect, rect))
+        {
+            *slot = Some(win);
+        }
+    }
+}
+
+fn scan_z_order_monitors(rects: &[RECT], top: &mut [Option<WindowCandidate>], own_pid: u32) {
     struct Scan<'a> {
         own_pid: u32,
         rects: &'a [RECT],
@@ -367,15 +400,24 @@ pub fn detect_fullscreen_monitors(monitors: &[MonitorDesc]) -> Vec<bool> {
         // EnumWindows invokes this callback synchronously in Z order.
         let scan = unsafe { &mut *(data.0 as *mut Scan<'_>) };
         if let Some(win) = candidate(hwnd, scan.own_pid) {
-            for (&rect, slot) in scan.rects.iter().zip(scan.top.iter_mut()) {
-                if slot.is_none() && win.intersects(rect) {
-                    *slot = Some(win);
-                }
-            }
+            record_z_order_candidate(win, scan.rects, scan.top);
         }
         scan.top.iter().any(Option::is_none).into()
     }
 
+    if top.iter().any(Option::is_none) {
+        let mut scan = Scan {
+            own_pid,
+            rects,
+            top,
+        };
+        unsafe {
+            let _ = EnumWindows(Some(visit), LPARAM(&mut scan as *mut _ as isize));
+        }
+    }
+}
+
+pub fn detect_fullscreen_monitors(monitors: &[MonitorDesc]) -> Vec<bool> {
     let own_pid = std::process::id();
     let exclusive =
         unsafe { SHQueryUserNotificationState() }.ok() == Some(QUNS_RUNNING_D3D_FULL_SCREEN);
@@ -387,16 +429,7 @@ pub fn detect_fullscreen_monitors(monitors: &[MonitorDesc]) -> Vec<bool> {
         .iter()
         .map(|m| fg.filter(|w| w.foreground_on(m.rect, m.hmon, exclusive)))
         .collect();
-    if top.iter().any(Option::is_none) {
-        let mut scan = Scan {
-            own_pid,
-            rects: &rects,
-            top: &mut top,
-        };
-        unsafe {
-            let _ = EnumWindows(Some(visit), LPARAM(&mut scan as *mut _ as isize));
-        }
-    }
+    scan_z_order_monitors(&rects, &mut top, own_pid);
     resolve_monitor_fullscreen(&rects, &works, &hmons, fg.as_ref(), &top, own_pid, exclusive)
 }
 
@@ -690,5 +723,345 @@ mod tests {
                 &win, 1, 10, PRIMARY, work, true
             ));
         }
+    }
+
+    #[test]
+    fn non_covering_topmost_overlay_in_z_order_does_not_block_fullscreen() {
+        let overlay = WindowCandidate {
+            is_topmost: true,
+            rect: RECT {
+                left: 100,
+                top: 100,
+                right: 400,
+                bottom: 200,
+            },
+            ..game()
+        };
+        let one_px_short = WindowCandidate {
+            is_topmost: true,
+            rect: RECT {
+                bottom: 1799,
+                ..PRIMARY
+            },
+            ..game()
+        };
+        let mut top = [None];
+        record_z_order_candidate(overlay, &[PRIMARY], &mut top);
+        record_z_order_candidate(one_px_short, &[PRIMARY], &mut top);
+        assert!(top[0].is_none());
+        record_z_order_candidate(game(), &[PRIMARY], &mut top);
+        assert_eq!(
+            resolve_monitor_fullscreen(&[PRIMARY], &[PRIMARY], &[10], None, &top, 1, false),
+            [true]
+        );
+
+        let non_topmost = WindowCandidate {
+            is_topmost: false,
+            ..overlay
+        };
+        let mut blocked = [None];
+        record_z_order_candidate(non_topmost, &[PRIMARY], &mut blocked);
+        record_z_order_candidate(game(), &[PRIMARY], &mut blocked);
+        assert_eq!(
+            resolve_monitor_fullscreen(&[PRIMARY], &[PRIMARY], &[10], None, &blocked, 1, false),
+            [false]
+        );
+    }
+
+    #[test]
+    fn non_covering_topmost_foreground_exits_fullscreen() {
+        let fg = WindowCandidate {
+            is_topmost: true,
+            rect: RECT {
+                bottom: 1799,
+                ..PRIMARY
+            },
+            ..game()
+        };
+        assert_eq!(
+            resolve_monitor_fullscreen(
+                &[PRIMARY],
+                &[PRIMARY],
+                &[10],
+                Some(&fg),
+                &[Some(game())],
+                1,
+                false
+            ),
+            [false]
+        );
+
+        let mut top = [Some(fg)];
+        record_z_order_candidate(game(), &[PRIMARY], &mut top);
+        assert_eq!(
+            resolve_monitor_fullscreen(
+                &[PRIMARY],
+                &[PRIMARY],
+                &[10],
+                Some(&fg),
+                &top,
+                1,
+                false
+            ),
+            [false]
+        );
+    }
+
+    #[test]
+    fn covering_topmost_window_counts_as_fullscreen() {
+        let topmost_full = WindowCandidate {
+            is_topmost: true,
+            ..game()
+        };
+        let normal_under = WindowCandidate {
+            rect: RECT {
+                top: 100,
+                bottom: 900,
+                ..PRIMARY
+            },
+            ..game()
+        };
+        let mut top = [None];
+        record_z_order_candidate(topmost_full, &[PRIMARY], &mut top);
+        record_z_order_candidate(normal_under, &[PRIMARY], &mut top);
+        assert!(top[0].is_some_and(|w| w.is_topmost));
+        assert_eq!(
+            resolve_monitor_fullscreen(&[PRIMARY], &[PRIMARY], &[10], None, &top, 1, false),
+            [true]
+        );
+    }
+
+    #[test]
+    fn non_covering_topmost_overlay_over_normal_desktop_stays_false() {
+        let overlay = WindowCandidate {
+            is_topmost: true,
+            rect: RECT {
+                left: 100,
+                top: 100,
+                right: 400,
+                bottom: 200,
+            },
+            ..game()
+        };
+        let normal = WindowCandidate {
+            rect: RECT {
+                top: 100,
+                bottom: 900,
+                ..PRIMARY
+            },
+            ..game()
+        };
+
+        let mut desktop_only = [None];
+        record_z_order_candidate(overlay, &[PRIMARY], &mut desktop_only);
+        assert!(desktop_only[0].is_none());
+        assert_eq!(
+            resolve_monitor_fullscreen(
+                &[PRIMARY],
+                &[PRIMARY],
+                &[10],
+                None,
+                &desktop_only,
+                1,
+                false
+            ),
+            [false]
+        );
+
+        let mut over_normal = [None];
+        record_z_order_candidate(overlay, &[PRIMARY], &mut over_normal);
+        record_z_order_candidate(normal, &[PRIMARY], &mut over_normal);
+        assert!(over_normal[0].is_some_and(|w| !w.is_topmost));
+        assert_eq!(
+            resolve_monitor_fullscreen(
+                &[PRIMARY],
+                &[PRIMARY],
+                &[10],
+                None,
+                &over_normal,
+                1,
+                false
+            ),
+            [false]
+        );
+    }
+
+    #[test]
+    fn straddling_non_covering_topmost_overlay_resolves_per_monitor() {
+        let straddling_overlay = WindowCandidate {
+            is_topmost: true,
+            rect: RECT {
+                left: -200,
+                top: 100,
+                right: 200,
+                bottom: 300,
+            },
+            ..game()
+        };
+        let secondary_normal = WindowCandidate {
+            monitor_hmon: 20,
+            rect: RECT {
+                top: 100,
+                bottom: 900,
+                ..SECONDARY
+            },
+            ..game()
+        };
+        let rects = [PRIMARY, SECONDARY];
+        let mut top = [None, None];
+        record_z_order_candidate(straddling_overlay, &rects, &mut top);
+        record_z_order_candidate(game(), &rects, &mut top);
+        record_z_order_candidate(secondary_normal, &rects, &mut top);
+        assert_eq!(
+            resolve_monitor_fullscreen(&rects, &rects, &[10, 20], None, &top, 1, false),
+            [true, false]
+        );
+    }
+
+    #[test]
+    #[ignore = "creates temporary live desktop windows to verify Win32 fullscreen & overlay detection"]
+    fn live_win32_borderless_fullscreen_ignores_overlays() {
+        use windows::Win32::Foundation::COLORREF;
+        use windows::Win32::UI::HiDpi::{
+            DPI_AWARENESS_CONTEXT, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+            SetThreadDpiAwarenessContext,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+            SW_SHOWNA, SetLayeredWindowAttributes, SetWindowPos, ShowWindow, WINDOW_EX_STYLE,
+            WS_POPUP,
+        };
+        use windows::core::w;
+
+        struct DpiContextGuard(DPI_AWARENESS_CONTEXT);
+
+        impl Drop for DpiContextGuard {
+            fn drop(&mut self) {
+                if !self.0.is_invalid() {
+                    unsafe {
+                        let _ = SetThreadDpiAwarenessContext(self.0);
+                    }
+                }
+            }
+        }
+
+        struct WindowGuard(HWND);
+
+        impl Drop for WindowGuard {
+            fn drop(&mut self) {
+                if !self.0.is_invalid() {
+                    unsafe {
+                        let _ = DestroyWindow(self.0);
+                    }
+                }
+            }
+        }
+
+        // Match GetMonitorInfoW, CreateWindowExW, and DWM extended frame bounds in physical pixels.
+        let _dpi = DpiContextGuard(unsafe {
+            SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)
+        });
+
+        let monitors = super::super::monitors::enumerate_monitors();
+        let primary = monitors
+            .iter()
+            .find(|m| m.primary)
+            .or_else(|| monitors.first())
+            .expect("at least one monitor");
+
+        let create_popup = |ex_style: WINDOW_EX_STYLE, x: i32, y: i32, w: i32, h: i32| {
+            let hwnd = unsafe {
+                CreateWindowExW(
+                    ex_style,
+                    w!("STATIC"),
+                    w!("CaelestiaFullscreenTest"),
+                    WS_POPUP,
+                    x,
+                    y,
+                    w,
+                    h,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+            }
+            .expect("create temporary Win32 test window");
+            WindowGuard(hwnd)
+        };
+        let show_topmost = |hwnd: HWND| unsafe {
+            let _ = ShowWindow(hwnd, SW_SHOWNA);
+            SetWindowPos(
+                hwnd,
+                Some(HWND_TOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            )
+            .expect("raise temporary Win32 test window to topmost");
+        };
+
+        let left = primary.rect.left;
+        let top_y = primary.rect.top;
+        let width = primary.width();
+        let height = primary.height();
+
+        // Bottom-to-top Z order: borderless game, then 3 topmost overlays above it.
+        let game_hwnd = create_popup(WS_EX_TOPMOST, left, top_y, width, height);
+        show_topmost(game_hwnd.0);
+
+        let topmost_hud_hwnd = create_popup(WS_EX_TOPMOST, left, top_y, 300, 100);
+        show_topmost(topmost_hud_hwnd.0);
+
+        let noactivate_overlay_hwnd =
+            create_popup(WS_EX_TOPMOST | WS_EX_NOACTIVATE, left, top_y, 400, 200);
+        show_topmost(noactivate_overlay_hwnd.0);
+
+        let zero_alpha_overlay_hwnd =
+            create_popup(WS_EX_TOPMOST | WS_EX_LAYERED, left, top_y, width, height);
+        unsafe {
+            SetLayeredWindowAttributes(zero_alpha_overlay_hwnd.0, COLORREF(0), 0, LWA_ALPHA)
+                .expect("set zero alpha on layered overlay");
+        }
+        show_topmost(zero_alpha_overlay_hwnd.0);
+
+        assert!(candidate(noactivate_overlay_hwnd.0, 0).is_none());
+        assert!(candidate(zero_alpha_overlay_hwnd.0, 0).is_none());
+
+        let hud = candidate(topmost_hud_hwnd.0, 0).expect("hud candidate");
+        assert!(hud.is_topmost);
+        assert!(!rect_covers(hud.rect, primary.rect));
+
+        let game = candidate(game_hwnd.0, 0).expect("game candidate");
+        assert!(rect_covers(game.rect, primary.rect));
+
+        let mut top = [None];
+        scan_z_order_monitors(&[primary.rect], &mut top, 0);
+        assert_eq!(
+            resolve_monitor_fullscreen(
+                &[primary.rect],
+                &[primary.work],
+                &[primary.hmon],
+                None,
+                &top,
+                0,
+                false,
+            ),
+            [true]
+        );
+        assert_eq!(
+            resolve_monitor_fullscreen(
+                &[primary.rect],
+                &[primary.work],
+                &[primary.hmon],
+                Some(&hud),
+                &top,
+                0,
+                false,
+            ),
+            [false]
+        );
     }
 }
