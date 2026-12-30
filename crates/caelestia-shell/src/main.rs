@@ -60,17 +60,20 @@ use caelestia_core::geometry::{FrameGeometrySpec, PanelProtrusion, RectF};
 use caelestia_core::motionwm::MotionWmState;
 use caelestia_core::state::{
     AudioState, BatteryState, BluetoothState, LockKeysState, MediaState, NetworkState,
-    NotificationItem, OsdKind, PopoutKind, ShellEvent, SysGaugesState, TrayIconInfo, WeatherState,
-    WindowIcon, WindowPreview,
+    NotificationItem, OsdKind, PopoutKind, ShellControlCommand, ShellEvent, SysGaugesState,
+    TrayIconInfo, WeatherState, WindowIcon, WindowPreview,
 };
 
 use crate::event_bus::{EventBus, EventSender};
 use crate::platform::appbar::{init_appbar_class, FrameAppBars};
+use crate::platform::control::{
+    handle_cli_control, notify_running_instance_wake, ControlHost,
+};
 use crate::platform::fullscreen::{detect_fullscreen_monitors, set_fullscreen_active, FullscreenWatcher};
 use crate::platform::hotkeys;
 use crate::platform::instance::{
-    install_safety_hooks, log_fatal_error, set_shutdown_wake_handle, SingleInstanceGuard,
-    SHUTDOWN_REQUESTED,
+    install_safety_hooks, log_fatal_error, parse_wait_pid, set_shutdown_wake_handle,
+    spawn_restart_self, SingleInstanceGuard, SHUTDOWN_REQUESTED,
 };
 use crate::platform::monitors::{enumerate_monitors, MonitorDesc};
 use crate::render::compositor::{is_device_lost_err, GraphicsEngine, MonitorVisualTree};
@@ -103,7 +106,10 @@ use crate::services::system::{
     spawn_brightness_service, spawn_network_and_bluetooth_services, spawn_weather_service,
     spawn_window_icons, set_keep_awake, RadioController, RadioSwitch,
 };
-use crate::services::tray::{dispatch_tray_click, explorer_tray_ready, spawn_tray_service, stop_tray_service};
+use crate::services::tray::{
+    cancel_pending_tray_start, dispatch_tray_click, explorer_tray_ready, is_tray_service_active,
+    mark_cached_icons_stale, refresh_tray_icons, spawn_tray_service, stop_tray_service,
+};
 use crate::services::wallpaper::resolve_palette;
 
 // ============================================================================
@@ -1058,7 +1064,7 @@ impl MonitorHost {
             let (rw_dp, rh_dp, top_anchor) = match self.right_mode {
                 RightPanelMode::Osd(OsdKind::Volume | OsdKind::Microphone | OsdKind::Brightness) => (68.0, 210.0, false),
                 RightPanelMode::Osd(_) => (212.0, 74.0, false),
-                RightPanelMode::Session => (204.0, 372.0, false),
+                RightPanelMode::Session => (216.0, 444.0, false),
                 RightPanelMode::Notifications => (380., self.notification_height, true),
                 RightPanelMode::Toast => (360.0, 116.0, true),
                 RightPanelMode::None => (0.0, 0.0, false),
@@ -1379,6 +1385,9 @@ struct ShellApp {
     radio_ctl: RadioController,
     // Per-monitor hosts
     hosts: Vec<MonitorHost>,
+    control_host: ControlHost,
+    bar_enabled: bool,
+    restart_requested: bool,
     // On-demand standalone frosted Settings window (0 MB idle RAM when closed)
     settings_window: Option<SettingsWindow>,
     settings_hub: SettingsHubState,
@@ -1413,6 +1422,7 @@ impl ShellApp {
         init_appbar_class(hinst);
 
         let config = load_or_create_config();
+        let control_host = ControlHost::create(hinst, &config.hotkeys, true)?;
         // Start immediately with exact video dark obsidian-violet palette (or sakura/pinned seed)
         // so UI thread enters message loop in < 5ms; if dynamic_wallpaper=true, decode off-thread.
         let (palette, wall_luminance) = if !config.appearance.dynamic_wallpaper {
@@ -1513,6 +1523,9 @@ impl ShellApp {
             brightness_ctl,
             radio_ctl,
             hosts: Vec::new(),
+            control_host,
+            bar_enabled: true,
+            restart_requested: false,
             settings_window: None,
             settings_hub: SettingsHubState::default(),
             settings_cache: RenderCache::default(),
@@ -1599,6 +1612,13 @@ impl ShellApp {
     }
 
     fn refresh_fullscreen(&mut self, display_changed: bool) {
+        if !self.bar_enabled {
+            self.pending_monitor_rebuild = false;
+            self.pending_appbar_check = false;
+            self.fullscreen_recheck_at = None;
+            set_fullscreen_active(false);
+            return;
+        }
         let monitors = self.enabled_monitors();
         let fullscreen = self.probe_fullscreen(&monitors, display_changed);
         if display_changed || self.pending_monitor_rebuild {
@@ -1624,7 +1644,7 @@ impl ShellApp {
     }
 
     fn flush_after_fullscreen(&mut self) {
-        if (self.pending_monitor_rebuild || self.pending_appbar_check) && !self.any_fullscreen() {
+        if self.bar_enabled && (self.pending_monitor_rebuild || self.pending_appbar_check) && !self.any_fullscreen() {
             self.refresh_fullscreen(false);
         }
     }
@@ -1633,7 +1653,6 @@ impl ShellApp {
         // SHAppBarMessage must find Explorer's Shell_TrayWnd before our proxy.
         stop_tray_service();
         for h in self.hosts.drain(..) {
-            hotkeys::unregister_all(h.visual_hwnd);
             h.destroy();
         }
         clear_monitor_input_hidden();
@@ -1651,6 +1670,9 @@ impl ShellApp {
         self.pending_monitor_rebuild = false;
         self.pending_appbar_check = false;
         self.appbar_check = None;
+        if !self.bar_enabled {
+            return Ok(());
+        }
         let mons = self.enabled_monitors();
         let detected = detect_fullscreen_monitors(&mons);
         for (idx, (desc, shell)) in mons.into_iter().zip(detected).enumerate() {
@@ -1670,9 +1692,6 @@ impl ShellApp {
             if self.hosts.is_empty() {
                 host.brightness_notifications = BrightnessNotifications::register(host.visual_hwnd);
             }
-            if idx == 0 {
-                hotkeys::register_all(host.visual_hwnd, &self.config.hotkeys);
-            }
             self.hosts.push(host);
         }
         self.refresh_module_flags();
@@ -1681,10 +1700,10 @@ impl ShellApp {
             self.ensure_appbars();
             // Fullscreen defers work-area registration, but tray capture remains
             // useful while the bar is visible and must start independently.
-            if self.any_fullscreen() {
+            if self.any_fullscreen() && !is_tray_service_active() {
                 spawn_tray_service(self.bus.sender());
             }
-        } else {
+        } else if !is_tray_service_active() {
             spawn_tray_service(self.bus.sender());
         }
         set_fullscreen_active(self.any_fullscreen());
@@ -1696,13 +1715,17 @@ impl ShellApp {
     }
 
     fn schedule_appbar_check(&mut self) {
-        if self.register_appbars && !self.pending_appbar_check {
+        if self.bar_enabled && self.register_appbars && !self.pending_appbar_check {
             self.appbar_check.get_or_insert_with(|| Instant::now() + APPBAR_SETTLE);
         }
     }
 
     fn ensure_appbars(&mut self) {
         self.appbar_check = None;
+        if !self.bar_enabled {
+            self.pending_appbar_check = false;
+            return;
+        }
         // A successful registration can be lost while Explorer finishes signing
         // in. Read the current work areas, not the snapshot from host creation.
         let monitors = self.enabled_monitors();
@@ -1718,7 +1741,10 @@ impl ShellApp {
         }).peekable();
         if missing.peek().is_none() {
             self.refresh_module_flags();
-        self.appbar_retry_delay = APPBAR_SETTLE;
+            self.appbar_retry_delay = APPBAR_SETTLE;
+            if !is_tray_service_active() {
+                spawn_tray_service(self.bus.sender());
+            }
             return;
         }
 
@@ -1745,6 +1771,78 @@ impl ShellApp {
         self.appbar_retry_delay = (self.appbar_retry_delay * 2).min(Duration::from_secs(30));
     }
 
+    fn set_bar_enabled(&mut self, enabled: bool) {
+        if self.bar_enabled == enabled {
+            return;
+        }
+        self.bar_enabled = enabled;
+        self.settings_hub.bar_enabled = enabled;
+        self.control_host.set_bar_enabled(enabled);
+        if enabled {
+            self.pending_rebuild_at = None;
+            if self.config.appearance.dynamic_wallpaper {
+                self.palette_generation = self.palette_generation.wrapping_add(1);
+                spawn_wallpaper_palette_resolve(
+                    self.config.appearance.clone(),
+                    self.bus.sender(),
+                    self.palette_generation,
+                );
+            }
+            if let Err(err) = self.rebuild_monitors() {
+                self.retry_device_recovery(err);
+            }
+            self.sync_spectrum();
+        } else {
+            self.pending_rebuild_at = None;
+            self.pending_monitor_rebuild = false;
+            self.pending_appbar_check = false;
+            self.appbar_check = None;
+            self.fullscreen_recheck_at = None;
+            self.input_reveal_retry_at = None;
+            self.input_reveal_failures = 0;
+            self.device_recovery_retry_at = None;
+            self.destroy_hosts();
+            cancel_pending_tray_start();
+            mark_cached_icons_stale();
+            self.sync_spectrum();
+            self.gpu_trim_at = Some(Instant::now() + GPU_TRIM_DELAY);
+        }
+        if let Some(win) = &mut self.settings_window {
+            win.mark_dirty();
+        }
+    }
+
+    fn request_restart(&mut self) {
+        self.restart_requested = true;
+        SHUTDOWN_REQUESTED.store(true, Ordering::SeqCst);
+    }
+
+    fn request_exit(&mut self) {
+        self.restart_requested = false;
+        SHUTDOWN_REQUESTED.store(true, Ordering::SeqCst);
+    }
+
+    fn handle_control_command(&mut self, cmd: ShellControlCommand) {
+        match cmd {
+            ShellControlCommand::ToggleBar => self.set_bar_enabled(!self.bar_enabled),
+            ShellControlCommand::ShowBar => self.set_bar_enabled(true),
+            ShellControlCommand::HideBar => self.set_bar_enabled(false),
+            ShellControlCommand::WakeIfHidden => {
+                if !self.bar_enabled {
+                    self.set_bar_enabled(true);
+                }
+            }
+            ShellControlCommand::Restart => self.request_restart(),
+            ShellControlCommand::Exit => self.request_exit(),
+            ShellControlCommand::RefreshTray => {
+                if self.bar_enabled {
+                    refresh_tray_icons();
+                }
+            }
+            ShellControlCommand::OpenSettings => self.open_settings_window(0),
+        }
+    }
+
     fn recover_graphics_device(&mut self) -> Result<()> {
         self.close_settings_window();
         // Drop all factory-bound D2D stroke styles/geometries tied to the lost GraphicsEngine.
@@ -1753,7 +1851,11 @@ impl ShellApp {
         self.destroy_hosts();
         self.gfx = gfx;
         set_detected_gpu_name(self.gfx.adapter_name());
-        self.create_hosts()
+        if self.bar_enabled {
+            self.create_hosts()
+        } else {
+            Ok(())
+        }
     }
 
     fn retry_device_recovery(&mut self, err: windows::core::Error) {
@@ -2050,12 +2152,17 @@ impl ShellApp {
                 (self.palette, self.wall_luminance) = resolve_palette(after);
             }
         }
+        if old.hotkeys != self.config.hotkeys {
+            self.control_host.update_hotkeys(&self.config.hotkeys);
+        }
         if old.needs_rebuild(&self.config) {
             self.sync_lyrics();
-            if defer_rebuild {
-                self.pending_rebuild_at = Some(Instant::now() + Duration::from_millis(150));
-            } else if let Err(err) = self.rebuild_monitors() {
-                self.retry_device_recovery(err);
+            if self.bar_enabled {
+                if defer_rebuild {
+                    self.pending_rebuild_at = Some(Instant::now() + Duration::from_millis(150));
+                } else if let Err(err) = self.rebuild_monitors() {
+                    self.retry_device_recovery(err);
+                }
             }
             if let Some(win) = &mut self.settings_window {
                 let tint = self.palette.surface.with_alpha(self.config.appearance.surface_opacity);
@@ -2088,12 +2195,6 @@ impl ShellApp {
         }
         if entered_fullscreen && self.hosts.iter().all(MonitorHost::panels_closed) {
             self.gpu_trim_at.get_or_insert_with(|| Instant::now() + GPU_TRIM_DELAY);
-        }
-        if old.hotkeys != self.config.hotkeys
-            && let Some(h) = self.hosts.first()
-        {
-            hotkeys::unregister_all(h.visual_hwnd);
-            hotkeys::register_all(h.visual_hwnd, &self.config.hotkeys);
         }
         if !hide {
             self.flush_after_fullscreen();
@@ -2192,7 +2293,8 @@ impl ShellApp {
             win.mark_dirty();
             return;
         }
-        let Some(mon) = self.hosts.get(mon_idx).or_else(|| self.hosts.first()).map(|h| h.desc.clone()) else {
+        let host_mon = self.hosts.get(mon_idx).or_else(|| self.hosts.first()).map(|h| h.desc.clone());
+        let Some(mon) = pick_settings_monitor(host_mon, || enumerate_monitors()) else {
             return;
         };
         self.close_all_panels(mon_idx);
@@ -2297,6 +2399,22 @@ impl ShellApp {
                     }
                     PanelClickAction::OpenSettings(uri) => {
                         open_windows_settings(uri);
+                    }
+                    PanelClickAction::ToggleBar => {
+                        self.set_bar_enabled(!self.bar_enabled);
+                    }
+                    PanelClickAction::RefreshTray => {
+                        if self.bar_enabled {
+                            refresh_tray_icons();
+                        }
+                    }
+                    PanelClickAction::RestartShell => {
+                        self.request_restart();
+                        return;
+                    }
+                    PanelClickAction::ExitShell => {
+                        self.request_exit();
+                        return;
                     }
                     _ => {}
                 },
@@ -2774,6 +2892,7 @@ impl ShellApp {
                 if !is_fullscreen { self.flush_after_fullscreen(); }
             }
             ShellEvent::HotkeyTriggered(action) => self.trigger_action(&action),
+            ShellEvent::ControlCommand(cmd) => self.handle_control_command(cmd),
             ShellEvent::ClockTick => {
                 for h in &mut self.hosts {
                     h.bar_dirty = true;
@@ -2791,16 +2910,17 @@ impl ShellApp {
     fn trigger_action_on(&mut self, mon_idx: usize, action: &str) {
         let idx = if mon_idx < self.hosts.len() { mon_idx } else { 0 };
         match action {
-            "dashboard" => {
+            "toggle_bar" => self.set_bar_enabled(!self.bar_enabled),
+            "dashboard" if self.bar_enabled => {
                 if self.hosts.get(idx).is_some_and(|h| h.dash_open) { self.close_all_panels(idx); }
                 else { self.open_dashboard(idx); }
             }
-            "session" => {
+            "session" if self.bar_enabled => {
                 if self.hosts.get(idx).is_some_and(|h| h.right_mode == RightPanelMode::Session && h.right_anim.to > 0.5) {
                     self.close_all_panels(idx);
                 } else { self.open_right_panel(idx, RightPanelMode::Session); }
             }
-            "notifications" => {
+            "notifications" if self.bar_enabled => {
                 if self.hosts.get(idx).is_some_and(|h| h.right_mode == RightPanelMode::Notifications && h.right_anim.to > 0.5) {
                     self.close_all_panels(idx);
                 } else {
@@ -2818,9 +2938,11 @@ impl ShellApp {
     fn handle_ui_msg(&mut self, msg: UiMsg) {
         match msg {
             UiMsg::DisplayChanged | UiMsg::FullscreenProbe => {
-                self.refresh_fullscreen(matches!(msg, UiMsg::DisplayChanged));
-                let settle = Instant::now() + FULLSCREEN_SETTLE;
-                self.fullscreen_recheck_at = Some(self.fullscreen_recheck_at.map_or(settle, |cur| cur.min(settle)));
+                if self.bar_enabled {
+                    self.refresh_fullscreen(matches!(msg, UiMsg::DisplayChanged));
+                    let settle = Instant::now() + FULLSCREEN_SETTLE;
+                    self.fullscreen_recheck_at = Some(self.fullscreen_recheck_at.map_or(settle, |cur| cur.min(settle)));
+                }
             }
             UiMsg::WorkAreaChanged => self.schedule_appbar_check(),
             UiMsg::WallpaperChanged if self.config.appearance.dynamic_wallpaper => {
@@ -3173,6 +3295,14 @@ impl ShellApp {
                 let duration = self.media.timeline.as_ref().map_or(0., |t| t.duration);
                 if duration > 0. { self.seek_media((f64::from(time) / duration).clamp(0., 1.) as f32); }
             }
+            PanelClickAction::ToggleBar => self.set_bar_enabled(!self.bar_enabled),
+            PanelClickAction::RefreshTray => {
+                if self.bar_enabled {
+                    refresh_tray_icons();
+                }
+            }
+            PanelClickAction::RestartShell => self.request_restart(),
+            PanelClickAction::ExitShell => self.request_exit(),
             PanelClickAction::SettingsNav(_) | PanelClickAction::CloseSettings
             | PanelClickAction::ResetDefaults | PanelClickAction::OpenExternalUrl(_) => {}
         }
@@ -3181,17 +3311,23 @@ impl ShellApp {
     fn check_timers(&mut self, now: Instant) {
         if self.fullscreen_recheck_at.is_some_and(|deadline| now >= deadline) {
             self.fullscreen_recheck_at = None;
-            self.refresh_fullscreen(false);
-            if self.any_fullscreen() {
-                let fallback = now + FULLSCREEN_FALLBACK_RECHECK;
-                self.fullscreen_recheck_at = Some(self.fullscreen_recheck_at.map_or(fallback, |cur| cur.min(fallback)));
+            if self.bar_enabled {
+                self.refresh_fullscreen(false);
+                if self.any_fullscreen() {
+                    let fallback = now + FULLSCREEN_FALLBACK_RECHECK;
+                    self.fullscreen_recheck_at = Some(self.fullscreen_recheck_at.map_or(fallback, |cur| cur.min(fallback)));
+                }
             }
         }
         if self.input_reveal_retry_at.is_some_and(|dl| now >= dl) {
             self.input_reveal_retry_at = None;
         }
         if self.appbar_check.is_some_and(|deadline| now >= deadline) {
-            self.ensure_appbars();
+            if self.bar_enabled {
+                self.ensure_appbars();
+            } else {
+                self.appbar_check = None;
+            }
         }
         // Give the driver and compositor their temporary buffers back once every panel is closed.
         if self.gpu_trim_at.is_some_and(|deadline| now >= deadline) {
@@ -3218,7 +3354,9 @@ impl ShellApp {
         }
         if self.pending_rebuild_at.is_some_and(|deadline| now >= deadline) {
             self.pending_rebuild_at = None;
-            if let Err(err) = self.rebuild_monitors() {
+            if self.bar_enabled
+                && let Err(err) = self.rebuild_monitors()
+            {
                 self.retry_device_recovery(err);
             }
         }
@@ -3237,7 +3375,7 @@ impl ShellApp {
             open_windows_settings("ms-screenclip:");
         }
         let about_open = self.settings_window.is_some() && self.settings_hub.section == 6;
-        let mut need_gauge_refresh = (self.any_mod_flags.has_sysmon() || about_open)
+        let mut need_gauge_refresh = ((self.bar_enabled && self.any_mod_flags.has_sysmon()) || about_open)
             && now.duration_since(self.last_gauge_sample) >= Duration::from_secs(2);
         let mut need_network = false;
         let close_delay = Duration::from_millis(self.config.interaction.hover_close_delay_ms);
@@ -3764,7 +3902,11 @@ impl ShellApp {
     }
 
     fn next_wait_ms(&self, now: Instant) -> u32 {
-        let mut wait = ms_until_next_clock_tick(self.config.bar.clock_show_seconds);
+        let mut wait = if self.bar_enabled {
+            ms_until_next_clock_tick(self.config.bar.clock_show_seconds)
+        } else {
+            60_000
+        };
         let deadlines = [
             self.appbar_check, self.fullscreen_recheck_at, self.device_recovery_retry_at,
             self.input_reveal_retry_at, self.gpu_trim_at, self.pending_rebuild_at, self.save_at,
@@ -3774,7 +3916,7 @@ impl ShellApp {
         {
             wait = wait.min((deadline.saturating_duration_since(now).as_millis() as u32).max(1));
         }
-        if self.any_mod_flags.has_sysmon()
+        if (self.bar_enabled && self.any_mod_flags.has_sysmon())
             || (self.settings_window.is_some() && self.settings_hub.section == 6)
         {
             wait = wait.min(2000);
@@ -3840,6 +3982,10 @@ impl ShellApp {
             }
             self.handle_ui_msg(queued.msg);
         }
+        // Drain persistent control-host events (hotkeys, CLI IPC, taskbar tray menu) without loss.
+        for ev in self.control_host.drain_events() {
+            self.handle_shell_event(ev);
+        }
         // Drain background service events
         events.clear();
         self.bus.drain(events);
@@ -3849,7 +3995,7 @@ impl ShellApp {
         self.process_settings_window_events();
     }
 
-    fn run_forever(mut self) -> Result<()> {
+    fn run_forever(mut self) -> Result<bool> {
         let mut events = Vec::with_capacity(64);
         let mut last_tick = Instant::now();
         let mut was_animating = false;
@@ -3858,6 +4004,9 @@ impl ShellApp {
 
         while !SHUTDOWN_REQUESTED.load(Ordering::Relaxed) {
             self.drain_all_queues(&mut events);
+            if SHUTDOWN_REQUESTED.load(Ordering::Acquire) {
+                break;
+            }
             let now = Instant::now();
             self.check_timers(now);
 
@@ -3972,7 +4121,8 @@ impl ShellApp {
         self.close_settings_window();
         self.save_settings();
         self.destroy_hosts();
-        Ok(())
+        cancel_pending_tray_start();
+        Ok(self.restart_requested)
     }
 }
 
@@ -4051,6 +4201,16 @@ fn get_dwm_timing() -> Option<DWM_TIMING_INFO> {
 // Entry Point
 // ============================================================================
 
+fn pick_settings_monitor<F>(host_mon: Option<MonitorDesc>, enumerate: F) -> Option<MonitorDesc>
+where
+    F: FnOnce() -> Vec<MonitorDesc>,
+{
+    host_mon.or_else(|| {
+        let mons = enumerate();
+        mons.iter().find(|m| m.primary).cloned().or_else(|| mons.into_iter().next())
+    })
+}
+
 fn main() -> Result<()> {
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--media-worker")) {
         services::media::run_worker();
@@ -4064,6 +4224,16 @@ fn main() -> Result<()> {
         }
         return Ok(());
     }
+    if let Some(result) = handle_cli_control(&cli_args) {
+        match result {
+            Ok(true) => return Ok(()),
+            Ok(false) => {}
+            Err(err) => {
+                let _ = std::io::Write::write_all(&mut std::io::stderr(), format!("Error: {err}\n").as_bytes());
+                std::process::exit(1);
+            }
+        }
+    }
     install_safety_hooks();
     if let Err(err) = run_main() {
         log_fatal_error("main", &err);
@@ -4073,6 +4243,7 @@ fn main() -> Result<()> {
 }
 
 fn run_main() -> Result<()> {
+    SHUTDOWN_REQUESTED.store(false, Ordering::SeqCst);
     let args: Vec<String> = env::args().collect();
     let verify_dir = args
         .iter()
@@ -4092,10 +4263,14 @@ fn run_main() -> Result<()> {
         .and_then(|s| s.parse::<u32>().ok())
         .unwrap_or(500);
     let no_appbar = args.iter().any(|a| a == "--no-appbar");
+    let wait_pid = parse_wait_pid(&args);
 
-    let _guard = match SingleInstanceGuard::acquire()? {
+    let guard = match SingleInstanceGuard::acquire_for_startup(wait_pid)? {
         Some(g) => g,
-        None => return Ok(()),
+        None => {
+            let _ = notify_running_instance_wake();
+            return Ok(());
+        }
     };
 
     unsafe {
@@ -4128,7 +4303,12 @@ fn run_main() -> Result<()> {
     if let Some(dir) = verify_dir {
         app.run_verification_suite(dir, idle_secs, cycles)
     } else {
-        app.run_forever()
+        let restart = app.run_forever()?;
+        drop(guard);
+        if restart && let Err(err) = spawn_restart_self(&args) {
+            log_fatal_error("restart", &err);
+        }
+        Ok(())
     }
 }
 
@@ -4454,5 +4634,33 @@ mod fullscreen_tests {
         let locked = base | WS_EX_TRANSPARENT.0;
         assert_eq!(revealed_input_ex_style(locked, false), base);
         assert_eq!(revealed_input_ex_style(locked, true), locked);
+    }
+
+    #[test]
+    fn settings_monitor_fallback_prefers_host_then_primary_then_first() {
+        let make = |name: &str, primary: bool| MonitorDesc {
+            device_name: name.into(),
+            hmon: 1,
+            primary,
+            dpi: 96,
+            rect: RECT { left: 0, top: 0, right: 1920, bottom: 1080 },
+            work: RECT::default(),
+        };
+        let host = make("host", false);
+        let secondary = make("secondary", false);
+        let primary = make("primary", true);
+
+        let got_host = pick_settings_monitor(Some(host.clone()), || {
+            panic!("enumerate should not be called when a host monitor exists")
+        });
+        assert_eq!(got_host.unwrap().device_name, "host");
+
+        let got_primary = pick_settings_monitor(None, || vec![secondary.clone(), primary.clone()]);
+        assert_eq!(got_primary.unwrap().device_name, "primary");
+
+        let got_first = pick_settings_monitor(None, || vec![secondary.clone(), make("third", false)]);
+        assert_eq!(got_first.unwrap().device_name, "secondary");
+
+        assert!(pick_settings_monitor(None, Vec::new).is_none());
     }
 }

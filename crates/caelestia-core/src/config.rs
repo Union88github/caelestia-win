@@ -283,6 +283,7 @@ pub struct HotkeyConfig {
     pub notifications: String,
     /// Left empty by default when launcher.mode = "external" so it never conflicts with Flow Launcher.
     pub launcher: String,
+    pub toggle_bar: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -479,6 +480,7 @@ impl Default for HotkeyConfig {
             session: "Alt+Shift+P".into(),
             notifications: "Alt+Shift+N".into(),
             launcher: String::new(),
+            toggle_bar: "Alt+Shift+B".into(),
         }
     }
 }
@@ -663,6 +665,14 @@ mod tests {
 
         let custom_media = ShellConfig::parse_str("[media]\npreferred_players = [\"spotify\", \"vlc\"]\n").unwrap();
         assert_eq!(custom_media.media.preferred_players, vec!["spotify", "vlc"]);
+        assert_eq!(parsed.hotkeys.toggle_bar, "Alt+Shift+B");
+
+        let default_hotkey = ShellConfig::parse_str("[hotkeys]\ndashboard = \"Alt+D\"\n").unwrap();
+        assert_eq!(default_hotkey.hotkeys.toggle_bar, "Alt+Shift+B");
+
+        let custom_hotkey =
+            ShellConfig::parse_str("[hotkeys]\ntoggle_bar = \"Ctrl+Alt+B\"\n").unwrap();
+        assert_eq!(custom_hotkey.hotkeys.toggle_bar, "Ctrl+Alt+B");
 
         let (w1, _, c1, m1) = parsed.resolved_monitor("\\\\.\\DISPLAY1", false);
         assert_eq!(w1, 60.0);

@@ -93,6 +93,9 @@ To disable automatic startup, turn off the switch in Settings or run `.\caelesti
 | Media / Performance / Weather tabs | Click the `media`, `sysmon`, or `weather` module on the bar (right-click `media` to play/pause) |
 | Notification center | **Alt + Shift + N**, right-click the clock, or click/hover the `notifications` bell |
 | Session menu | **Alt + Shift + P** or click the power icon |
+| Toggle bar on/off | **Alt + Shift + B**, Windows taskbar tray icon click/menu, Session menu, Settings Hub → Behavior, or CLI (`--toggle`, `--hide`/`--off`, `--show`/`--on`) |
+| Restart / Exit bar | Session menu, Settings Hub → Behavior, Windows taskbar tray icon menu, or CLI (`--restart`, `--exit`/`--quit`) |
+| Refresh tray icons | Windows taskbar tray icon menu, Settings Hub → Behavior, or CLI (`--refresh-tray`) |
 | Switch MotionWM workspaces | Click a workspace or scroll over the workspace list |
 | Change volume | Scroll on the upper half (vertical bar) or left half (horizontal bar), outside workspaces |
 | Mute or unmute | Right-click the speaker icon |
@@ -107,7 +110,9 @@ To disable automatic startup, turn off the switch in Settings or run `.\caelesti
 
 The brightness popup also appears when you use the brightness keys or the Windows slider on displays that report changes to Windows.
 
-The session menu includes keep awake, lock, sleep, sign-out, restart and shutdown. Save your work before selecting a power action. Keep awake ends when Caelestia closes.
+The session menu includes keep awake, lock, sleep, sign-out, restart and shutdown, plus quick actions to hide, restart or exit the bar. Save your work before selecting a power action. Keep awake ends when Caelestia closes.
+
+When the bar is turned off, Caelestia releases its reserved screen space and hands system tray ownership back to Windows Explorer while keeping the tray icon, **Alt + Shift + B** and CLI controls active. Launching `caelestia-shell.exe` again turns the bar back on.
 
 Choosing an output device moves calls too, unless you picked a separate device for calls in Windows. Seeking works with players that support it.
 

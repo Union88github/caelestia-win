@@ -1,4 +1,5 @@
 pub mod appbar;
+pub mod control;
 pub mod fullscreen;
 pub mod hotkeys;
 pub mod instance;

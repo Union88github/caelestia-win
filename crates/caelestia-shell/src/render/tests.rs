@@ -222,6 +222,13 @@ fn render_shell() -> Result<()> {
         assert!(tray_bar_changed(&tray, &changed[..4], false));
         changed.swap(0, 4);
         assert!(tray_bar_changed(&tray, &changed, false));
+        let mut same_bmp_diff_uid = tray.clone();
+        same_bmp_diff_uid[0].uid = 999;
+        assert!(tray_bar_changed(&tray, &same_bmp_diff_uid, false));
+        assert!(tray_bar_changed(&tray, &same_bmp_diff_uid, true));
+        let mut same_bmp_diff_hwnd = tray.clone();
+        same_bmp_diff_hwnd[1].hwnd = 42;
+        assert!(tray_bar_changed(&tray, &same_bmp_diff_hwnd, false));
 
         const BRIGHTNESS_OSD: i32 = 100;
         for (view, (w, h)) in [
@@ -250,7 +257,7 @@ fn render_shell() -> Result<()> {
             (13, (308, 176)),
             (14, (308, 132)),
             (15, (324, 206)),
-            (16, (204, 372)),
+            (16, (216, 444)),
             (17, (68, 210)),
             (BRIGHTNESS_OSD, (68, 210)),
             (18, (380, 350)),
@@ -494,9 +501,72 @@ fn render_shell() -> Result<()> {
                         Hover { index: Some(1), strength: 1. },
                         &mut hits,
                     )?;
-                    assert_eq!(hits.len(), 6);
+                    assert_eq!(hits.len(), 9);
                     assert!(matches!(hits[0].action, PanelClickAction::KeepAwake));
-                    assert!(hits.windows(2).all(|pair| pair[0].rect.bottom() <= pair[1].rect.y));
+                    for expected in [
+                        PanelClickAction::ToggleBar,
+                        PanelClickAction::RestartShell,
+                        PanelClickAction::ExitShell,
+                        PanelClickAction::SessionAction("lock"),
+                        PanelClickAction::SessionAction("sleep"),
+                        PanelClickAction::SessionAction("logout"),
+                        PanelClickAction::SessionAction("reboot"),
+                        PanelClickAction::SessionAction("shutdown"),
+                    ] {
+                        assert!(
+                            hits.iter().any(|h| h.action == expected),
+                            "view {view} ({width}x{height}) missing {expected:?}"
+                        );
+                    }
+                    for (i, a) in hits.iter().enumerate() {
+                        assert!(
+                            a.rect.x >= 0.0 && a.rect.y >= 0.0 && a.rect.right() <= width + 0.5 && a.rect.bottom() <= height + 0.5,
+                            "view {view} hit out of bounds: {:?}",
+                            a.rect
+                        );
+                        for b in &hits[i + 1..] {
+                            let overlap = a.rect.x < b.rect.right()
+                                && b.rect.x < a.rect.right()
+                                && a.rect.y < b.rect.bottom()
+                                && b.rect.y < a.rect.bottom();
+                            assert!(
+                                !overlap,
+                                "view {view} ({width}x{height}) overlapping hits: {:?} vs {:?}",
+                                a, b
+                            );
+                        }
+                    }
+                    // Also verify short-screen (768p @ 200% scale => 284 dp) layout keeps all 9 hits in bounds.
+                    if view == 48 {
+                        let mut tight_hits = Vec::new();
+                        draw_session_panel(
+                            &dc,
+                            off,
+                            &fonts,
+                            &snap,
+                            204.,
+                            284.,
+                            1.,
+                            f32::from(u8::from(snap.keep_awake)),
+                            Hover::default(),
+                            &mut tight_hits,
+                        )?;
+                        assert_eq!(tight_hits.len(), 9);
+                        for (i, a) in tight_hits.iter().enumerate() {
+                            assert!(
+                                a.rect.x >= 0.0 && a.rect.y >= 0.0 && a.rect.right() <= 204.5 && a.rect.bottom() <= 284.5,
+                                "tight session hit out of bounds: {:?}",
+                                a.rect
+                            );
+                            for b in &tight_hits[i + 1..] {
+                                let overlap = a.rect.x < b.rect.right()
+                                    && b.rect.x < a.rect.right()
+                                    && a.rect.y < b.rect.bottom()
+                                    && b.rect.y < a.rect.bottom();
+                                assert!(!overlap, "tight session overlapping hits: {:?} vs {:?}", a, b);
+                            }
+                        }
+                    }
                 }
                 17 | 22 | BRIGHTNESS_OSD => draw_osd_panel(
                     &dc,

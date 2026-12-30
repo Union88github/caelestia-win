@@ -10,6 +10,7 @@ pub const HK_DASHBOARD: i32 = 1;
 pub const HK_SESSION: i32 = 2;
 pub const HK_NOTIFICATIONS: i32 = 3;
 pub const HK_LAUNCHER: i32 = 4;
+pub const HK_TOGGLE_BAR: i32 = 5;
 
 pub fn parse_hotkey(spec: &str) -> Option<(HOT_KEY_MODIFIERS, u32)> {
     let s = spec.trim();
@@ -55,6 +56,7 @@ pub fn register_all(hwnd: HWND, cfg: &HotkeyConfig) {
         (HK_SESSION, &cfg.session),
         (HK_NOTIFICATIONS, &cfg.notifications),
         (HK_LAUNCHER, &cfg.launcher),
+        (HK_TOGGLE_BAR, &cfg.toggle_bar),
     ];
     for (id, spec) in pairs {
         if let Some((mods, vk)) = parse_hotkey(spec) {
@@ -66,7 +68,7 @@ pub fn register_all(hwnd: HWND, cfg: &HotkeyConfig) {
 }
 
 pub fn unregister_all(hwnd: HWND) {
-    for id in [HK_DASHBOARD, HK_SESSION, HK_NOTIFICATIONS, HK_LAUNCHER] {
+    for id in [HK_DASHBOARD, HK_SESSION, HK_NOTIFICATIONS, HK_LAUNCHER, HK_TOGGLE_BAR] {
         unsafe {
             let _ = UnregisterHotKey(Some(hwnd), id);
         }
@@ -79,6 +81,20 @@ pub fn hotkey_action_name(id: i32) -> Option<&'static str> {
         HK_SESSION => Some("session"),
         HK_NOTIFICATIONS => Some("notifications"),
         HK_LAUNCHER => Some("launcher"),
+        HK_TOGGLE_BAR => Some("toggle_bar"),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn toggle_bar_hotkey_parses_and_maps_action_name() {
+        let (mods, vk) = parse_hotkey("Alt+Shift+B").expect("Alt+Shift+B should parse");
+        assert_eq!(mods, MOD_NOREPEAT | MOD_ALT | MOD_SHIFT);
+        assert_eq!(vk, b'B' as u32);
+        assert_eq!(hotkey_action_name(HK_TOGGLE_BAR), Some("toggle_bar"));
     }
 }
