@@ -107,8 +107,8 @@ use crate::services::system::{
     spawn_window_icons, set_keep_awake, RadioController, RadioSwitch,
 };
 use crate::services::tray::{
-    dispatch_tray_click, explorer_tray_ready, is_tray_service_active, refresh_tray_icons,
-    spawn_tray_service, stop_tray_service,
+    cancel_pending_tray_start, dispatch_tray_click, explorer_tray_ready, is_tray_service_active,
+    mark_cached_icons_stale, refresh_tray_icons, spawn_tray_service, stop_tray_service,
 };
 use crate::services::wallpaper::resolve_palette;
 
@@ -1422,7 +1422,7 @@ impl ShellApp {
         init_appbar_class(hinst);
 
         let config = load_or_create_config();
-        let control_host = ControlHost::create(hinst, sender.clone(), &config.hotkeys, true)?;
+        let control_host = ControlHost::create(hinst, &config.hotkeys, true)?;
         // Start immediately with exact video dark obsidian-violet palette (or sakura/pinned seed)
         // so UI thread enters message loop in < 5ms; if dynamic_wallpaper=true, decode off-thread.
         let (palette, wall_luminance) = if !config.appearance.dynamic_wallpaper {
@@ -1780,6 +1780,14 @@ impl ShellApp {
         self.control_host.set_bar_enabled(enabled);
         if enabled {
             self.pending_rebuild_at = None;
+            if self.config.appearance.dynamic_wallpaper {
+                self.palette_generation = self.palette_generation.wrapping_add(1);
+                spawn_wallpaper_palette_resolve(
+                    self.config.appearance.clone(),
+                    self.bus.sender(),
+                    self.palette_generation,
+                );
+            }
             if let Err(err) = self.rebuild_monitors() {
                 self.retry_device_recovery(err);
             }
@@ -1793,7 +1801,9 @@ impl ShellApp {
             self.input_reveal_retry_at = None;
             self.input_reveal_failures = 0;
             self.device_recovery_retry_at = None;
+            mark_cached_icons_stale();
             self.destroy_hosts();
+            cancel_pending_tray_start();
             self.sync_spectrum();
             self.gpu_trim_at = Some(Instant::now() + GPU_TRIM_DELAY);
         }
@@ -3972,6 +3982,10 @@ impl ShellApp {
             }
             self.handle_ui_msg(queued.msg);
         }
+        // Drain persistent control-host events (hotkeys, CLI IPC, taskbar tray menu) without loss.
+        for ev in self.control_host.drain_events() {
+            self.handle_shell_event(ev);
+        }
         // Drain background service events
         events.clear();
         self.bus.drain(events);
@@ -4107,6 +4121,7 @@ impl ShellApp {
         self.close_settings_window();
         self.save_settings();
         self.destroy_hosts();
+        cancel_pending_tray_start();
         Ok(self.restart_requested)
     }
 }

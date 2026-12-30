@@ -61,6 +61,7 @@ const WM_REFRESH_TRAY: u32 = WM_USER + 1;
 const TIMER_WATCHDOG: usize = 1;
 const WATCHDOG_INTERVAL_MS: u32 = 1500;
 const ZORDER_RECOVERY_COOLDOWN: Duration = Duration::from_secs(5);
+const RECONCILE_SETTLE: Duration = Duration::from_secs(3);
 
 const NIF_MESSAGE: u32 = 0x01;
 const NIF_ICON: u32 = 0x02;
@@ -104,6 +105,7 @@ enum TrayKey {
 #[derive(Clone, Debug)]
 struct TrayEntry {
     guid: Option<u128>,
+    stale: bool,
     info: TrayIconInfo,
 }
 
@@ -160,6 +162,7 @@ static PROXY_HWND: AtomicIsize = AtomicIsize::new(0);
 static SELF_BROADCAST_DEPTH: AtomicU32 = AtomicU32::new(0);
 static TRAY_COPYDATA_COUNT: AtomicU32 = AtomicU32::new(0);
 static ZORDER_LIMITER: Mutex<BroadcastLimiter> = Mutex::new(BroadcastLimiter::new());
+static STALE_RECONCILE_DEADLINE: Mutex<Option<Instant>> = Mutex::new(None);
 // A full event queue must not make a dropped update look like a duplicate
 // on the next tray message.
 static TRAY_RETRY: AtomicBool = AtomicBool::new(false);
@@ -305,6 +308,7 @@ where
                 changed = true;
                 TrayEntry {
                     guid,
+                    stale: false,
                     info: TrayIconInfo {
                         hwnd,
                         uid,
@@ -317,9 +321,11 @@ where
                     },
                 }
             });
+            entry.stale = false;
             if let Some(g) = guid {
                 entry.guid = Some(g);
             }
+            let replaces_owner = message == NIM_ADD && hwnd != 0 && entry.info.hwnd != hwnd;
             if hwnd != 0 {
                 if entry.info.hwnd != hwnd {
                     entry.info.hwnd = hwnd;
@@ -329,6 +335,13 @@ where
                     entry.info.uid = uid;
                     changed = true;
                 }
+            }
+            if replaces_owner {
+                entry.info.pid = pid;
+                entry.info.callback_msg = 0;
+                entry.info.hidden = false;
+                entry.info.version = 0;
+                changed = true;
             }
             if entry.info.pid == 0 && pid != 0 {
                 entry.info.pid = pid;
@@ -701,6 +714,47 @@ fn duplicate_pixels_keep_the_shared_snapshot() {
     assert_eq!(snapshot.icon_bgra.unwrap().2[0], 0);
 }
 
+fn prune_stale_entries_if_due(
+    map: &mut HashMap<TrayKey, TrayEntry>,
+    deadline: &mut Option<Instant>,
+    now: Instant,
+) -> bool {
+    let Some(due) = *deadline else {
+        return false;
+    };
+    if now < due {
+        return false;
+    }
+    *deadline = None;
+    let before = map.len();
+    map.retain(|_, entry| !entry.stale);
+    map.len() != before
+}
+
+/// Marks all cached tray icons stale when the bar is explicitly hidden so icons
+/// removed by apps while hidden are pruned after the `TaskbarCreated` replay settles
+/// upon showing the bar again.
+pub fn mark_cached_icons_stale() {
+    if let Ok(mut g) = map().lock() {
+        for entry in g.values_mut() {
+            entry.stale = true;
+        }
+    }
+    if let Ok(mut dl) = STALE_RECONCILE_DEADLINE.lock() {
+        *dl = None;
+    }
+}
+
+fn arm_stale_reconcile_if_needed(now: Instant) {
+    let any_stale = map()
+        .lock()
+        .map(|g| g.values().any(|e| e.stale))
+        .unwrap_or(false);
+    if any_stale && let Ok(mut dl) = STALE_RECONCILE_DEADLINE.lock() {
+        *dl = Some(now + RECONCILE_SETTLE);
+    }
+}
+
 fn publish_snapshot(changed: bool) {
     if let (Ok(mut g), Some(tx)) = (map().lock(), TRAY_SENDER.get()) {
         // Prune dead HWNDs (e.g. crashed apps or old explorer.exe instances)
@@ -709,7 +763,11 @@ fn publish_snapshot(changed: bool) {
             entry.info.hwnd != 0
                 && unsafe { IsWindow(Some(HWND(entry.info.hwnd as *mut _))) }.as_bool()
         });
-        if !changed && g.len() == previous_len && !TRAY_RETRY.load(Ordering::Relaxed) {
+        let stale_pruned = STALE_RECONCILE_DEADLINE
+            .lock()
+            .map(|mut dl| prune_stale_entries_if_due(&mut g, &mut dl, Instant::now()))
+            .unwrap_or(false);
+        if !changed && !stale_pruned && g.len() == previous_len && !TRAY_RETRY.load(Ordering::Relaxed) {
             return;
         }
         let mut list: Vec<TrayIconInfo> = g
@@ -1108,7 +1166,9 @@ pub fn spawn_tray_service(sender: EventSender) {
             publish_snapshot(true);
 
             // Broadcast TaskbarCreated once to capture all existing tray apps
-            mark_zorder_broadcast(Instant::now());
+            let now = Instant::now();
+            arm_stale_reconcile_if_needed(now);
+            mark_zorder_broadcast(now);
             broadcast_taskbar_created(wm_tc, Duration::from_millis(600));
 
             // Blocking Win32 message loop — 0% CPU when idle!
@@ -1131,6 +1191,14 @@ pub fn spawn_tray_service(sender: EventSender) {
 
 pub fn is_tray_service_active() -> bool {
     matches!(PROXY_STATE.load(Ordering::Acquire), STARTING | ACTIVE)
+}
+
+/// Drops any queued tray-proxy restart sender (used when hiding/exiting the bar so a
+/// previously cancelled startup worker cannot spawn a replacement while the bar is off).
+pub fn cancel_pending_tray_start() {
+    if let Ok(mut pending) = PENDING_TRAY_SENDER.lock() {
+        pending.take();
+    }
 }
 
 pub fn refresh_tray_icons() {
@@ -1461,5 +1529,90 @@ mod tests {
                 ("beta", 1, 20),
             ]
         );
+    }
+
+    #[test]
+    fn guid_replacement_with_new_hwnd_resets_hidden_and_version_before_packet_flags() {
+        let mut g = HashMap::new();
+        let guid = GUID::from_u128(0xCAFE_BABE_0001_0002_0003_0004_0005_0006);
+
+        let mut old_add: NotifyIconData32W = unsafe { zeroed() };
+        old_add.hWnd = 0x1000;
+        old_add.uID = 1;
+        old_add.uFlags = NIF_GUID | NIF_MESSAGE | NIF_STATE | NIF_TIP;
+        old_add.uCallbackMessage = 0x8001;
+        old_add.dwState = 1;
+        old_add.dwStateMask = 1;
+        old_add.guidItem = guid;
+        set_tip(&mut old_add, "Old");
+        assert!(apply_tray_packet(&mut g, NIM_ADD, &nid_bytes(&old_add, size_of::<NotifyIconData32W>()), 100, |_| None));
+        old_add.uTimeoutOrVersion = 4;
+        assert!(apply_tray_packet(&mut g, NIM_SETVERSION, &nid_bytes(&old_add, size_of::<NotifyIconData32W>()), 100, |_| None));
+        let e = g.get(&TrayKey::Guid(guid.to_u128())).unwrap();
+        assert!(e.info.hidden);
+        assert_eq!(e.info.version, 4);
+
+        // Same-HWND re-add preserves existing hidden & version state.
+        let mut same_owner: NotifyIconData32W = unsafe { zeroed() };
+        same_owner.hWnd = 0x1000;
+        same_owner.uID = 1;
+        same_owner.uFlags = NIF_GUID | NIF_TIP;
+        same_owner.guidItem = guid;
+        set_tip(&mut same_owner, "SameOwner");
+        assert!(apply_tray_packet(&mut g, NIM_ADD, &nid_bytes(&same_owner, size_of::<NotifyIconData32W>()), 100, |_| None));
+        let e = g.get(&TrayKey::Guid(guid.to_u128())).unwrap();
+        assert!(e.info.hidden);
+        assert_eq!(e.info.version, 4);
+
+        // Replacement NIM_ADD from a new nonzero HWND resets hidden, version, callback_msg, and pid.
+        let mut repl: NotifyIconData32W = unsafe { zeroed() };
+        repl.hWnd = 0x2000;
+        repl.uID = 2;
+        repl.uFlags = NIF_GUID | NIF_MESSAGE | NIF_TIP;
+        repl.uCallbackMessage = 0x8002;
+        repl.guidItem = guid;
+        set_tip(&mut repl, "Replacement");
+        assert!(apply_tray_packet(&mut g, NIM_ADD, &nid_bytes(&repl, size_of::<NotifyIconData32W>()), 200, |_| None));
+        let e = g.get(&TrayKey::Guid(guid.to_u128())).unwrap();
+        assert_eq!(e.info.hwnd, 0x2000);
+        assert_eq!(e.info.pid, 200);
+        assert_eq!(e.info.callback_msg, 0x8002);
+        assert!(!e.info.hidden);
+        assert_eq!(e.info.version, 0);
+    }
+
+    #[test]
+    fn stale_entries_reconcile_after_settle_while_readded_icons_survive() {
+        let mut g = HashMap::new();
+        let mut a: NotifyIconData32W = unsafe { zeroed() };
+        a.hWnd = 0x3001;
+        a.uID = 1;
+        a.uFlags = NIF_TIP;
+        set_tip(&mut a, "Kept");
+        assert!(apply_tray_packet(&mut g, NIM_ADD, &nid_bytes(&a, size_of::<NotifyIconData32W>()), 1, |_| None));
+
+        let mut b = a;
+        b.hWnd = 0x3002;
+        set_tip(&mut b, "RemovedWhileHidden");
+        assert!(apply_tray_packet(&mut g, NIM_ADD, &nid_bytes(&b, size_of::<NotifyIconData32W>()), 2, |_| None));
+
+        // Simulate hide marking entries stale.
+        for e in g.values_mut() {
+            e.stale = true;
+        }
+        // App A re-adds after TaskbarCreated replay; App B does not.
+        apply_tray_packet(&mut g, NIM_ADD, &nid_bytes(&a, size_of::<NotifyIconData32W>()), 1, |_| None);
+        assert!(!g.get(&TrayKey::HwndUid(0x3001, 1)).unwrap().stale);
+        assert!(g.get(&TrayKey::HwndUid(0x3002, 1)).unwrap().stale);
+
+        let t0 = Instant::now();
+        let mut deadline = Some(t0 + RECONCILE_SETTLE);
+        assert!(!prune_stale_entries_if_due(&mut g, &mut deadline, t0 + Duration::from_secs(2)));
+        assert_eq!(g.len(), 2);
+
+        assert!(prune_stale_entries_if_due(&mut g, &mut deadline, t0 + RECONCILE_SETTLE));
+        assert!(deadline.is_none());
+        assert_eq!(g.len(), 1);
+        assert!(g.contains_key(&TrayKey::HwndUid(0x3001, 1)));
     }
 }

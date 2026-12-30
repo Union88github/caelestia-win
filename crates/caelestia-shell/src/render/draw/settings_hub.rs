@@ -1923,10 +1923,16 @@ fn draw_page_behavior(
     let bar_card = r(x, y, w, 166.0);
     ctx.card(bar_card, 18.0)?;
     let by = ctx.card_header(x + 18.0, y + 16.0, w - 36.0, "dock_to_left", "Caelestia Bar", Some("Turn the bar on or off, refresh tray icons, restart, or exit the shell"))?;
+    let toggle_hk = cfg.hotkeys.toggle_bar.trim();
+    let toggle_sub = if toggle_hk.is_empty() {
+        "Turn the bar on or off without quitting (Windows tray icon or CLI)".to_string()
+    } else {
+        format!("Turn the bar on or off without quitting ({toggle_hk} or Windows tray icon)")
+    };
     ctx.toggle_row(
         r(x + 18.0, by, w - 36.0, 44.0),
         "Desktop bar",
-        Some("Turn the bar on or off without quitting (Alt+Shift+B or Windows tray icon)"),
+        Some(toggle_sub.as_str()),
         bar_enabled,
         PanelClickAction::ToggleBar,
         hits,

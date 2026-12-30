@@ -536,6 +536,37 @@ fn render_shell() -> Result<()> {
                             );
                         }
                     }
+                    // Also verify short-screen (768p @ 200% scale => 284 dp) layout keeps all 9 hits in bounds.
+                    if view == 48 {
+                        let mut tight_hits = Vec::new();
+                        draw_session_panel(
+                            &dc,
+                            off,
+                            &fonts,
+                            &snap,
+                            204.,
+                            284.,
+                            1.,
+                            f32::from(u8::from(snap.keep_awake)),
+                            Hover::default(),
+                            &mut tight_hits,
+                        )?;
+                        assert_eq!(tight_hits.len(), 9);
+                        for (i, a) in tight_hits.iter().enumerate() {
+                            assert!(
+                                a.rect.x >= 0.0 && a.rect.y >= 0.0 && a.rect.right() <= 204.5 && a.rect.bottom() <= 284.5,
+                                "tight session hit out of bounds: {:?}",
+                                a.rect
+                            );
+                            for b in &tight_hits[i + 1..] {
+                                let overlap = a.rect.x < b.rect.right()
+                                    && b.rect.x < a.rect.right()
+                                    && a.rect.y < b.rect.bottom()
+                                    && b.rect.y < a.rect.bottom();
+                                assert!(!overlap, "tight session overlapping hits: {:?} vs {:?}", a, b);
+                            }
+                        }
+                    }
                 }
                 17 | 22 | BRIGHTNESS_OSD => draw_osd_panel(
                     &dc,

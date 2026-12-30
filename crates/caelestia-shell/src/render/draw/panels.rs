@@ -518,19 +518,28 @@ pub fn draw_session_panel(
     let ui = Panel::new(dc, fonts, p, r(0., 0., w, h), scale);
     let (w, h) = (ui.width(), ui.height());
     let compact = h < 410.;
+    let tight = h < 340.;
 
-    ui.title(r(24., 15., w - 48., 26.), "Session")?;
-    let awake = r(12., 46., w - 24., 42.);
+    let (title_y, title_h, awake_y, awake_h, sw_y, div1_y, bar_lbl_y, bar_y, bar_h, div2_gap, lbl_gap, list_gap, bottom_pad) = if tight {
+        (8., 20., 32., 32., 37., 69., 73., 86., 34., 5., 4., 13., 6.)
+    } else if compact {
+        (15., 26., 46., 42., 56., 96., 102., 118., 44., 9., 5., 16., 10.)
+    } else {
+        (15., 26., 46., 42., 56., 96., 102., 118., 52., 9., 5., 16., 10.)
+    };
+
+    ui.title(r(24., title_y, w - 48., title_h), "Session")?;
+    let awake = r(12., awake_y, w - 24., awake_h);
     let hot = hover.at(hits.len());
-    ui.fill(awake, 14., p.surface_container)?;
-    ui.fill(awake, 14., p.primary.with_alpha(0.14 * hot))?;
-    ui.icon(r(24., awake.y, 26., awake.h), "coffee", 20., p.primary)?;
-    ui.text(r(58., awake.y, w - 122., awake.h), "Keep awake", 13., p.on_surface, DWRITE_TEXT_ALIGNMENT_LEADING, true)?;
-    ui.switch(r(w - 62., 56., 40., 22.), switch, hot)?;
+    ui.fill(awake, if tight { 11. } else { 14. }, p.surface_container)?;
+    ui.fill(awake, if tight { 11. } else { 14. }, p.primary.with_alpha(0.14 * hot))?;
+    ui.icon(r(24., awake.y, 26., awake.h), "coffee", if tight { 17. } else { 20. }, p.primary)?;
+    ui.text(r(58., awake.y, w - 122., awake.h), "Keep awake", if tight { 12. } else { 13. }, p.on_surface, DWRITE_TEXT_ALIGNMENT_LEADING, true)?;
+    ui.switch(r(w - 62., sw_y, 40., 22.), switch, hot)?;
     hits.push(PanelHitRegion { rect: ui.px(awake), action: PanelClickAction::KeepAwake });
 
-    ui.line(24., 96., w - 48.)?;
-    ui.text(r(16., 102., w - 32., 14.), "CAELESTIA BAR", 9.5, p.on_surface_variant.with_alpha(0.78), DWRITE_TEXT_ALIGNMENT_LEADING, true)?;
+    ui.line(24., div1_y, w - 48.)?;
+    ui.text(r(16., bar_lbl_y, w - 32., if tight { 12. } else { 14. }), "CAELESTIA BAR", if tight { 8.5 } else { 9.5 }, p.on_surface_variant.with_alpha(0.78), DWRITE_TEXT_ALIGNMENT_LEADING, true)?;
 
     let bar_actions = [
         ("visibility_off", "Hide bar", PanelClickAction::ToggleBar, false),
@@ -538,17 +547,17 @@ pub fn draw_session_panel(
         ("close", "Exit", PanelClickAction::ExitShell, true),
     ];
     let gap = 6.;
-    let bar_y = 118.;
-    let bar_h = if compact { 44. } else { 52. };
     let tile_w = (w - 24. - gap * 2.) / 3.;
     for (i, (icon, label, action, is_exit)) in bar_actions.into_iter().enumerate() {
         let tx = 12. + i as f32 * (tile_w + gap);
         let tile = r(tx, bar_y, tile_w, bar_h);
         let accent = if is_exit { p.error } else { p.primary };
         let base_bg = if is_exit { p.error.with_alpha(0.08) } else { p.surface_container };
-        ui.fill(tile, 12., base_bg)?;
-        ui.fill(tile, 12., accent.with_alpha(0.16 * hover.at(hits.len())))?;
-        let (icon_y, icon_h, icon_sz, lbl_y, lbl_h, lbl_sz) = if compact {
+        ui.fill(tile, if tight { 10. } else { 12. }, base_bg)?;
+        ui.fill(tile, if tight { 10. } else { 12. }, accent.with_alpha(0.16 * hover.at(hits.len())))?;
+        let (icon_y, icon_h, icon_sz, lbl_y, lbl_h, lbl_sz) = if tight {
+            (bar_y + 2., 15., 14., bar_y + 18., 14., 9.0)
+        } else if compact {
             (bar_y + 4., 18., 17., bar_y + 23., 17., 10.0)
         } else {
             (bar_y + 7., 20., 18., bar_y + 28., 18., 10.5)
@@ -558,10 +567,10 @@ pub fn draw_session_panel(
         hits.push(PanelHitRegion { rect: ui.px(tile), action });
     }
 
-    let pc_div_y = bar_y + bar_h + 9.;
+    let pc_div_y = bar_y + bar_h + div2_gap;
     ui.line(24., pc_div_y, w - 48.)?;
-    let pc_label_y = pc_div_y + 5.;
-    ui.text(r(16., pc_label_y, w - 32., 14.), "WINDOWS", 9.5, p.on_surface_variant.with_alpha(0.78), DWRITE_TEXT_ALIGNMENT_LEADING, true)?;
+    let pc_label_y = pc_div_y + lbl_gap;
+    ui.text(r(16., pc_label_y, w - 32., if tight { 12. } else { 14. }), "WINDOWS", if tight { 8.5 } else { 9.5 }, p.on_surface_variant.with_alpha(0.78), DWRITE_TEXT_ALIGNMENT_LEADING, true)?;
 
     let items = [
         ("lock", "Lock", "lock"),
@@ -570,19 +579,26 @@ pub fn draw_session_panel(
         ("restart_alt", "Restart PC", "reboot"),
         ("power_settings_new", "Shut down", "shutdown"),
     ];
-    let list_top = pc_label_y + 16.;
-    let sep_gap = if compact { 10. } else { 14. };
-    let row = ((h - list_top - 10. - sep_gap) / 5.).max(28.);
+    let list_top = pc_label_y + list_gap;
+    let sep_gap = if tight { 6. } else if compact { 10. } else { 14. };
+    let row = ((h - list_top - bottom_pad - sep_gap) / 5.).max(16.);
+    let (row_rad, row_icon_sz, row_font_sz) = if tight {
+        (9., 16., 11.5)
+    } else if compact {
+        (14., 19., 13.)
+    } else {
+        (14., 21., 14.)
+    };
     for (i, (icon, label, action)) in items.into_iter().enumerate() {
         let y = list_top + i as f32 * row + if i >= 3 { sep_gap } else { 0. };
         if i == 3 {
             ui.line(24., y - sep_gap * 0.5, w - 48.)?;
         }
-        let rect = r(12., y, w - 24., row - 2.);
+        let rect = r(12., y, w - 24., (row - 2.).max(12.));
         let color = if i == 4 { p.error } else { p.primary };
-        ui.fill(rect, 14., color.with_alpha(0.14 * hover.at(hits.len())))?;
-        ui.icon(r(24., y, 26., rect.h), icon, if compact { 19. } else { 21. }, color)?;
-        ui.text(r(64., y, w - 80., rect.h), label, if compact { 13. } else { 14. }, if i == 4 { color } else { p.on_surface }, DWRITE_TEXT_ALIGNMENT_LEADING, true)?;
+        ui.fill(rect, row_rad, color.with_alpha(0.14 * hover.at(hits.len())))?;
+        ui.icon(r(24., y, 26., rect.h), icon, row_icon_sz, color)?;
+        ui.text(r(64., y, w - 80., rect.h), label, row_font_sz, if i == 4 { color } else { p.on_surface }, DWRITE_TEXT_ALIGNMENT_LEADING, true)?;
         hits.push(PanelHitRegion { rect: ui.px(rect), action: PanelClickAction::SessionAction(action) });
     }
     Ok(())

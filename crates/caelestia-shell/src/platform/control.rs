@@ -2,10 +2,11 @@
 //! hotkeys, cross-process CLI control commands, Explorer `TaskbarCreated` recovery,
 //! and Caelestia Win's own system tray icon and context menu.
 
+use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 use windows::core::{w, Result, PCWSTR};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
@@ -30,7 +31,6 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use caelestia_core::config::HotkeyConfig;
 use caelestia_core::state::{ShellControlCommand, ShellEvent};
 
-use crate::event_bus::EventSender;
 use crate::platform::hotkeys;
 
 const CONTROL_CLASS_NAME: PCWSTR = w!("CaelestiaShellControlWnd");
@@ -140,7 +140,7 @@ fn send_command_to_hwnd(hwnd: HWND, cmd: ShellControlCommand) -> bool {
             Some(&mut result),
         )
     };
-    sent.0 != 0
+    sent.0 != 0 && result == 1
 }
 
 /// Handles one-shot CLI control flags (`--toggle`, `--hide`, `--off`, `--show`,
@@ -350,7 +350,7 @@ fn fill_tip(dst: &mut [u16; 128], text: &str) {
 }
 
 struct ControlWndState {
-    sender: EventSender,
+    events: Mutex<VecDeque<ShellEvent>>,
     bar_enabled: AtomicBool,
     icon_on: OwnedIcon,
     icon_off: OwnedIcon,
@@ -359,6 +359,21 @@ struct ControlWndState {
 }
 
 impl ControlWndState {
+    fn push_event(&self, ev: ShellEvent) -> bool {
+        if let Ok(mut q) = self.events.lock() {
+            q.push_back(ev);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn drain_events(&self) -> Vec<ShellEvent> {
+        self.events
+            .lock()
+            .map(|mut q| q.drain(..).collect())
+            .unwrap_or_default()
+    }
     fn build_notify_icon_data(&self, hwnd: HWND) -> NOTIFYICONDATAW {
         let enabled = self.bar_enabled.load(Ordering::Acquire);
         let mut nid: NOTIFYICONDATAW = unsafe { zeroed() };
@@ -447,7 +462,7 @@ impl ControlWndState {
                 _ => None,
             };
             if let Some(cmd) = cmd {
-                self.sender.send(ShellEvent::ControlCommand(cmd));
+                let _ = self.push_event(ShellEvent::ControlCommand(cmd));
             }
         }
     }
@@ -464,13 +479,14 @@ unsafe extern "system" fn control_wnd_proc(
         let state = unsafe { &*state_ptr };
         if msg == WM_HOTKEY {
             if let Some(name) = hotkeys::hotkey_action_name(wparam.0 as i32) {
-                state.sender.send(ShellEvent::HotkeyTriggered(name.into()));
+                let _ = state.push_event(ShellEvent::HotkeyTriggered(name.into()));
             }
             return LRESULT(0);
         }
         if state.ctrl_msg != 0 && msg == state.ctrl_msg {
-            if let Some(cmd) = code_to_command(wparam.0 as u32) {
-                state.sender.send(ShellEvent::ControlCommand(cmd));
+            if let Some(cmd) = code_to_command(wparam.0 as u32)
+                && state.push_event(ShellEvent::ControlCommand(cmd))
+            {
                 return LRESULT(1);
             }
             return LRESULT(0);
@@ -483,7 +499,7 @@ unsafe extern "system" fn control_wnd_proc(
             let event = (lparam.0 & 0xFFFF) as u32;
             match event {
                 WM_LBUTTONUP => {
-                    state.sender.send(ShellEvent::ControlCommand(ShellControlCommand::ToggleBar));
+                    let _ = state.push_event(ShellEvent::ControlCommand(ShellControlCommand::ToggleBar));
                 }
                 WM_RBUTTONUP | WM_CONTEXTMENU => {
                     state.show_context_menu(hwnd);
@@ -505,7 +521,6 @@ pub struct ControlHost {
 impl ControlHost {
     pub fn create(
         hinst: HINSTANCE,
-        sender: EventSender,
         hotkeys_cfg: &HotkeyConfig,
         bar_enabled: bool,
     ) -> Result<Self> {
@@ -568,7 +583,7 @@ impl ControlHost {
         }
 
         let state_ptr = Box::into_raw(Box::new(ControlWndState {
-            sender,
+            events: Mutex::new(VecDeque::new()),
             bar_enabled: AtomicBool::new(bar_enabled),
             icon_on,
             icon_off,
@@ -583,6 +598,10 @@ impl ControlHost {
         }
 
         Ok(Self { hwnd, state: state_ptr })
+    }
+
+    pub fn drain_events(&self) -> Vec<ShellEvent> {
+        unsafe { (&*self.state).drain_events() }
     }
 
     pub fn update_hotkeys(&self, hotkeys_cfg: &HotkeyConfig) {
