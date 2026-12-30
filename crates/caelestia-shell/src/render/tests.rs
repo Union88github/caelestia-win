@@ -216,11 +216,12 @@ fn render_shell() -> Result<()> {
         let mut changed = tray.clone();
         changed[0].tooltip = "New tooltip".into();
         changed[4].icon_bgra = Some(SharedBitmap::new((1, 1, vec![0; 4])));
-        assert!(!tray_bar_changed(&tray, &changed));
-        assert!(!tray_bar_changed(&tray, &changed[..5]));
-        assert!(tray_bar_changed(&tray, &changed[..4]));
+        assert!(!tray_bar_changed(&tray, &changed, false));
+        assert!(tray_bar_changed(&tray, &changed, true));
+        assert!(!tray_bar_changed(&tray, &changed[..5], false));
+        assert!(tray_bar_changed(&tray, &changed[..4], false));
         changed.swap(0, 4);
-        assert!(tray_bar_changed(&tray, &changed));
+        assert!(tray_bar_changed(&tray, &changed, false));
 
         const BRIGHTNESS_OSD: i32 = 100;
         for (view, (w, h)) in [
@@ -408,7 +409,20 @@ fn render_shell() -> Result<()> {
                         }).collect();
                         assert_eq!(slots.iter().map(|s| s.0).collect::<Vec<_>>(), ["1", "2", "3", "4"]);
                         assert!(slots.windows(2).all(|s| s[0].1.bottom() < s[1].1.y));
-                        assert!(slots.iter().all(|s| s.1.h == slots[0].1.h));
+                        let counts: Vec<_> = bar.motionwm.monitors[device]
+                            .workspaces
+                            .iter()
+                            .map(|w| w.app_icons(config.bar.workspace_max_icons).len().max(1))
+                            .collect();
+                        for i in 0..slots.len() {
+                            for j in 0..slots.len() {
+                                if counts[i] == counts[j] {
+                                    assert!((slots[i].1.h - slots[j].1.h).abs() < 1e-2);
+                                } else if counts[i] > counts[j] {
+                                    assert!(slots[i].1.h > slots[j].1.h);
+                                }
+                            }
+                        }
                     } else {
                         assert!(
                             bar_hits.iter().all(|h| !matches!(h.action, BarHitAction::Workspace(_))),
@@ -503,6 +517,7 @@ fn render_shell() -> Result<()> {
                         &dc,
                         off,
                         &fonts,
+                        &RenderCache::default(),
                         &snap,
                         if view == 19 { Some(&notices[0]) } else { None },
                         &[],
@@ -702,7 +717,7 @@ fn render_shell() -> Result<()> {
                     crate::write_png(&std::path::PathBuf::from(dir).join(format!("view{view}.png")), w, h, &pixels);
                 }
                 if view == 3 {
-                    for px in pixels.chunks_exact_mut(4) {
+                    for px in pixels.as_chunks_mut::<4>().0 {
                         px[3] = 255;
                     }
                     stored_preview
@@ -778,7 +793,7 @@ fn export_demo(
             dc.EndDraw(None, None)?;
             bitmap.CopyPixels(std::ptr::null(), width * 4, &mut pixels)?;
             let bg = snap.palette.surface;
-            for px in pixels.chunks_exact_mut(4) {
+            for px in pixels.as_chunks_mut::<4>().0 {
                 let a = 255 - px[3] as u16;
                 for (v, c) in px.iter_mut().zip([bg.b, bg.g, bg.r]) {
                     *v = v.saturating_add((a * c as u16 / 255) as u8);
@@ -962,7 +977,7 @@ fn hidden_compositor_reveal() -> Result<()> {
             bottom_launcher: PanelProtrusion::default(),
         };
         let mut tree =
-            MonitorVisualTree::new(&gfx, hwnd, 1280, 900, 60, 22., M3DarkPalette::caelestia_default().surface, &spec)?;
+            MonitorVisualTree::new(&gfx, hwnd, 1280, 900, 60, 22., M3DarkPalette::caelestia_default().surface, &spec, None)?;
         // Retarget the highlight before the first move has settled.
         let fonts = FontEngine::new()?;
         let mut motionwm = caelestia_core::motionwm::MotionWmState::default();
@@ -971,6 +986,8 @@ fn hidden_compositor_reveal() -> Result<()> {
         monitor.workspaces = vec![Default::default(); 3];
         monitor.workspaces[1].window_processes = vec!["chrome".into(), "pwsh".into()];
         monitor.workspaces[1].window_count = 2;
+        // Workspace 0: empty (28dp), Workspace 1: 2 apps (28 + 20 = 48dp), Workspace 2: empty (28dp), 10dp group gaps.
+        let expected_bounds = [(6., 34.), (44., 92.), (102., 130.)];
         for index in [0, 1, 1, 0, 2] {
             motionwm.monitors.get_mut("test").unwrap().active_workspace_idx = index;
             let snap = RenderSnapshot {
@@ -986,8 +1003,7 @@ fn hidden_compositor_reveal() -> Result<()> {
             tree.draw_bar_with(&fonts, |dc, off, layers| {
                 draw_bar(dc, off, &fonts, &RenderCache::default(), &snap, "test", 60., 900., 1., false, &snap.config.bar.modules,
                     &mut trail, Some(layers), &mut Vec::new())?;
-                assert_eq!(trail.start.to, 6. + 30. * index as f32);
-                assert_eq!(trail.end.to - trail.start.to, 28.);
+                assert_eq!((trail.start.to, trail.end.to), expected_bounds[index]);
                 Ok(())
             })?;
             tree.move_bar(&gfx, &trail, &[])?;
@@ -999,7 +1015,7 @@ fn hidden_compositor_reveal() -> Result<()> {
             let p = step as f32 / 60.;
             let rect = RectF::new((1330. - dash_w) * 0.5, 10., dash_w, dash_h * p);
             spec.top_dashboard = PanelProtrusion { span_start: rect.x, span_end: rect.right(), depth: rect.h };
-            tree.update_clip(&gfx, &spec)?;
+            tree.update_clip(&gfx, &spec, Some(rect))?;
             tree.set_panel_bounds(Some(rect), Some((dash_w, dash_h)), p, p, false, true)?;
             if backing.is_none() {
                 assert!(tree.panel_update_rect(dashboard.size(), 100).is_none());
@@ -1083,18 +1099,21 @@ fn hidden_compositor_reveal() -> Result<()> {
         assert_eq!(tree.panel_visual.Children()?.Count()?, 0);
         tree.set_panel_bounds(None, None, 0., 0., false, false)?;
         assert!(!tree.panel_visual.IsVisible()?);
-        // Draw a partially revealed popout after the large dashboard. Its
-        // hidden portion must also be ready when only the brush offset changes.
+        // Draw a partially revealed popout after the large dashboard. Switching to
+        // a much smaller panel shrinks the retained backing and requires a full
+        // initialization paint first; subsequent paints use the bounded update rect.
         let small = (212.5, 74.);
         let reveal = RectF::new(60., 100., 40., small.1);
         tree.set_panel_bounds(Some(reveal), Some(small), 0.3, 0.2, false, false)?;
-        let update = tree.panel_update_rect(small, 0).unwrap();
-        assert_eq!((update.left, update.top, update.right, update.bottom), (0, 0, 215, 76));
+        assert_eq!(tree.panel_size, (256, 128));
+        assert_ne!(Some(tree.panel_size), backing);
+        assert!(tree.panel_update_rect(small, 0).is_none());
         tree.draw_panel_from(small, 0, |dc, _, _| {
             dc.Clear(None);
             Ok(())
         })?;
-        assert_eq!(Some(tree.panel_size), backing);
+        let update = tree.panel_update_rect(small, 0).unwrap();
+        assert_eq!((update.left, update.top, update.right, update.bottom), (0, 0, 215, 76));
         let large = (dash_w + 128., dash_h);
         tree.set_panel_bounds(Some(open), Some(large), 1., 1., false, true)?;
         assert!(tree.panel_update_rect(large, 100).is_none());
@@ -1105,6 +1124,160 @@ fn hidden_compositor_reveal() -> Result<()> {
         })?;
         drop(tree);
         DestroyWindow(hwnd)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn all_app_category_icons_ligate_in_bundled_material_symbols_font() -> Result<()> {
+    use super::fonts::{FAMILY_ICONS, FontEngine};
+    use windows::Win32::Graphics::DirectWrite::{
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_METRICS,
+    };
+    let fonts = FontEngine::new()?;
+    let format = fonts.create_format(
+        FAMILY_ICONS,
+        20.0,
+        FontEngine::weight_normal(),
+        DWRITE_TEXT_ALIGNMENT_CENTER,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        false,
+    )?;
+    let measure = |text: &str| -> Result<f32> {
+        let layout = fonts.layout(&format, text, 400.0, 40.0)?;
+        let mut metrics = DWRITE_TEXT_METRICS::default();
+        unsafe { layout.GetMetrics(&mut metrics)? };
+        Ok(metrics.width)
+    };
+    // Control: a non-existent ligature renders multiple ASCII glyphs wider than one em-box.
+    assert!(measure("definitely_not_a_glyph")? > 40.0);
+    for &icon in caelestia_core::motionwm::ALL_APP_CATEGORY_ICONS {
+        let w = measure(icon)?;
+        assert!(
+            w > 0.0 && w <= 26.0,
+            "icon ligature `{icon}` did not collapse to a single Material Symbols glyph (width={w})"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn island_bar_renders_floating_capsule_with_clock_weather_and_battery() -> Result<()> {
+    let mut config = ShellConfig::default();
+    config.bar.style = "island".into();
+    let palette = M3DarkPalette::caelestia_default();
+    let mut motionwm = caelestia_core::motionwm::MotionWmState { connected: true, ..Default::default() };
+    motionwm.monitors.insert(
+        "mon0".into(),
+        caelestia_core::motionwm::MotionWmMonitorState {
+            active_workspace_idx: 2,
+            workspaces: [
+                vec!["chrome", "pwsh"],
+                vec![],
+                vec!["T3 Code", "Spotify", "Discord"],
+                vec!["Obsidian"],
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(i, procs)| caelestia_core::motionwm::MotionWmWorkspace {
+                name: (i + 1).to_string(),
+                window_count: procs.len(),
+                window_processes: procs.into_iter().map(Into::into).collect(),
+                ..Default::default()
+            })
+            .collect(),
+            ..Default::default()
+        },
+    );
+    motionwm.focused_window = Some(caelestia_core::motionwm::MotionWmWindow {
+        title: "caelestia-win".into(),
+        process_name: "T3 Code (Beta)".into(),
+        ..Default::default()
+    });
+    let weather = WeatherState {
+        loaded: true,
+        temp_c: 20.0,
+        wmo_code: 1,
+        description: "Mostly clear".into(),
+        city: "Bangkok".into(),
+        ..Default::default()
+    };
+    let battery = BatteryState { present: true, percent: 42, plugged_in: false, charging: false, mode: Some(1) };
+    let snap = RenderSnapshot {
+        palette: &palette,
+        wall_luminance: 0.18,
+        config: &config,
+        motionwm: &motionwm,
+        audio: &AudioState { volume: 0.65, ..Default::default() },
+        media: &Default::default(),
+        network: &NetworkState { connected: true, signal_pct: 80, ..Default::default() },
+        bluetooth: &BluetoothState { powered: true, ..Default::default() },
+        battery: &battery,
+        lock_keys: &Default::default(),
+        weather: &weather,
+        gauges: &Default::default(),
+        notifications: &[],
+        tray_icons: &[],
+        active_icon: None,
+        active_preview: None,
+        brightness_pct: 0.5,
+        wifi_radio: Some(true),
+        keep_awake: false,
+        startup_enabled: false,
+        wifi: &Default::default(),
+        bluetooth_devices: &[],
+        lyrics: None,
+        spectrum: &[],
+    };
+    unsafe {
+        CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
+        let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
+        let factory: ID2D1Factory1 = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
+        let fonts = FontEngine::new()?;
+        let (w, h) = (60u32, 1080u32);
+        let bitmap = wic.CreateBitmap(w, h, &GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad)?;
+        let target = factory.CreateWicBitmapRenderTarget(&bitmap, &D2D1_RENDER_TARGET_PROPERTIES::default())?;
+        let dc: ID2D1DeviceContext = target.cast()?;
+        let mut hits = Vec::new();
+        dc.BeginDraw();
+        let res = draw_bar(
+            &dc,
+            POINT::default(),
+            &fonts,
+            &RenderCache::default(),
+            &snap,
+            "mon0",
+            w as f32,
+            h as f32,
+            1.,
+            false,
+            &config.bar.modules,
+            &mut WorkspaceTrailAnim::new(),
+            None,
+            &mut hits,
+        );
+        dc.EndDraw(None, None)?;
+        res?;
+        assert!(hits.iter().all(|hit| hit.rect.bottom() <= h as f32));
+        assert!(hits.iter().any(|hit| matches!(hit.action, BarHitAction::Clock)));
+        if let Ok(dir) = std::env::var("SHELL_RENDER_DIR") {
+            let path = std::path::Path::new(&dir).join("island_bar.png");
+            let stream = wic.CreateStream()?;
+            stream.InitializeFromFilename(
+                &windows::core::HSTRING::from(path.as_os_str()),
+                windows::Win32::Foundation::GENERIC_WRITE.0,
+            )?;
+            let encoder = wic.CreateEncoder(&GUID_ContainerFormatPng, std::ptr::null())?;
+            encoder.Initialize(&stream, WICBitmapEncoderNoCache)?;
+            let mut frame = None;
+            encoder.CreateNewFrame(&mut frame, std::ptr::null_mut())?;
+            let frame = frame.unwrap();
+            frame.Initialize(None)?;
+            frame.SetSize(w, h)?;
+            frame.WriteSource(&bitmap, std::ptr::null())?;
+            frame.Commit()?;
+            encoder.Commit()?;
+        }
     }
     Ok(())
 }

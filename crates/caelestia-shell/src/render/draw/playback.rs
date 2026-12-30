@@ -2,7 +2,7 @@
 use super::*;
 use caelestia_core::anim::{AnimCurve, TimedAnim, step_all};
 use windows::Win32::Graphics::Direct2D::{
-    Common::D2D1_GRADIENT_STOP, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_QUADRATIC_BEZIER_SEGMENT,
+    Common::D2D1_GRADIENT_STOP, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
 };
 
 pub struct PlaybackMotion {
@@ -46,25 +46,20 @@ impl PlaybackMotion {
     }
 }
 
-fn triangle(dc: &ID2D1DeviceContext, ink: &ID2D1SolidColorBrush, x: f32, y: f32, sx: f32, sy: f32) -> Result<()> {
-    let pt = |a: f32, b: f32| Vector2::new(x + a * sx, y + b * sy);
-    let path = unsafe { dc.GetFactory()?.CreatePathGeometry()? };
-    let sink = unsafe { path.Open()? };
-    let corner = |point1, point2| unsafe { sink.AddQuadraticBezier(&D2D1_QUADRATIC_BEZIER_SEGMENT { point1, point2 }) };
+fn triangle(dc: &ID2D1DeviceContext, cache: &RenderCache, ink: &ID2D1SolidColorBrush, x: f32, y: f32, sx: f32, sy: f32) -> Result<()> {
+    let geo = cache.play_triangle(dc)?;
     unsafe {
-        sink.BeginFigure(pt(-7., -8.), D2D1_FIGURE_BEGIN_FILLED);
-        corner(pt(-7., -12.), pt(-3.6, -10.));
-        sink.AddLine(pt(10., -2.1));
-        corner(pt(13.6, 0.), pt(10., 2.1));
-        sink.AddLine(pt(-3.6, 10.));
-        corner(pt(-7., 12.), pt(-7., 8.));
-        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
-        sink.Close()?;
-        dc.FillGeometry(&path, ink, None);
+        let mut prev = Matrix3x2::identity();
+        dc.GetTransform(&mut prev);
+        let local = Matrix3x2 { M11: sx * 24.0, M12: 0.0, M21: 0.0, M22: sy * 21.0, M31: x, M32: y };
+        dc.SetTransform(&(local * prev));
+        dc.FillGeometry(geo, ink, None);
+        dc.SetTransform(&prev);
     }
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn transport(
     dc: &ID2D1DeviceContext,
     cache: &RenderCache,
@@ -110,7 +105,7 @@ pub(super) fn transport(
             let wash = brush(dc, p.primary.with_alpha(0.12))?;
             unsafe { dc.FillEllipse(&circle(cx, hit_size * 0.45), &wash) };
         }
-        triangle(dc, &ink, cx - side * 4.6 * unit, y, side * 0.90 * unit, unit)?;
+        triangle(dc, cache, &ink, cx - side * 4.6 * unit, y, side * 0.90 * unit, unit)?;
         let bar = RectF::new(cx + (side * 10. - 1.85) * unit, y - 10.5 * unit, 3.7 * unit, 21. * unit);
         unsafe { dc.FillRoundedRectangle(&rrect(bar, 1.85 * unit), &ink) };
     }
@@ -144,7 +139,7 @@ pub(super) fn transport(
     if t < 1. {
         let ink = brush(dc, p.on_primary.with_alpha(1. - t))?;
         let s = unit * (1. - 0.45 * t);
-        triangle(dc, &ink, x, y, s, s)?;
+        triangle(dc, cache, &ink, x, y, s, s)?;
     }
     if t > 0. {
         let ink = brush(dc, p.on_primary.with_alpha(t))?;

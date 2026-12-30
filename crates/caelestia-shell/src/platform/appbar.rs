@@ -22,6 +22,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
+use caelestia_core::config::BarPosition;
+
 use crate::platform::monitors::MonitorDesc;
 
 pub const WM_APPBAR_CALLBACK: u32 = WM_APP + 201;
@@ -226,22 +228,56 @@ fn edge_rect_xywh(r: RECT, edge: u32, t: i32) -> (i32, i32, i32, i32) {
     }
 }
 
-/// Reserves all 4 edges of the Caelestia frame (left bar + top/right/bottom border)
-/// so MotionWM automatically tiles every window inside the rounded shell border.
+fn position_to_edge(position: BarPosition) -> u32 {
+    match position {
+        BarPosition::Left => ABE_LEFT,
+        BarPosition::Right => ABE_RIGHT,
+        BarPosition::Top => ABE_TOP,
+        BarPosition::Bottom => ABE_BOTTOM,
+    }
+}
+
+/// Computes `(edge, thickness_px, watch_fs)` reservations for a given bar position.
+/// Borderless styles (`border_px <= 0`) reserve only the primary bar edge.
+fn edge_specs(position: BarPosition, bar_px: i32, border_px: i32) -> [Option<(u32, i32, bool)>; 4] {
+    let primary = position_to_edge(position);
+    let mut specs = [None; 4];
+    let mut n = 0usize;
+    if bar_px > 0 {
+        specs[n] = Some((primary, bar_px, true));
+        n += 1;
+    }
+    if border_px > 0 {
+        for edge in [ABE_LEFT, ABE_TOP, ABE_RIGHT, ABE_BOTTOM] {
+            if edge != primary {
+                specs[n] = Some((edge, border_px, false));
+                n += 1;
+            }
+        }
+    }
+    specs
+}
+
+/// Reserves screen edges via Windows AppBars (`Frame`: all 4 edges;
+/// borderless styles: only the primary bar edge) so MotionWM automatically
+/// tiles every window inside the shell geometry.
 pub struct FrameAppBars {
     bars: Vec<EdgeAppBar>,
 }
 
 impl FrameAppBars {
-    pub fn register(hinst: HINSTANCE, mon: &MonitorDesc, left_px: i32, border_px: i32) -> Result<Self> {
-        let mut bars = Vec::with_capacity(4);
-        if left_px > 0 {
-            bars.push(EdgeAppBar::register(hinst, mon, ABE_LEFT, left_px, true)?);
-        }
-        if border_px > 0 {
-            bars.push(EdgeAppBar::register(hinst, mon, ABE_TOP, border_px, false)?);
-            bars.push(EdgeAppBar::register(hinst, mon, ABE_RIGHT, border_px, false)?);
-            bars.push(EdgeAppBar::register(hinst, mon, ABE_BOTTOM, border_px, false)?);
+    pub fn register_for_position(
+        hinst: HINSTANCE,
+        mon: &MonitorDesc,
+        position: BarPosition,
+        bar_px: i32,
+        border_px: i32,
+    ) -> Result<Self> {
+        let specs = edge_specs(position, bar_px, border_px);
+        let count = specs.iter().filter(|s| s.is_some()).count();
+        let mut bars = Vec::with_capacity(count);
+        for (edge, thickness, watch_fs) in specs.into_iter().flatten() {
+            bars.push(EdgeAppBar::register(hinst, mon, edge, thickness, watch_fs)?);
         }
         Ok(Self { bars })
     }
@@ -297,5 +333,58 @@ mod tests {
         assert!(edge_reserved(monitor, work, ABE_RIGHT, 10));
         assert!(edge_reserved(monitor, work, ABE_BOTTOM, 10));
         assert!(!edge_reserved(monitor, RECT { left: -1080, ..work }, ABE_LEFT, 58));
+    }
+
+    #[test]
+    fn borderless_position_reserves_only_primary_edge() {
+        let monitor = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+        let bar_px = 56;
+        let cases = [
+            (BarPosition::Left, ABE_LEFT, (0, 0, 56, 1080), RECT { left: 56, top: 0, right: 1920, bottom: 1080 }),
+            (BarPosition::Right, ABE_RIGHT, (1864, 0, 56, 1080), RECT { left: 0, top: 0, right: 1864, bottom: 1080 }),
+            (BarPosition::Top, ABE_TOP, (0, 0, 1920, 56), RECT { left: 0, top: 56, right: 1920, bottom: 1080 }),
+            (BarPosition::Bottom, ABE_BOTTOM, (0, 1024, 1920, 56), RECT { left: 0, top: 0, right: 1920, bottom: 1024 }),
+        ];
+
+        for (pos, expected_edge, expected_xywh, work) in cases {
+            let specs: Vec<_> = edge_specs(pos, bar_px, 0).into_iter().flatten().collect();
+            assert_eq!(specs, vec![(expected_edge, bar_px, true)]);
+            assert_eq!(edge_rect_xywh(monitor, expected_edge, bar_px), expected_xywh);
+            assert!(edge_reserved(monitor, work, expected_edge, bar_px));
+            assert!(!edge_reserved(monitor, monitor, expected_edge, bar_px));
+        }
+
+        // Zero bar_px and zero border_px reserves nothing.
+        for pos in [BarPosition::Left, BarPosition::Right, BarPosition::Top, BarPosition::Bottom] {
+            assert!(edge_specs(pos, 0, 0).into_iter().flatten().next().is_none());
+        }
+    }
+
+    #[test]
+    fn framed_position_reserves_primary_and_three_border_edges() {
+        let monitor = RECT { left: 100, top: 50, right: 2020, bottom: 1130 };
+        let bar_px = 60;
+        let border_px = 12;
+        let cases = [
+            (BarPosition::Left, ABE_LEFT, RECT { left: 160, top: 62, right: 2008, bottom: 1118 }),
+            (BarPosition::Right, ABE_RIGHT, RECT { left: 112, top: 62, right: 1960, bottom: 1118 }),
+            (BarPosition::Top, ABE_TOP, RECT { left: 112, top: 110, right: 2008, bottom: 1118 }),
+            (BarPosition::Bottom, ABE_BOTTOM, RECT { left: 112, top: 62, right: 2008, bottom: 1070 }),
+        ];
+
+        for (pos, primary, work) in cases {
+            let specs: Vec<_> = edge_specs(pos, bar_px, border_px).into_iter().flatten().collect();
+            assert_eq!(specs.len(), 4);
+            assert_eq!(specs[0], (primary, bar_px, true));
+            for &(edge, thickness, watch_fs) in &specs[1..] {
+                assert_ne!(edge, primary);
+                assert_eq!(thickness, border_px);
+                assert!(!watch_fs);
+            }
+            for &(edge, thickness, _) in &specs {
+                assert!(edge_reserved(monitor, work, edge, thickness));
+                assert!(!edge_reserved(monitor, work, edge, thickness + 1));
+            }
+        }
     }
 }

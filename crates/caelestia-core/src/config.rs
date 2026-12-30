@@ -50,26 +50,206 @@ pub struct AppearanceConfig {
     pub panel_rounding_dp: f32,
 }
 
+macro_rules! str_enum {
+    (
+        $(#[$meta:meta])*
+        $name:ident {
+            $default:ident => $default_str:literal,
+            $($variant:ident => $str:literal),* $(,)?
+        }
+    ) => {
+        $(#[$meta])*
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub enum $name {
+            $default,
+            $($variant,)*
+        }
+
+        impl $name {
+            pub fn parse(raw: &str) -> Self {
+                let s = raw.trim();
+                $(
+                    if s.eq_ignore_ascii_case($str) {
+                        return Self::$variant;
+                    }
+                )*
+                Self::$default
+            }
+
+            pub fn as_str(self) -> &'static str {
+                match self {
+                    Self::$default => $default_str,
+                    $(Self::$variant => $str,)*
+                }
+            }
+        }
+    };
+}
+
+str_enum!(BarStyle {
+    Frame => "frame",
+    Island => "island",
+    Floating => "floating",
+    Edge => "edge",
+    Islands => "islands",
+    Pills => "pills",
+    Notch => "notch",
+});
+
+impl BarStyle {
+    /// True only for the classic Caelestia 4-edge screen frame.
+    pub fn has_frame(self) -> bool {
+        matches!(self, Self::Frame)
+    }
+
+    /// True for styles that float detached from the screen edges.
+    pub fn is_floating(self) -> bool {
+        matches!(self, Self::Island | Self::Floating | Self::Islands | Self::Pills | Self::Notch)
+    }
+}
+
+str_enum!(BarPosition {
+    Left => "left",
+    Right => "right",
+    Top => "top",
+    Bottom => "bottom",
+});
+
+impl BarPosition {
+    pub fn is_horizontal(self) -> bool {
+        matches!(self, Self::Top | Self::Bottom)
+    }
+}
+
+str_enum!(WorkspaceStyle {
+    Apps => "apps",
+    Single => "single",
+    Dots => "dots",
+    Numbers => "numbers",
+    Letters => "letters",
+    Pacman => "pacman",
+    Lines => "lines",
+});
+
+str_enum!(WorkspaceAnimStyle {
+    Smooth => "smooth",
+    Bouncy => "bouncy",
+    Snappy => "snappy",
+});
+
+str_enum!(LogoStyle {
+    Windows => "windows",
+    BlackHole => "blackhole",
+    Moon => "moon",
+    Sparkles => "sparkles",
+    Apps => "apps",
+});
+
+str_enum!(VisualizerStyle {
+    Cava => "cava",
+    Mirror => "mirror",
+    Ribbon => "ribbon",
+    Led => "led",
+    Matrix => "matrix",
+    Dual => "dual",
+    Pulse => "pulse",
+    Waveform => "waveform",
+});
+
+str_enum!(VisualizerColor {
+    Theme => "theme",
+    Gradient => "gradient",
+    Spectrum => "spectrum",
+    Album => "album",
+    Heat => "heat",
+    Mono => "mono",
+});
+
+str_enum!(VisualizerReactivity {
+    Balanced => "balanced",
+    Calm => "calm",
+    Punchy => "punchy",
+});
+
+pub const DEFAULT_MODULES: &[&str] = &[
+    "logo",
+    "workspaces",
+    "spacer",
+    "active_window",
+    "spacer",
+    "tray",
+    "clock",
+    "status_icons",
+    "power",
+];
+
+pub const DEFAULT_COMPACT_MODULES: &[&str] = &["workspaces", "spacer", "clock", "power"];
+
+pub const DEFAULT_STATUS_ICONS: &[&str] =
+    &["lock_status", "audio", "microphone", "network", "bluetooth", "battery"];
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BarConfig {
-    /// Full left bar width in dp (upstream: innerWidth 40 + 2*10 padding = 60).
+    /// Visual style: "frame" | "island" | "floating" | "edge" | "islands" | "pills" | "notch".
+    pub style: String,
+    /// Bar screen edge: "left" | "right" | "top" | "bottom".
+    pub position: String,
+    /// Full bar thickness in dp (width on left/right; height on top/bottom).
     pub width_dp: f32,
     /// Compact bar width in dp (used by default on secondary portrait monitor).
     pub compact_width_dp: f32,
+    /// Floating margin from screen edge in dp for floating/island/islands/pills styles.
+    pub pill_gap_dp: f32,
     /// Ordered list of modules for full monitors.
-    /// Supported: "logo", "workspaces", "spacer", "active_window", "tray",
-    /// "clock", "status_icons", "power"
+    /// Supported: "logo", "workspaces", "spacer", "active_window", "media", "visualizer",
+    /// "weather", "sysmon", "tray", "clock", "notifications", "status_icons", "power"
     pub modules: Vec<String>,
     /// Ordered list of modules for compact monitors.
     pub compact_modules: Vec<String>,
     /// Ordered list of status icons inside the status pill.
     /// Supported: "lock_status", "audio", "microphone", "network", "bluetooth", "battery"
     pub status_icons: Vec<String>,
+    /// Workspace indicator style: "apps" | "single" | "dots" | "numbers" | "letters" | "pacman" | "lines".
+    pub workspace_style: String,
+    /// Workspace motion feel: "smooth" | "bouncy" | "snappy".
+    pub workspace_anim: String,
     pub workspace_trail: bool,
+    /// Maximum number of app icons stacked under each workspace (0 = dots only).
+    pub workspace_max_icons: usize,
+    /// Top/leading logo mark: "windows" | "blackhole" | "moon" | "sparkles" | "apps".
+    pub logo_style: String,
+    /// Logo accent palette: "default" | "theme" | "white" | "gold" | "ice" | "rose" | "violet".
+    pub logo_color: String,
+    /// Wrap the clock time in a primary accent pill (Oyasumi style).
+    pub clock_pill: bool,
+    /// Show compact date beside/above the clock.
+    pub show_date: bool,
+    /// Show battery percentage text next to/under the battery indicator.
+    pub show_battery_pct: bool,
+    /// Render Wi-Fi as 4 ascending signal bars instead of the arc icon.
+    pub show_signal_bars: bool,
     pub clock_show_icon: bool,
     pub clock_24h: bool,
     pub clock_show_seconds: bool,
+    /// Bar audio visualizer style: "cava" | "mirror" | "ribbon" | "led" | "matrix" | "dual" | "pulse" | "waveform".
+    pub viz_style: String,
+    /// Bar audio visualizer color mode: "theme" | "gradient" | "spectrum" | "album" | "heat" | "mono".
+    pub viz_color: String,
+    /// Bar audio visualizer motion feel: "calm" | "balanced" | "punchy".
+    pub viz_reactivity: String,
+    /// Bar/column count for bar-based visualizer styles (4..=24).
+    pub viz_bars: usize,
+    /// Width of the horizontal visualizer slot in dp (28..=180).
+    pub viz_width_dp: f32,
+    /// Input gain multiplier for visualizer responsiveness (0.5..=2.0).
+    pub viz_sensitivity: f32,
+    /// Draw floating falling peak-hold caps on bar/LED styles.
+    pub viz_peak_hold: bool,
+    /// Draw soft ambient glow halo on waveforms, ribbons, and bass pulses.
+    pub viz_glow: bool,
+    /// Collapse the standalone `visualizer` module when system audio is silent.
+    pub viz_hide_when_silent: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -194,40 +374,77 @@ impl Default for AppearanceConfig {
     }
 }
 
+impl BarConfig {
+    pub fn bar_style(&self) -> BarStyle {
+        BarStyle::parse(&self.style)
+    }
+
+    pub fn bar_position(&self) -> BarPosition {
+        BarPosition::parse(&self.position)
+    }
+
+    pub fn ws_style(&self) -> WorkspaceStyle {
+        WorkspaceStyle::parse(&self.workspace_style)
+    }
+
+    pub fn ws_anim(&self) -> WorkspaceAnimStyle {
+        WorkspaceAnimStyle::parse(&self.workspace_anim)
+    }
+
+    pub fn logo_kind(&self) -> LogoStyle {
+        LogoStyle::parse(&self.logo_style)
+    }
+
+    pub fn viz_style_kind(&self) -> VisualizerStyle {
+        VisualizerStyle::parse(&self.viz_style)
+    }
+
+    pub fn viz_color_kind(&self) -> VisualizerColor {
+        VisualizerColor::parse(&self.viz_color)
+    }
+
+    pub fn viz_reactivity_kind(&self) -> VisualizerReactivity {
+        VisualizerReactivity::parse(&self.viz_reactivity)
+    }
+
+    pub fn is_island(&self) -> bool {
+        !self.bar_style().has_frame()
+    }
+}
+
 impl Default for BarConfig {
     fn default() -> Self {
         Self {
+            style: "frame".into(),
+            position: "left".into(),
             width_dp: 60.0,
             compact_width_dp: 46.0,
-            modules: vec![
-                "logo".into(),
-                "workspaces".into(),
-                "spacer".into(),
-                "active_window".into(),
-                "spacer".into(),
-                "tray".into(),
-                "clock".into(),
-                "status_icons".into(),
-                "power".into(),
-            ],
-            compact_modules: vec![
-                "workspaces".into(),
-                "spacer".into(),
-                "clock".into(),
-                "power".into(),
-            ],
-            status_icons: vec![
-                "lock_status".into(),
-                "audio".into(),
-                "microphone".into(),
-                "network".into(),
-                "bluetooth".into(),
-                "battery".into(),
-            ],
+            pill_gap_dp: 8.0,
+            modules: DEFAULT_MODULES.iter().copied().map(String::from).collect(),
+            compact_modules: DEFAULT_COMPACT_MODULES.iter().copied().map(String::from).collect(),
+            status_icons: DEFAULT_STATUS_ICONS.iter().copied().map(String::from).collect(),
+            workspace_style: "apps".into(),
+            workspace_anim: "smooth".into(),
             workspace_trail: true,
+            workspace_max_icons: 5,
+            logo_style: "windows".into(),
+            logo_color: "default".into(),
+            clock_pill: false,
+            show_date: true,
+            show_battery_pct: true,
+            show_signal_bars: false,
             clock_show_icon: true,
             clock_24h: true,
             clock_show_seconds: false,
+            viz_style: "cava".into(),
+            viz_color: "theme".into(),
+            viz_reactivity: "balanced".into(),
+            viz_bars: 12,
+            viz_width_dp: 64.0,
+            viz_sensitivity: 1.0,
+            viz_peak_hold: true,
+            viz_glow: true,
+            viz_hide_when_silent: false,
         }
     }
 }
@@ -308,12 +525,16 @@ impl Default for MotionWmConfig {
     }
 }
 
-fn finite_f32(value: f32, default: f32) -> f32 {
-    if value.is_finite() {
-        value
-    } else {
-        default
-    }
+fn clamp_f32(dst: &mut f32, default: f32, min: f32, max: f32) {
+    *dst = if dst.is_finite() { *dst } else { default }.clamp(min, max);
+}
+
+fn clamp_opt_f32(dst: &mut Option<f32>, min: f32, max: f32) {
+    *dst = dst.filter(|v| v.is_finite()).map(|v| v.clamp(min, max));
+}
+
+fn clamp_opt_f64(dst: &mut Option<f64>, min: f64, max: f64) {
+    *dst = dst.filter(|v| v.is_finite()).map(|v| v.clamp(min, max));
 }
 
 impl ShellConfig {
@@ -331,50 +552,58 @@ impl ShellConfig {
     }
 
     fn sanitize(&mut self) {
-        let appearance_default = AppearanceConfig::default();
-        let appearance = &mut self.appearance;
-        appearance.blur_sigma_dp = finite_f32(appearance.blur_sigma_dp, appearance_default.blur_sigma_dp);
-        appearance.surface_opacity =
-            finite_f32(appearance.surface_opacity, appearance_default.surface_opacity).clamp(0.0, 1.0);
-        appearance.layer_opacity =
-            finite_f32(appearance.layer_opacity, appearance_default.layer_opacity).clamp(0.0, 1.0);
-        appearance.border_thickness_dp =
-            finite_f32(appearance.border_thickness_dp, appearance_default.border_thickness_dp);
-        appearance.border_rounding_dp =
-            finite_f32(appearance.border_rounding_dp, appearance_default.border_rounding_dp);
-        appearance.border_smoothing_dp =
-            finite_f32(appearance.border_smoothing_dp, appearance_default.border_smoothing_dp);
-        appearance.panel_rounding_dp =
-            finite_f32(appearance.panel_rounding_dp, appearance_default.panel_rounding_dp);
+        let ad = AppearanceConfig::default();
+        let a = &mut self.appearance;
+        clamp_f32(&mut a.blur_sigma_dp, ad.blur_sigma_dp, 0.0, 64.0);
+        clamp_f32(&mut a.surface_opacity, ad.surface_opacity, 0.0, 1.0);
+        clamp_f32(&mut a.layer_opacity, ad.layer_opacity, 0.0, 1.0);
+        clamp_f32(&mut a.border_thickness_dp, ad.border_thickness_dp, 0.0, 40.0);
+        clamp_f32(&mut a.border_rounding_dp, ad.border_rounding_dp, 0.0, 32.0);
+        clamp_f32(&mut a.border_smoothing_dp, ad.border_smoothing_dp, 0.0, 48.0);
+        clamp_f32(&mut a.panel_rounding_dp, ad.panel_rounding_dp, 8.0, 32.0);
 
-        let bar_default = BarConfig::default();
-        let bar = &mut self.bar;
-        bar.width_dp = finite_f32(bar.width_dp, bar_default.width_dp);
-        bar.compact_width_dp = finite_f32(bar.compact_width_dp, bar_default.compact_width_dp);
+        let bd = BarConfig::default();
+        let b = &mut self.bar;
+        clamp_f32(&mut b.width_dp, bd.width_dp, 24.0, 160.0);
+        clamp_f32(&mut b.compact_width_dp, bd.compact_width_dp, 24.0, 160.0);
+        clamp_f32(&mut b.pill_gap_dp, bd.pill_gap_dp, 2.0, 20.0);
+        b.workspace_max_icons = b.workspace_max_icons.min(8);
+        b.viz_bars = b.viz_bars.clamp(4, 24);
+        clamp_f32(&mut b.viz_width_dp, bd.viz_width_dp, 28.0, 180.0);
+        clamp_f32(&mut b.viz_sensitivity, bd.viz_sensitivity, 0.5, 2.0);
 
-        for monitor in self.monitors.values_mut() {
-            monitor.bar_width_dp = monitor.bar_width_dp.filter(|v| v.is_finite());
-            monitor.border_thickness_dp = monitor.border_thickness_dp.filter(|v| v.is_finite());
+        self.interaction.hover_close_delay_ms = self.interaction.hover_close_delay_ms.min(5000);
+
+        for m in self.monitors.values_mut() {
+            clamp_opt_f32(&mut m.bar_width_dp, 24.0, 160.0);
+            clamp_opt_f32(&mut m.border_thickness_dp, 0.0, 40.0);
         }
-
-        self.weather.latitude = self.weather.latitude.filter(|v| v.is_finite());
-        self.weather.longitude = self.weather.longitude.filter(|v| v.is_finite());
-
-        let motionwm_default = MotionWmConfig::default();
-        self.motionwm.outer_gap_compensation_dp =
-            finite_f32(self.motionwm.outer_gap_compensation_dp, motionwm_default.outer_gap_compensation_dp);
+        clamp_opt_f64(&mut self.weather.latitude, -90.0, 90.0);
+        clamp_opt_f64(&mut self.weather.longitude, -180.0, 180.0);
+        clamp_f32(
+            &mut self.motionwm.outer_gap_compensation_dp,
+            MotionWmConfig::default().outer_gap_compensation_dp,
+            0.0,
+            48.0,
+        );
     }
 
     /// Whether moving to `next` changes window or reserved screen space, so the
     /// bar has to be built again. Everything else can change in place.
     pub fn needs_rebuild(&self, next: &Self) -> bool {
         let (a, b) = (&self.appearance, &next.appearance);
+        let framed_now = self.bar.bar_style().has_frame() && self.bar.bar_position() == BarPosition::Left;
+        let framed_next = next.bar.bar_style().has_frame() && next.bar.bar_position() == BarPosition::Left;
+        let frame_geom_changed = (framed_now || framed_next)
+            && (a.border_thickness_dp != b.border_thickness_dp
+                || a.border_rounding_dp != b.border_rounding_dp
+                || a.border_smoothing_dp != b.border_smoothing_dp);
         self.monitors != next.monitors
+            || framed_now != framed_next
+            || self.bar.bar_position() != next.bar.bar_position()
             || self.bar.width_dp != next.bar.width_dp
             || self.bar.compact_width_dp != next.bar.compact_width_dp
-            || a.border_thickness_dp != b.border_thickness_dp
-            || a.border_rounding_dp != b.border_rounding_dp
-            || a.border_smoothing_dp != b.border_smoothing_dp
+            || frame_geom_changed
             || a.panel_rounding_dp != b.panel_rounding_dp
             || self.motionwm.outer_gap_compensation_dp != next.motionwm.outer_gap_compensation_dp
     }
@@ -385,6 +614,7 @@ impl ShellConfig {
 
     /// Resolves effective (bar_width_dp, border_thickness_dp, modules) for a given monitor.
     pub fn resolved_monitor<'a>(&'a self, device_name: &str, is_portrait: bool) -> (f32, f32, bool, &'a [String]) {
+        let island = !self.bar.bar_style().has_frame() || self.bar.bar_position() != BarPosition::Left;
         if let Some(ov) = self.monitors.get(device_name) {
             let compact = ov.compact;
             let bar_w = ov.bar_width_dp.unwrap_or(if compact {
@@ -392,7 +622,7 @@ impl ShellConfig {
             } else {
                 self.bar.width_dp
             });
-            let bt = ov.border_thickness_dp.unwrap_or(self.appearance.border_thickness_dp);
+            let bt = if island { 0.0 } else { ov.border_thickness_dp.unwrap_or(self.appearance.border_thickness_dp) };
             let mods = ov.modules.as_deref().unwrap_or(if compact {
                 &self.bar.compact_modules
             } else {
@@ -402,7 +632,9 @@ impl ShellConfig {
         } else {
             let compact = is_portrait;
             let bar_w = if compact { self.bar.compact_width_dp } else { self.bar.width_dp };
-            let bt = if compact {
+            let bt = if island {
+                0.0
+            } else if compact {
                 (self.appearance.border_thickness_dp * 0.8).max(6.0)
             } else {
                 self.appearance.border_thickness_dp

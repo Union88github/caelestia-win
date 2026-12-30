@@ -101,8 +101,7 @@ fn run_motionwm_sub_loop(ws_url: &str, sender: EventSender) {
                     }
                 }
 
-                let mut disc = MotionWmState::default();
-                disc.connected = false;
+                let disc = MotionWmState { connected: false, ..Default::default() };
                 sender.send(ShellEvent::MotionWmUpdated(disc));
             }
             Err(_) => {}

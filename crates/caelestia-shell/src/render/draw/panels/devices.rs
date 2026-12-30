@@ -114,12 +114,7 @@ fn draw_wifi_row(
 ) -> Result<()> {
     let (p, w) = (ui.p, ui.width());
     let row = r(14., y, w - 28., ROW_H);
-    if net.connected {
-        ui.fill(row, 14., p.primary.with_alpha(0.14))?;
-    } else {
-        let hot = hover.at(hits.len());
-        ui.fill(row, 14., p.primary.with_alpha(0.12 * hot))?;
-    }
+    ui.row_bg(row, net.connected, if net.connected { 0. } else { hover.at(hits.len()) })?;
 
     let icon_color = if net.connected { p.primary } else { p.on_surface_variant };
     ui.icon(r(row.x + 10., row.y, 24., row.h), wifi_signal_icon(net.signal), 19., icon_color)?;
@@ -208,11 +203,7 @@ fn draw_bluetooth_row(
 ) -> Result<()> {
     let (p, w) = (ui.p, ui.width());
     let row = r(14., y, w - 28., ROW_H);
-    let hot = hover.at(hits.len());
-    if dev.connected {
-        ui.fill(row, 14., p.primary.with_alpha(0.14))?;
-    }
-    ui.fill(row, 14., p.primary.with_alpha(0.12 * hot))?;
+    ui.row_bg(row, dev.connected, hover.at(hits.len()))?;
 
     let icon_color = if dev.connected { p.primary } else { p.on_surface_variant };
     ui.icon(r(row.x + 10., row.y, 24., row.h), bluetooth_kind_icon(dev.kind), 19., icon_color)?;
@@ -220,15 +211,8 @@ fn draw_bluetooth_row(
     let right_edge = if let Some(pct) = dev.battery {
         let pct = pct.min(100);
         let bat_color = if pct <= 20 { p.error } else { p.on_surface_variant };
-        let pct_label = format!("{pct}%");
-        ui.text(
-            r(row.right() - 67., row.y, 36., row.h),
-            &pct_label,
-            11.5,
-            bat_color,
-            DWRITE_TEXT_ALIGNMENT_TRAILING,
-            true,
-        )?;
+        let pct_label = stack_fmt!(8, "{pct}%");
+        ui.text(r(row.right() - 67., row.y, 36., row.h), pct_label.as_str(), 11.5, bat_color, DWRITE_TEXT_ALIGNMENT_TRAILING, true)?;
         ui.icon(r(row.right() - 29., row.y, 14., row.h), small_battery_icon(pct), 14.5, bat_color)?;
         row.right() - 71.
     } else if dev.connected {
@@ -238,14 +222,14 @@ fn draw_bluetooth_row(
         row.right() - 12.
     };
 
-    let text_x = row.x + 42.;
-    let text_w = (right_edge - text_x).max(0.);
-    if dev.connected {
-        ui.text(r(text_x, row.y + 4., text_w, 18.), &dev.name, 13., p.on_surface, DWRITE_TEXT_ALIGNMENT_LEADING, true)?;
-        ui.text(r(text_x, row.y + 21., text_w, 16.), "Connected", 11., p.primary, DWRITE_TEXT_ALIGNMENT_LEADING, false)?;
-    } else {
-        ui.text(r(text_x, row.y, text_w, row.h), &dev.name, 13., p.on_surface, DWRITE_TEXT_ALIGNMENT_LEADING, true)?;
-    }
+        let text_x = row.x + 42.;
+        let text_w = (right_edge - text_x).max(0.);
+        if dev.connected {
+            ui.text(r(text_x, row.y + 4., text_w, 18.), &dev.name, 13., p.on_surface, DWRITE_TEXT_ALIGNMENT_LEADING, true)?;
+            ui.text(r(text_x, row.y + 21., text_w, 16.), "Connected", 11., p.primary, DWRITE_TEXT_ALIGNMENT_LEADING, false)?;
+        } else {
+            ui.text(r(text_x, row.y, text_w, row.h), &dev.name, 13., p.on_surface, DWRITE_TEXT_ALIGNMENT_LEADING, true)?;
+        }
 
     let action = match dev.kind {
         DeviceKind::Audio => PanelClickAction::BluetoothDevice(dev.id.clone()),
@@ -535,7 +519,8 @@ mod tests {
             lyrics: None,
             spectrum: &[],
         };
-        let cases: Vec<(&str, PopoutKind, f32, Hover, RenderSnapshot<'_>, Vec<PanelClickAction>)> = vec![
+        type PopupCase<'a> = (&'a str, PopoutKind, f32, Hover, RenderSnapshot<'a>, Vec<PanelClickAction>);
+        let cases: Vec<PopupCase<'_>> = vec![
                 (
                     "wifi_many_1x",
                     PopoutKind::Network,
@@ -765,7 +750,7 @@ mod tests {
                 if let Some(dir) = std::env::var_os("SHELL_RENDER_DIR") {
                     let mut pixels = vec![0; (w * h * 4) as usize];
                     bitmap.CopyPixels(std::ptr::null(), w * 4, &mut pixels)?;
-                    for px in pixels.chunks_exact_mut(4) {
+                    for px in pixels.as_chunks_mut::<4>().0 {
                         let a = 255 - px[3] as u16;
                         for (v, c) in px.iter_mut().zip([snap.palette.surface.b, snap.palette.surface.g, snap.palette.surface.r]) {
                             *v = v.saturating_add((a * c as u16 / 255) as u8);

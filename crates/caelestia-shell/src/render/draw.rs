@@ -7,7 +7,6 @@
 //!   and WinRT notification center / live toasts.
 
 use std::cell::{OnceCell, RefCell};
-use std::collections::HashMap;
 use std::sync::{Arc, Weak};
 use windows::core::{Interface, Result, PCWSTR};
 use windows::Win32::Foundation::POINT;
@@ -19,12 +18,14 @@ use windows::Win32::Graphics::Direct2D::Common::{
 use windows::Win32::Graphics::Direct2D::{
     Common::D2D1_GRADIENT_STOP, D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2, ID2D1GradientStopCollection,
     ID2D1RenderTarget,
-    ID2D1Bitmap1, ID2D1BitmapBrush1, ID2D1DeviceContext, ID2D1SolidColorBrush, ID2D1StrokeStyle,
-    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_LARGE, D2D1_ARC_SIZE_SMALL,
-    D2D1_BITMAP_BRUSH_PROPERTIES1, D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_PROPERTIES1,
-    D2D1_BRUSH_PROPERTIES, D2D1_CAP_STYLE_ROUND, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE,
-    D2D1_INTERPOLATION_MODE_LINEAR, D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1,
-    D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES, D2D1_SWEEP_DIRECTION_CLOCKWISE,
+    ID2D1Bitmap1, ID2D1BitmapBrush1, ID2D1DeviceContext, ID2D1PathGeometry, ID2D1SolidColorBrush,
+    ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_LARGE,
+    D2D1_ARC_SIZE_SMALL, D2D1_BITMAP_BRUSH_PROPERTIES1, D2D1_BITMAP_OPTIONS_NONE,
+    D2D1_BITMAP_PROPERTIES1, D2D1_BRUSH_PROPERTIES, D2D1_CAP_STYLE_ROUND, D2D1_DASH_STYLE_CUSTOM,
+    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE, D2D1_INTERPOLATION_MODE_LINEAR,
+    D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1, D2D1_COMBINE_MODE_EXCLUDE,
+    D2D1_QUADRATIC_BEZIER_SEGMENT, D2D1_ROUNDED_RECT,
+    D2D1_STROKE_STYLE_PROPERTIES, D2D1_SWEEP_DIRECTION_CLOCKWISE,
     D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
 };
 use windows::Win32::Graphics::DirectWrite::{
@@ -37,12 +38,14 @@ use windows_numerics::{Matrix3x2, Vector2};
 
 use caelestia_core::anim::WorkspaceTrailAnim;
 use caelestia_core::color::{M3DarkPalette, Rgba};
-use caelestia_core::config::ShellConfig;
+use caelestia_core::config::{BarPosition, BarStyle, ShellConfig};
 use caelestia_core::devices::{BluetoothDevice, WifiList};
 use caelestia_core::lyrics::Lyrics;
 use caelestia_core::settings::{Setting, Slider};
 use caelestia_core::geometry::RectF;
-use caelestia_core::motionwm::{app_category_icon, MotionWmMonitorState, MotionWmState};
+use caelestia_core::motionwm::{
+    app_category_icon, window_category_icon, MotionWmMonitorState, MotionWmState,
+};
 use caelestia_core::state::{
     AudioOutput, AudioState, BatteryState, BluetoothState, LockKeysState, MediaState, MediaTimeline, NetworkState,
     NotificationItem, OsdKind, PopoutKind, SysGaugesState, TrayIconInfo, WeatherState,
@@ -60,6 +63,10 @@ pub enum BarHitAction {
     TrayIcon(usize),
     TrayOverflow,
     Clock,
+    Weather,
+    Sysmon,
+    Notifications,
+    Media,
     Status(PopoutKind),
     KeepAwake,
     Power,
@@ -70,6 +77,12 @@ pub struct HitRegion {
     pub rect: RectF,
     pub action: BarHitAction,
     pub center_y: f32,
+}
+
+impl HitRegion {
+    pub fn center_x(&self) -> f32 {
+        self.rect.x + self.rect.w * 0.5
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -126,6 +139,15 @@ pub enum PanelClickAction {
     MediaSelectSession { app_id: String, occurrence: usize },
     /// Cycles through active SMTC media sessions (`+1` next, `-1` previous).
     MediaCycleSession(i8),
+    /// Switches the active section in the standalone Settings window.
+    SettingsNav(u8),
+    /// Closes the standalone Settings window.
+    CloseSettings,
+    /// Resets bar & appearance settings back to defaults.
+    ResetDefaults,
+    /// Opens a documentation or project URL in the default browser.
+    #[allow(dead_code)]
+    OpenExternalUrl(&'static str),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -200,22 +222,28 @@ fn col(c: Rgba) -> D2D1_COLOR_F {
     D2D1_COLOR_F { r: f[0], g: f[1], b: f[2], a: f[3] }
 }
 
+type BrushEntries = (usize, Vec<(u32, ID2D1SolidColorBrush)>);
+
 thread_local! {
-    static BRUSH_CACHE: RefCell<Option<(usize, Vec<(u32, ID2D1SolidColorBrush)>)>> =
-        const { RefCell::new(None) };
+    static BRUSH_CACHE: RefCell<Option<BrushEntries>> = const { RefCell::new(None) };
+    static BRUSH_POOL: RefCell<Vec<(u32, ID2D1SolidColorBrush)>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Scopes per-ARGB solid color brushes to a single paint call so no COM brush
 /// reference ever outlives `EndDraw` or the borrowed `ID2D1DeviceContext`.
+/// The backing `Vec` allocation is pooled per thread to eliminate per-frame heap churn.
 struct BrushScope {
-    prev: Option<(usize, Vec<(u32, ID2D1SolidColorBrush)>)>,
+    prev: Option<BrushEntries>,
 }
 
 impl BrushScope {
     fn enter(dc: &ID2D1DeviceContext) -> Self {
-        let prev = BRUSH_CACHE.with(|cell| {
-            cell.borrow_mut().replace((dc.as_raw() as usize, Vec::with_capacity(24)))
-        });
+        let mut buf = BRUSH_POOL.with(|pool| std::mem::take(&mut *pool.borrow_mut()));
+        buf.clear();
+        if buf.capacity() < 24 {
+            buf.reserve(24 - buf.capacity());
+        }
+        let prev = BRUSH_CACHE.with(|cell| cell.borrow_mut().replace((dc.as_raw() as usize, buf)));
         Self { prev }
     }
 }
@@ -223,9 +251,17 @@ impl BrushScope {
 impl Drop for BrushScope {
     fn drop(&mut self) {
         let prev = self.prev.take();
-        BRUSH_CACHE.with(|cell| {
-            *cell.borrow_mut() = prev;
-        });
+        let finished = BRUSH_CACHE.with(|cell| std::mem::replace(&mut *cell.borrow_mut(), prev));
+        if let Some((_, mut buf)) = finished {
+            // Drop every COM brush reference before returning the empty backing buffer.
+            buf.clear();
+            BRUSH_POOL.with(|pool| {
+                let mut p = pool.borrow_mut();
+                if buf.capacity() > p.capacity() {
+                    *p = buf;
+                }
+            });
+        }
     }
 }
 
@@ -262,6 +298,94 @@ fn rrect(r: RectF, radius: f32) -> D2D1_ROUNDED_RECT {
     D2D1_ROUNDED_RECT { rect: rect_d2d(r), radiusX: radius, radiusY: radius }
 }
 
+#[inline]
+fn fill_rr(dc: &ID2D1DeviceContext, r: RectF, rad: f32, c: Rgba) -> Result<()> {
+    let br = brush(dc, c)?;
+    unsafe { dc.FillRoundedRectangle(&rrect(r, rad), &br) };
+    Ok(())
+}
+
+#[inline]
+fn fill_rr_with(dc: &ID2D1DeviceContext, r: RectF, rad: f32, br: &windows::Win32::Graphics::Direct2D::ID2D1Brush) {
+    unsafe { dc.FillRoundedRectangle(&rrect(r, rad), br) };
+}
+
+#[inline]
+fn fill_ellipse(dc: &ID2D1DeviceContext, cx: f32, cy: f32, rx: f32, ry: f32, c: Rgba) -> Result<()> {
+    let br = brush(dc, c)?;
+    unsafe { dc.FillEllipse(&D2D1_ELLIPSE { point: Vector2::new(cx, cy), radiusX: rx, radiusY: ry }, &br) };
+    Ok(())
+}
+
+#[inline]
+fn linear_brush(
+    dc: &ID2D1DeviceContext,
+    cache: &RenderCache,
+    start: Vector2,
+    end: Vector2,
+    stops: &[D2D1_GRADIENT_STOP],
+) -> Result<windows::Win32::Graphics::Direct2D::ID2D1LinearGradientBrush> {
+    let ramp = cache.ramp(dc, stops)?;
+    unsafe {
+        dc.CreateLinearGradientBrush(
+            &windows::Win32::Graphics::Direct2D::D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                startPoint: start,
+                endPoint: end,
+            },
+            None,
+            &ramp,
+        )
+    }
+}
+
+#[inline]
+fn radial_brush(
+    dc: &ID2D1DeviceContext,
+    cache: &RenderCache,
+    center: Vector2,
+    radius: f32,
+    stops: &[D2D1_GRADIENT_STOP],
+) -> Result<windows::Win32::Graphics::Direct2D::ID2D1RadialGradientBrush> {
+    let ramp = cache.ramp(dc, stops)?;
+    unsafe {
+        dc.CreateRadialGradientBrush(
+            &windows::Win32::Graphics::Direct2D::D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
+                center,
+                gradientOriginOffset: Vector2::new(0.0, 0.0),
+                radiusX: radius,
+                radiusY: radius,
+            },
+            None,
+            &ramp,
+        )
+    }
+}
+
+#[inline]
+fn draw_icon(dc: &ID2D1DeviceContext, fonts: &FontEngine, glyph: &str, size_px: f32, r: RectF, c: Rgba) -> Result<()> {
+    draw_text(
+        dc, fonts, glyph, FAMILY_ICONS, size_px, FontEngine::weight_normal(),
+        DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, r, c, false,
+    )
+}
+
+#[inline]
+fn draw_centered_text(
+    dc: &ID2D1DeviceContext,
+    fonts: &FontEngine,
+    text: &str,
+    family: PCWSTR,
+    size_px: f32,
+    weight: windows::Win32::Graphics::DirectWrite::DWRITE_FONT_WEIGHT,
+    r: RectF,
+    c: Rgba,
+) -> Result<()> {
+    draw_text(
+        dc, fonts, text, family, size_px, weight,
+        DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, r, c, false,
+    )
+}
+
 fn draw_text(
     dc: &ID2D1DeviceContext,
     fonts: &FontEngine,
@@ -287,6 +411,158 @@ fn draw_text(
     Ok(())
 }
 
+/// Linear channel interpolation between two `Rgba` colors (`t` clamped to `0..=1`).
+#[inline]
+pub(crate) fn mix_rgba(a: Rgba, b: Rgba, t: f32) -> Rgba {
+    let t = t.clamp(0.0, 1.0);
+    let ch = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round().clamp(0.0, 255.0) as u8;
+    Rgba::new(ch(a.r, b.r), ch(a.g, b.g), ch(a.b, b.b), ch(a.a, b.a))
+}
+
+/// Fixed-capacity UTF-8 stack buffer implementing `std::fmt::Write` (zero heap allocation).
+pub(crate) struct StackBuf<const N: usize> {
+    buf: [u8; N],
+    len: usize,
+}
+
+impl<const N: usize> StackBuf<N> {
+    #[inline]
+    pub(crate) const fn new() -> Self {
+        Self { buf: [0; N], len: 0 }
+    }
+
+    #[inline]
+    pub(crate) fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.buf[..self.len]).unwrap_or("")
+    }
+}
+
+impl<const N: usize> std::fmt::Write for StackBuf<N> {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        let mut n = s.len().min(N.saturating_sub(self.len));
+        while n > 0 && !s.is_char_boundary(n) {
+            n -= 1;
+        }
+        self.buf[self.len..self.len + n].copy_from_slice(&s.as_bytes()[..n]);
+        self.len += n;
+        Ok(())
+    }
+}
+
+/// Format into a stack buffer with `format_args!` and zero heap allocation.
+macro_rules! stack_fmt {
+    ($n:expr, $($arg:tt)*) => {{
+        let mut _sb = $crate::render::draw::StackBuf::<$n>::new();
+        let _ = ::std::fmt::Write::write_fmt(&mut _sb, format_args!($($arg)*));
+        _sb
+    }};
+}
+#[allow(unused_imports)]
+pub(crate) use stack_fmt;
+
+// ============================================================================
+// Zero-allocation stack formatters shared by bar, marks, workspaces & dashboard
+// ============================================================================
+
+const SHORT_MONTHS: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+const WEEKDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+
+#[inline]
+fn clock_hour(hour24: u16, is_24h: bool) -> u16 {
+    if is_24h { hour24 } else { match hour24 % 12 { 0 => 12, h => h } }
+}
+
+#[inline]
+fn fmt_clock_time(st: &windows::Win32::Foundation::SYSTEMTIME, is_24h: bool, show_secs: bool) -> StackBuf<12> {
+    let h = clock_hour(st.wHour, is_24h);
+    if show_secs { stack_fmt!(12, "{h:02}:{:02}:{:02}", st.wMinute, st.wSecond) } else { stack_fmt!(12, "{h:02}:{:02}", st.wMinute) }
+}
+
+#[inline]
+fn fmt_month_day(st: &windows::Win32::Foundation::SYSTEMTIME, include_weekday: bool) -> StackBuf<20> {
+    let mon = SHORT_MONTHS.get(st.wMonth.saturating_sub(1) as usize).copied().unwrap_or("");
+    if include_weekday {
+        let wd = WEEKDAYS.get(st.wDayOfWeek as usize).copied().unwrap_or("");
+        stack_fmt!(20, "{wd}, {} {mon}", st.wDay)
+    } else {
+        stack_fmt!(20, "{mon} {}", st.wDay)
+    }
+}
+
+#[inline]
+fn fmt_temp(temp_c: f32) -> StackBuf<12> {
+    let rounded = if temp_c.is_finite() { temp_c.round() as i32 } else { 0 };
+    stack_fmt!(12, "{rounded}°")
+}
+
+#[inline]
+fn weather_glyph(w: &WeatherState) -> &'static str {
+    match (w.night, w.wmo_code) {
+        (true, 0 | 1) => "clear_night",
+        (true, 2) => "partly_cloudy_night",
+        _ => wmo_icon(w.wmo_code),
+    }
+}
+
+#[inline]
+fn ram_pct(g: &SysGaugesState) -> f32 {
+    if g.ram_total_gb > 0.01 { (g.ram_used_gb / g.ram_total_gb * 100.0).clamp(0.0, 100.0) } else { 0.0 }
+}
+
+fn collect_visible_status(snap: &RenderSnapshot<'_>, out: &mut [&'static str; 8]) -> usize {
+    let mut n = 0usize;
+    if snap.keep_awake && n < out.len() {
+        out[n] = "keep_awake";
+        n += 1;
+    }
+    for s in &snap.config.bar.status_icons {
+        if n >= out.len() {
+            break;
+        }
+        let id = match s.as_str() {
+            "lock_status" if snap.lock_keys.caps_lock || snap.lock_keys.num_lock => "lock_status",
+            "audio" => "audio",
+            "microphone" => "microphone",
+            "network" => "network",
+            "bluetooth" => "bluetooth",
+            "battery" if snap.battery.present => "battery",
+            _ => continue,
+        };
+        out[n] = id;
+        n += 1;
+    }
+    n
+}
+
+fn status_icon_meta(id: &str, snap: &RenderSnapshot<'_>, island_tone: bool) -> (&'static str, PopoutKind, Rgba) {
+    let pal = snap.palette;
+    let (glyph, pop) = match id {
+        "lock_status" => ("keyboard_capslock", PopoutKind::None),
+        "keep_awake" => ("coffee", PopoutKind::None),
+        "audio" => (volume_icon(snap.audio.volume, snap.audio.muted), PopoutKind::Audio),
+        "microphone" => (if snap.audio.mic_muted { "mic_off" } else { "mic" }, PopoutKind::Audio),
+        "network" => (network_icon(snap.network), PopoutKind::Network),
+        "bluetooth" => (if snap.bluetooth.powered { "bluetooth" } else { "bluetooth_disabled" }, PopoutKind::Bluetooth),
+        "battery" => (battery_icon(snap.battery), PopoutKind::Battery),
+        _ => ("circle", PopoutKind::None),
+    };
+    let color = if (id == "audio" && snap.audio.muted)
+        || (id == "microphone" && snap.audio.mic_muted)
+        || (id == "battery" && snap.battery.percent <= 20 && !snap.battery.charging)
+    {
+        pal.error
+    } else if id == "keep_awake" {
+        pal.primary
+    } else if island_tone {
+        pal.on_surface
+    } else {
+        pal.secondary
+    };
+    (glyph, pop, color)
+}
+
 type BitmapSource = (u32, u32, Vec<u8>);
 
 /// GPU resources kept per monitor. Rebuilt with the host when the graphics device changes.
@@ -304,6 +580,11 @@ pub struct RenderCache {
     mountains: OnceCell<ID2D1Bitmap1>,
     harbor: OnceCell<ID2D1Bitmap1>,
     round_stroke: OnceCell<ID2D1StrokeStyle>,
+    dashed_stroke: OnceCell<ID2D1StrokeStyle>,
+    play_triangle: OnceCell<ID2D1PathGeometry>,
+    unit_star: OnceCell<ID2D1PathGeometry>,
+    unit_bolt: OnceCell<ID2D1PathGeometry>,
+    unit_crescent: OnceCell<ID2D1PathGeometry>,
 }
 
 pub fn profile_pixels() -> Option<&'static (u32, u32, Vec<u8>)> {
@@ -331,6 +612,115 @@ impl RenderCache {
         };
         let style = unsafe { dc.GetFactory()?.CreateStrokeStyle(&props, None)? };
         Ok(self.round_stroke.get_or_init(|| style))
+    }
+
+    fn dashed_stroke(&self, dc: &ID2D1DeviceContext) -> Result<&ID2D1StrokeStyle> {
+        if let Some(style) = self.dashed_stroke.get() {
+            return Ok(style);
+        }
+        let props = D2D1_STROKE_STYLE_PROPERTIES {
+            dashStyle: D2D1_DASH_STYLE_CUSTOM,
+            ..Default::default()
+        };
+        let style = unsafe { dc.GetFactory()?.CreateStrokeStyle(&props, Some(&[4.0, 4.0]))? };
+        Ok(self.dashed_stroke.get_or_init(|| style))
+    }
+
+    /// Cached unit right-pointing play triangle centered around origin (vertices at `(-0.34, ±0.46)` and `(0.48, 0)`).
+    fn play_triangle(&self, dc: &ID2D1DeviceContext) -> Result<&ID2D1PathGeometry> {
+        if let Some(geo) = self.play_triangle.get() {
+            return Ok(geo);
+        }
+        let path = unsafe {
+            let path = dc.GetFactory()?.CreatePathGeometry()?;
+            let sink = path.Open()?;
+            sink.BeginFigure(Vector2::new(-0.34, -0.46), D2D1_FIGURE_BEGIN_FILLED);
+            sink.AddLine(Vector2::new(0.48, 0.0));
+            sink.AddLine(Vector2::new(-0.34, 0.46));
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            sink.Close()?;
+            path
+        };
+        Ok(self.play_triangle.get_or_init(|| path))
+    }
+
+    fn unit_star(&self, dc: &ID2D1DeviceContext) -> Result<&ID2D1PathGeometry> {
+        if let Some(geo) = self.unit_star.get() {
+            return Ok(geo);
+        }
+        let path = unsafe {
+            let path = dc.GetFactory()?.CreatePathGeometry()?;
+            let sink = path.Open()?;
+            let inner = 0.18;
+            sink.BeginFigure(Vector2::new(0.0, -1.0), D2D1_FIGURE_BEGIN_FILLED);
+            sink.AddQuadraticBezier(&D2D1_QUADRATIC_BEZIER_SEGMENT {
+                point1: Vector2::new(inner, -inner),
+                point2: Vector2::new(1.0, 0.0),
+            });
+            sink.AddQuadraticBezier(&D2D1_QUADRATIC_BEZIER_SEGMENT {
+                point1: Vector2::new(inner, inner),
+                point2: Vector2::new(0.0, 1.0),
+            });
+            sink.AddQuadraticBezier(&D2D1_QUADRATIC_BEZIER_SEGMENT {
+                point1: Vector2::new(-inner, inner),
+                point2: Vector2::new(-1.0, 0.0),
+            });
+            sink.AddQuadraticBezier(&D2D1_QUADRATIC_BEZIER_SEGMENT {
+                point1: Vector2::new(-inner, -inner),
+                point2: Vector2::new(0.0, -1.0),
+            });
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            sink.Close()?;
+            path
+        };
+        Ok(self.unit_star.get_or_init(|| path))
+    }
+
+    fn unit_bolt(&self, dc: &ID2D1DeviceContext) -> Result<&ID2D1PathGeometry> {
+        if let Some(geo) = self.unit_bolt.get() {
+            return Ok(geo);
+        }
+        let path = unsafe {
+            let path = dc.GetFactory()?.CreatePathGeometry()?;
+            let sink = path.Open()?;
+            let hw = 0.31;
+            let hh = 0.5;
+            sink.BeginFigure(Vector2::new(hw * 0.28, -hh), D2D1_FIGURE_BEGIN_FILLED);
+            sink.AddLine(Vector2::new(-hw, hh * 0.08));
+            sink.AddLine(Vector2::new(-hw * 0.06, hh * 0.08));
+            sink.AddLine(Vector2::new(-hw * 0.28, hh));
+            sink.AddLine(Vector2::new(hw, -hh * 0.08));
+            sink.AddLine(Vector2::new(hw * 0.06, -hh * 0.08));
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            sink.Close()?;
+            path
+        };
+        Ok(self.unit_bolt.get_or_init(|| path))
+    }
+
+    fn unit_crescent(&self, dc: &ID2D1DeviceContext) -> Result<&ID2D1PathGeometry> {
+        if let Some(geo) = self.unit_crescent.get() {
+            return Ok(geo);
+        }
+        let path = unsafe {
+            let factory = dc.GetFactory()?;
+            let outer = factory.CreateEllipseGeometry(&D2D1_ELLIPSE {
+                point: Vector2::new(-0.04 / 0.42, 0.02 / 0.42),
+                radiusX: 1.0,
+                radiusY: 1.0,
+            })?;
+            let cutout = factory.CreateEllipseGeometry(&D2D1_ELLIPSE {
+                point: Vector2::new(0.42, -0.34),
+                radiusX: 0.84,
+                radiusY: 0.84,
+            })?;
+            let crescent = factory.CreatePathGeometry()?;
+            let sink = crescent.Open()?;
+            outer.CombineWithGeometry(&cutout, D2D1_COMBINE_MODE_EXCLUDE, None, 0.02, &sink)?;
+            sink.Close()?;
+            crescent
+        };
+        Ok(self.unit_crescent.get_or_init(|| path))
     }
 
     pub fn clear_album(&mut self) {
@@ -445,12 +835,13 @@ fn draw_bitmap(dc: &ID2D1DeviceContext, bmp: &ID2D1Bitmap1, dst: RectF) -> Resul
 // ============================================================================
 
 const INLINE_TRAY_LIMIT: usize = 4;
+pub const HORIZ_TRAY_LIMIT: usize = 6;
 
-pub fn tray_bar_changed(old: &[TrayIconInfo], new: &[TrayIconInfo]) -> bool {
-    // Only the first tiles and overflow indicator are visible here. Clicks
-    // resolve their index against the latest snapshot, even without a redraw.
-    old.len().min(INLINE_TRAY_LIMIT + 1) != new.len().min(INLINE_TRAY_LIMIT + 1)
-        || old.iter().zip(new).take(INLINE_TRAY_LIMIT).any(|(a, b)| {
+pub fn tray_bar_changed(old: &[TrayIconInfo], new: &[TrayIconInfo], horizontal: bool) -> bool {
+    let limit = if horizontal { HORIZ_TRAY_LIMIT } else { INLINE_TRAY_LIMIT };
+    // Only the first `limit` tiles and overflow indicator are visible on the bar.
+    old.len().min(limit + 1) != new.len().min(limit + 1)
+        || old.iter().zip(new).take(limit).any(|(a, b)| {
             match (&a.icon_bgra, &b.icon_bgra) {
                 (Some(a), Some(b)) => !std::sync::Arc::ptr_eq(a, b),
                 (None, None) => false,
@@ -459,15 +850,146 @@ pub fn tray_bar_changed(old: &[TrayIconInfo], new: &[TrayIconInfo]) -> bool {
         })
 }
 
-/// Layout shared by the static bar and its two animated overlays.
+/// Layout shared by the static bar and its animated overlays.
 #[derive(Default)]
 pub struct BarLayers {
     pub highlights: Vec<(RectF, Rgba)>,
     pub workspace: Option<WorkspaceInk>,
+    /// Content-hugging floating capsule rect when `bar.style == "island"`.
+    pub island_capsule: Option<RectF>,
+    /// Dynamic frosted-glass rounded pills `(rect, corner_radius_px)` for any borderless bar style
+    /// (`island`, `floating`, `edge`, `islands`, `pills`, `notch`).
+    pub glass_pills: Vec<(RectF, f32)>,
+    /// True when bar hover highlights should sit BELOW `bar_visual` so foreground icons/text stay
+    /// razor-sharp (used on borderless capsule styles without opaque tonal sub-containers).
+    pub highlights_below_bar: bool,
+    /// Bar-local bounds of the dedicated 60 FPS audio visualizer overlay, when active.
+    pub visualizer_rect: Option<RectF>,
+    /// True when the visualizer slot is laid out horizontally (top/bottom bar).
+    pub visualizer_horizontal: bool,
 }
 
+pub(super) mod bar_marks;
+pub(super) mod bar_horizontal;
+pub mod bar_visualizer;
+pub mod settings_hub;
 mod workspaces;
 use workspaces::WorkspaceInk;
+
+/// Default floating left capsule bounds for Oyasumi-inspired `"island"` bar style.
+pub fn island_pill_rect(bar_w: f32, mon_h: f32, scale: f32, compact: bool) -> RectF {
+    let gap_x = (if compact { 4.5 } else { 7.0 }) * scale;
+    let gap_y = (if compact { 6.0 } else { 10.0 }) * scale;
+    let w = (bar_w - 2.0 * gap_x).max(20.0 * scale);
+    let h = (mon_h - 2.0 * gap_y).max(w);
+    RectF::new(gap_x, gap_y, w, h)
+}
+
+/// Dispatches bar rendering across all 4 screen edges (`Left`/`Right` vertical, `Top`/`Bottom` horizontal).
+#[allow(clippy::too_many_arguments)]
+pub fn draw_bar_for_position(
+    dc: &ID2D1DeviceContext,
+    offset: POINT,
+    fonts: &FontEngine,
+    cache: &RenderCache,
+    snap: &RenderSnapshot<'_>,
+    device_name: &str,
+    surface_w_px: f32,
+    surface_h_px: f32,
+    scale: f32,
+    compact: bool,
+    modules: &[String],
+    ws_trail: &mut WorkspaceTrailAnim,
+    layers: Option<&mut BarLayers>,
+    out_hits: &mut Vec<HitRegion>,
+) -> Result<()> {
+    let f = if snap.config.bar.bar_position().is_horizontal() {
+        bar_horizontal::draw_bar_horizontal
+    } else {
+        draw_bar
+    };
+    f(dc, offset, fonts, cache, snap, device_name, surface_w_px, surface_h_px, scale, compact, modules, ws_trail, layers, out_hits)
+}
+
+fn draw_glass_pill(
+    dc: &ID2D1DeviceContext,
+    rect: RectF,
+    radius: f32,
+    pal: &M3DarkPalette,
+    surface_opacity: f32,
+    scale: f32,
+    has_layers: bool,
+    glass_pills: &mut Vec<(RectF, f32)>,
+) -> Result<()> {
+    let rad = radius.min(rect.w * 0.5).min(rect.h * 0.5).max(0.0);
+    if !has_layers {
+        fill_rr(dc, rect, rad, pal.surface.with_alpha(surface_opacity))?;
+    }
+    let half = 0.5 * scale;
+    let rim_rect = RectF::new(rect.x + half, rect.y + half, (rect.w - scale).max(1.0), (rect.h - scale).max(1.0));
+    let rim = brush(dc, pal.on_surface.with_alpha(0.13))?;
+    unsafe { dc.DrawRoundedRectangle(&rrect(rim_rect, (rad - half).max(0.0)), &rim, scale, None) };
+    glass_pills.push((rect, rad));
+    Ok(())
+}
+
+/// Screen-edge-attached notch geometry (flat against `pos`, rounded on inner corners).
+/// `rim_half = None` builds a closed filled path; `Some(half)` builds an open rim path.
+fn build_notch_path(dc: &ID2D1DeviceContext, r: RectF, inner_rad: f32, pos: BarPosition, rim_half: Option<f32>) -> Result<ID2D1PathGeometry> {
+    let half = rim_half.unwrap_or(0.0);
+    let max_rad = if pos.is_horizontal() { (r.w * 0.48).min(r.h * 0.95) } else { (r.w * 0.95).min(r.h * 0.48) };
+    let rad = (inner_rad - half).clamp(0.0, max_rad);
+    let sz = windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_F { width: rad, height: rad };
+    let (lx, rx, ty, by) = (r.x + half, r.right() - half, r.y + half, r.bottom() - half);
+    let v = Vector2::new;
+    let pts = match pos {
+        BarPosition::Right => [v(r.right(), by), v(lx + rad, by), v(lx, by - rad), v(lx, ty + rad), v(lx + rad, ty), v(r.right(), ty)],
+        BarPosition::Left => [v(r.x, ty), v(rx - rad, ty), v(rx, ty + rad), v(rx, by - rad), v(rx - rad, by), v(r.x, by)],
+        BarPosition::Bottom => [v(lx, r.bottom()), v(lx, ty + rad), v(lx + rad, ty), v(rx - rad, ty), v(rx, ty + rad), v(rx, r.bottom())],
+        BarPosition::Top => [v(rx, r.y), v(rx, by - rad), v(rx - rad, by), v(lx + rad, by), v(lx, by - rad), v(lx, r.y)],
+    };
+    let (geo, is_rim) = (unsafe { dc.GetFactory()?.CreatePathGeometry()? }, rim_half.is_some());
+    let sink = unsafe { geo.Open()? };
+    unsafe {
+        sink.BeginFigure(pts[0], if is_rim { D2D1_FIGURE_BEGIN_HOLLOW } else { D2D1_FIGURE_BEGIN_FILLED });
+        sink.AddLine(pts[1]);
+        for i in [2, 4] {
+            sink.AddArc(&D2D1_ARC_SEGMENT { point: pts[i], size: sz, rotationAngle: 0.0, sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE, arcSize: D2D1_ARC_SIZE_SMALL });
+            sink.AddLine(pts[i + 1]);
+        }
+        sink.EndFigure(if is_rim { D2D1_FIGURE_END_OPEN } else { D2D1_FIGURE_END_CLOSED });
+        sink.Close()?;
+    }
+    Ok(geo)
+}
+
+/// Crisp 1px hairline rim drawn around borderless floating panels so popouts,
+/// dashboard, session, OSD, and notifications visually match floating bar pills.
+fn draw_floating_card_rim(
+    dc: &ID2D1DeviceContext,
+    w: f32,
+    h: f32,
+    scale: f32,
+    snap: &RenderSnapshot<'_>,
+) -> Result<()> {
+    if (snap.config.bar.bar_style().has_frame() && snap.config.bar.bar_position() == BarPosition::Left)
+        || w < 4.0
+        || h < 4.0
+    {
+        return Ok(());
+    }
+    let rad = (snap.config.appearance.panel_rounding_dp * scale)
+        .min(w * 0.5)
+        .min(h * 0.5)
+        .max(0.0);
+    let half = 0.5 * scale;
+    let rim_rect = RectF::new(half, half, (w - scale).max(1.0), (h - scale).max(1.0));
+    let rim = brush(dc, snap.palette.on_surface.with_alpha(0.13))?;
+    unsafe {
+        dc.DrawRoundedRectangle(&rrect(rim_rect, (rad - half).max(0.0)), &rim, scale, None);
+    }
+    Ok(())
+}
 
 pub fn draw_bar(
     dc: &ID2D1DeviceContext,
@@ -485,13 +1007,83 @@ pub fn draw_bar(
     layers: Option<&mut BarLayers>,
     out_hits: &mut Vec<HitRegion>,
 ) -> Result<()> {
+    draw_bar_inner(
+        dc, offset, fonts, cache, snap, device_name, bar_w_px, mon_h_px, scale, compact, modules,
+        ws_trail, layers, out_hits, 0,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_bar_inner(
+    dc: &ID2D1DeviceContext,
+    offset: POINT,
+    fonts: &FontEngine,
+    cache: &RenderCache,
+    snap: &RenderSnapshot<'_>,
+    device_name: &str,
+    bar_w_px: f32,
+    mon_h_px: f32,
+    scale: f32,
+    compact: bool,
+    modules: &[String],
+    ws_trail: &mut WorkspaceTrailAnim,
+    layers: Option<&mut BarLayers>,
+    out_hits: &mut Vec<HitRegion>,
+    depth: u8,
+) -> Result<()> {
     out_hits.clear();
     let pal = snap.palette;
     let dp = |v: f32| v * scale;
-    let inner_w = if compact { dp(30.0) } else { dp(40.0) }.min(bar_w_px - dp(8.0));
+    let style = snap.config.bar.bar_style();
+    let pos = snap.config.bar.bar_position();
+    let is_island = matches!(style, BarStyle::Island);
+    let island_tone = matches!(
+        style,
+        BarStyle::Island | BarStyle::Islands | BarStyle::Pills | BarStyle::Notch
+    );
+    let use_tonal_groups = matches!(style, BarStyle::Frame | BarStyle::Floating | BarStyle::Edge);
+    let gap_x = (snap.config.bar.pill_gap_dp.clamp(2.0, 12.0) * scale)
+        .min((bar_w_px - dp(24.0)).max(0.0) * 0.5);
+    let gap_y = (snap.config.bar.pill_gap_dp.clamp(2.0, 12.0) * scale)
+        .min((mon_h_px - dp(40.0)).max(0.0) * 0.5);
+    let cap_w = (bar_w_px - 2.0 * gap_x).max(dp(20.0));
+    let max_capsule = is_island.then(|| RectF::new(gap_x, gap_y, cap_w, (mon_h_px - 2.0 * gap_y).max(cap_w)));
+    // Cap inner_w by `scale` so dense workspace rescale passes strictly shrink WorkspaceInk height.
+    let scaled_cap = if compact { dp(30.0) } else { dp(40.0) };
+    let inner_w = if !style.has_frame() && !matches!(style, BarStyle::Edge) {
+        (cap_w - dp(6.0)).min(scaled_cap).max(dp(18.0))
+    } else {
+        scaled_cap.min((bar_w_px - dp(8.0)).max(dp(18.0)))
+    };
     let left_x = (bar_w_px - inner_w) * 0.5;
-    let v_pad = dp(16.0);
-    let mod_spacing = dp(12.0);
+    let is_pills = matches!(style, BarStyle::Pills);
+    let pill_pad_for = |module: &str| -> f32 {
+        if module == "clock" && (snap.config.bar.clock_pill || is_island) {
+            dp(8.0)
+        } else if matches!(module, "visualizer" | "media") {
+            dp(10.0)
+        } else {
+            dp(5.0)
+        }
+    };
+    let pill_slot_h = |module: &str, raw_h: f32| -> f32 {
+        if is_pills {
+            let p = pill_pad_for(module);
+            raw_h.max((cap_w - p * 2.0).max(0.0))
+        } else {
+            raw_h
+        }
+    };
+    let v_pad = if is_island {
+        dp(12.0)
+    } else if matches!(style, BarStyle::Islands | BarStyle::Notch) {
+        gap_y + dp(10.0)
+    } else if matches!(style, BarStyle::Floating | BarStyle::Pills) {
+        gap_y + dp(8.0)
+    } else {
+        dp(16.0)
+    };
+    let mod_spacing = dp(if is_pills { 15.0 } else if is_island { 8.0 } else { 12.0 });
     let pill_bg = pal.layer_surface(
         pal.surface_container,
         snap.config.appearance.surface_opacity,
@@ -501,31 +1093,24 @@ pub fn draw_bar(
 
     let monitor = snap.motionwm.monitors.get(device_name).filter(|m| !m.workspaces.is_empty());
     let mut workspace = None;
+    let mut visualizer_rect: Option<RectF> = None;
 
-    // Status icons enabled count
-    let mut visible_status: Vec<&str> = snap
-        .config
-        .bar
-        .status_icons
-        .iter()
-        .map(|s| s.as_str())
-        .filter(|&id| match id {
-            "lock_status" => snap.lock_keys.caps_lock || snap.lock_keys.num_lock,
-            "battery" => snap.battery.present,
-            _ => true,
-        })
-        .collect();
-    // Shown only while it is on, so it cannot be forgotten.
-    if snap.keep_awake {
-        visible_status.insert(0, "keep_awake");
-    }
-    let st_item_h = dp(23.0);
-    let st_gap = dp(6.0);
-    let st_pad = dp(10.0);
+    // Status icons enabled count (zero-alloc stack buffer)
+    let mut status_buf = [""; 8];
+    let status_len = collect_visible_status(snap, &mut status_buf);
+    let visible_status = &status_buf[..status_len];
+    let show_batt_pct = snap.config.bar.show_battery_pct || is_island;
+    let st_item_h = dp(if island_tone { 22.0 } else { 23.0 });
+    let st_batt_extra = if show_batt_pct && visible_status.contains(&"battery") { dp(8.0) } else { 0.0 };
+    let st_gap = dp(if island_tone { 5.0 } else { 6.0 });
+    let st_pad = dp(if use_tonal_groups { 10.0 } else { 3.0 });
     let status_h = if visible_status.is_empty() {
         0.0
     } else {
-        st_pad * 2.0 + visible_status.len() as f32 * st_item_h + (visible_status.len().saturating_sub(1)) as f32 * st_gap
+        st_pad * 2.0
+            + visible_status.len() as f32 * st_item_h
+            + st_batt_extra
+            + (visible_status.len().saturating_sub(1)) as f32 * st_gap
     };
 
     // Inline tray height (sleek compact icons matching upstream Caelestia TrayItem)
@@ -540,10 +1125,67 @@ pub fn draw_bar(
         dp(8.0) + rows as f32 * tray_item_sz + (rows.saturating_sub(1)) as f32 * tray_gap
     };
 
-    // Clock height
-    let clock_h = (if snap.config.bar.clock_show_icon && !compact { dp(22.0) } else { 0.0 })
-        + dp(38.0)
-        + if snap.config.bar.clock_show_seconds { dp(16.0) } else { 0.0 };
+    // Clock height (honors clock_pill & show_date toggles as well as Island mode).
+    // Vertical bars stack month/day and HH/MM so narrow bars (e.g. 42 dp Island) never clip with "...".
+    let use_clock_pill = snap.config.bar.clock_pill || is_island;
+    let show_clock_date = snap.config.bar.show_date && !compact;
+    let has_explicit_weather = modules.iter().any(|m| m == "weather");
+    let island_weather = is_island && !has_explicit_weather && snap.weather.loaded && !compact;
+    let pill_h = dp(if compact { 32.0 } else { 36.0 });
+    let clock_h = if use_clock_pill {
+        (if show_clock_date { dp(26.0) } else { 0.0 })
+            + pill_h
+            + dp(4.0)
+            + (if snap.config.bar.clock_show_seconds { dp(13.0) } else { 0.0 })
+            + (if island_weather { dp(30.0) } else { 0.0 })
+    } else {
+        (if snap.config.bar.clock_show_icon && !compact { dp(22.0) } else { 0.0 })
+            + dp(38.0)
+            + if snap.config.bar.clock_show_seconds { dp(16.0) } else { 0.0 }
+    };
+
+    let weather_h = if snap.weather.loaded { dp(32.0) } else { 0.0 };
+    let sysmon_h = dp(32.0);
+    let notif_h = dp(26.0);
+    let has_standalone_viz = modules.iter().any(|m| m == "visualizer");
+    let media_h = if snap.media.active {
+        if !has_standalone_viz && snap.media.playing {
+            dp(snap.config.bar.viz_width_dp.clamp(32.0, 88.0))
+        } else {
+            dp(26.0)
+        }
+    } else {
+        0.0
+    };
+    let viz_has_audio = snap.media.playing || snap.spectrum.iter().any(|&v| v.is_finite() && v > 0.012);
+    let viz_h = if snap.config.bar.viz_hide_when_silent && !viz_has_audio {
+        0.0
+    } else {
+        dp(if compact {
+            snap.config.bar.viz_width_dp.clamp(32.0, 68.0)
+        } else {
+            snap.config.bar.viz_width_dp.clamp(40.0, 120.0)
+        })
+    };
+
+    // Single height lookup shared by measurement and `mod_boxes` passes.
+    let raw_mod_h = |name: &str, ws_h: f32| -> Option<f32> {
+        let h = match name {
+            "logo" => dp(28.0),
+            "workspaces" => ws_h,
+            "tray" => tray_h,
+            "clock" => clock_h,
+            "weather" => weather_h,
+            "sysmon" => sysmon_h,
+            "notifications" => notif_h,
+            "media" => media_h,
+            "visualizer" => viz_h,
+            "status_icons" => status_h,
+            "power" => dp(32.0),
+            _ => return None,
+        };
+        (h > 0.0).then_some(h)
+    };
 
     // First pass: measure fixed modules so spacers & active_window share remaining height
     let mut fixed_h = 0.0f32;
@@ -551,73 +1193,99 @@ pub fn draw_bar(
     let mut non_empty_count = 0usize;
     let mut active_win_present = false;
     for m in modules {
-        match m.as_str() {
-            "spacer" => {
+        let name = m.as_str();
+        match name {
+            "spacer" if !is_island => {
                 spacer_count += 1;
                 non_empty_count += 1;
             }
-            "logo" => {
-                fixed_h += dp(28.0);
+            "active_window" if !is_island => {
+                active_win_present = true;
                 non_empty_count += 1;
             }
             "workspaces" => {
-                if let Some(ink) = monitor.and_then(|m| WorkspaceInk::layout(m, compact, inner_w, scale, pal)) {
-                    fixed_h += ink.bounds.h;
+                if let Some(ink) = monitor.and_then(|mon| {
+                    WorkspaceInk::layout_styled(
+                        mon, false, compact, inner_w, scale,
+                        snap.config.bar.ws_style(), snap.config.bar.workspace_max_icons,
+                        snap.config.bar.ws_anim(), pal,
+                    )
+                }) {
+                    fixed_h += pill_slot_h(name, ink.bounds.h);
                     workspace = Some(ink);
                     non_empty_count += 1;
                 } else {
                     ws_trail.reset();
                 }
             }
-            "active_window" => {
-                active_win_present = true;
-                non_empty_count += 1;
-            }
-            "tray" => {
-                if tray_h > 0.0 {
-                    fixed_h += tray_h;
+            _ => {
+                if let Some(h) = raw_mod_h(name, 0.0) {
+                    fixed_h += pill_slot_h(name, h);
                     non_empty_count += 1;
                 }
             }
-            "clock" => {
-                fixed_h += clock_h;
-                non_empty_count += 1;
-            }
-            "status_icons" => {
-                if status_h > 0.0 {
-                    fixed_h += status_h;
-                    non_empty_count += 1;
-                }
-            }
-            "power" => {
-                fixed_h += dp(32.0);
-                non_empty_count += 1;
-            }
-            _ => {}
         }
     }
 
     // Dense workspace lists on high-DPI laptops must leave room for power and
-    // status controls. Re-measure once at a fitting scale before drawing.
-    let minimum = fixed_h + 2. * v_pad + if active_win_present { dp(48.) } else { 0. };
-    if minimum > mon_h_px + 1. && mon_h_px > 0. {
-        return draw_bar(dc, offset, fonts, cache, snap, device_name, bar_w_px, mon_h_px,
-            scale * mon_h_px / minimum, compact, modules, ws_trail, layers, out_hits);
+    // status controls. Re-measure at most 4 times at a fitting scale before drawing.
+    let island_outer_margin = max_capsule.map_or(0.0, |c| c.y * 2.0);
+    let minimum = fixed_h + 2. * v_pad + island_outer_margin + if active_win_present { dp(48.) } else { 0. };
+    if depth < 4 && minimum > mon_h_px + 1. && mon_h_px > 0. {
+        let next_scale = (scale * mon_h_px / minimum).max(0.25);
+        if next_scale < scale * 0.995 {
+            return draw_bar_inner(
+                dc, offset, fonts, cache, snap, device_name, bar_w_px, mon_h_px,
+                next_scale, compact, modules, ws_trail, layers, out_hits, depth + 1,
+            );
+        }
     }
     let gaps = non_empty_count.saturating_sub(1) as f32;
-    let mod_spacing = mod_spacing.min(((mon_h_px - v_pad * 2. - fixed_h - dp(48.)) / gaps.max(1.)).max(0.));
+    let mod_spacing = if is_island {
+        mod_spacing
+    } else {
+        mod_spacing.min(((mon_h_px - v_pad * 2. - fixed_h - dp(48.)) / gaps.max(1.)).max(0.))
+    };
     let total_gaps = gaps * mod_spacing;
     let avail = (mon_h_px - v_pad * 2.0 - fixed_h - total_gaps).max(0.0);
-    let active_win_h = if active_win_present {
-        avail.min(dp(260.0)).max(dp(48.0).min(avail))
-    } else {
-        0.0
-    };
-    let spacer_h = if spacer_count > 0 {
-        ((avail - active_win_h).max(0.0)) / spacer_count as f32
-    } else {
-        0.0
-    };
+    let active_win_h = if active_win_present { avail.min(dp(260.0)).max(dp(48.0).min(avail)) } else { 0.0 };
+    let spacer_h = if spacer_count > 0 { ((avail - active_win_h).max(0.0)) / spacer_count as f32 } else { 0.0 };
+
+    // In island mode, shrink-wrap the floating capsule tightly around its modules and center vertically.
+    let island_content_h = fixed_h + total_gaps;
+    let capsule = max_capsule.map(|cap| {
+        let content_h = (island_content_h + v_pad * 2.0).max(cap.w).min(cap.h);
+        RectF::new(cap.x, ((mon_h_px - content_h) * 0.5).max(cap.y), cap.w, content_h)
+    });
+    let start_y = capsule.map_or(v_pad, |cap| {
+        if island_content_h + v_pad * 2.0 <= cap.h { cap.y + (cap.h - island_content_h) * 0.5 } else { cap.y + v_pad }
+    });
+    let ws_h = workspace.as_ref().map_or(0.0, |ink| ink.bounds.h);
+    let mut mod_boxes_buf = [(0usize, 0.0f32, 0.0f32, 0.0f32); 32];
+    let mut mod_boxes_len = 0usize;
+    let (mut py, mut zone) = (start_y, 0usize);
+    for m in modules {
+        let name = m.as_str();
+        if name == "spacer" {
+            if !is_island { py += spacer_h + mod_spacing; zone += 1; }
+        } else if name == "active_window" {
+            if !is_island {
+                if active_win_h >= dp(24.0) && mod_boxes_len < mod_boxes_buf.len() {
+                    mod_boxes_buf[mod_boxes_len] = (zone, py, active_win_h, pill_pad_for(name));
+                    mod_boxes_len += 1;
+                }
+                py += active_win_h + mod_spacing;
+            }
+        } else if let Some(raw_h) = raw_mod_h(name, ws_h) {
+            let h = pill_slot_h(name, raw_h);
+            if mod_boxes_len < mod_boxes_buf.len() {
+                mod_boxes_buf[mod_boxes_len] = (zone, py, h, pill_pad_for(name));
+                mod_boxes_len += 1;
+            }
+            py += h + mod_spacing;
+        }
+    }
+    let mod_boxes = &mod_boxes_buf[..mod_boxes_len];
 
     let _brushes = BrushScope::enter(dc);
     unsafe {
@@ -627,56 +1295,144 @@ pub fn draw_bar(
         dc.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
     }
 
-    let mut y = v_pad;
-    let mut highlights = Vec::with_capacity(out_hits.capacity());
-    let mut highlight = |i: usize, r: RectF, color: Rgba| {
-        debug_assert_eq!(i, highlights.len());
-        highlights.push((r, color));
-    };
+    let has_layers = layers.is_some();
+    let surface_opacity = snap.config.appearance.surface_opacity;
+    let mut glass_pills: Vec<(RectF, f32)> = Vec::new();
+    let mut notch_zone_x: Option<(usize, f32)> = None;
 
+    match style {
+        BarStyle::Frame => {
+            if pos != BarPosition::Left {
+                let bar_r = RectF::new(0.0, 0.0, bar_w_px, mon_h_px);
+                if !has_layers {
+                    let fill = brush(dc, pal.surface.with_alpha(surface_opacity))?;
+                    unsafe { dc.FillRectangle(&rect_d2d(bar_r), &fill) };
+                }
+                glass_pills.push((bar_r, 0.0));
+            }
+        }
+        BarStyle::Island => {
+            if let Some(cap) = capsule {
+                draw_glass_pill(dc, cap, cap.w * 0.5, pal, surface_opacity, scale, has_layers, &mut glass_pills)?;
+            }
+        }
+        BarStyle::Floating => {
+            let bar_r = RectF::new(gap_x, gap_y, cap_w, (mon_h_px - 2.0 * gap_y).max(cap_w));
+            draw_glass_pill(dc, bar_r, dp(14.0).min(cap_w * 0.5), pal, surface_opacity, scale, has_layers, &mut glass_pills)?;
+        }
+        BarStyle::Edge => {
+            let bar_r = RectF::new(0.0, 0.0, bar_w_px, mon_h_px);
+            if !has_layers {
+                let fill = brush(dc, pal.surface.with_alpha(surface_opacity))?;
+                unsafe { dc.FillRectangle(&rect_d2d(bar_r), &fill) };
+            }
+            let line_x = if matches!(pos, BarPosition::Right) { 0.5 * scale } else { bar_w_px - 0.5 * scale };
+            let div = brush(dc, pal.on_surface.with_alpha(0.12))?;
+            unsafe {
+                dc.DrawLine(Vector2::new(line_x, 0.0), Vector2::new(line_x, mon_h_px), &div, scale, None);
+            }
+            glass_pills.push((bar_r, 0.0));
+        }
+        BarStyle::Islands | BarStyle::Notch => {
+            let mut zones_buf = [(0usize, 0.0f32, 0.0f32); 8];
+            let mut zones_len = 0usize;
+            for &(z, py, ph, _) in mod_boxes {
+                if let Some(entry) = zones_buf[..zones_len].iter_mut().find(|e| e.0 == z) {
+                    entry.1 = entry.1.min(py);
+                    entry.2 = entry.2.max(py + ph);
+                } else if zones_len < zones_buf.len() {
+                    zones_buf[zones_len] = (z, py, py + ph);
+                    zones_len += 1;
+                }
+            }
+            let zones = &zones_buf[..zones_len];
+            let mid_zone = if zones.len() >= 3 { zones[1].0 } else { zones.first().map_or(0, |z| z.0) };
+            for &(z, y0, y1) in zones {
+                let pad = dp(10.0);
+                let top = (y0 - pad).max(gap_y);
+                let bot = (y1 + pad).min(mon_h_px - gap_y);
+                let h = (bot - top).max(cap_w);
+                if matches!(style, BarStyle::Notch) && z == mid_zone {
+                    let nw = (bar_w_px - gap_x * 0.35).max(cap_w);
+                    let nx = if matches!(pos, BarPosition::Right) { bar_w_px - nw } else { 0.0 };
+                    let nr = RectF::new(nx, top, nw, h);
+                    let inner_rad = dp(16.0).min(nw * 0.55).min(h * 0.25);
+                    let geo = build_notch_path(dc, nr, inner_rad, pos, None)?;
+                    if !has_layers {
+                        let fill = brush(dc, pal.surface.with_alpha(surface_opacity))?;
+                        unsafe { dc.FillGeometry(&geo, &fill, None) };
+                    }
+                    let rim_geo = build_notch_path(dc, nr, inner_rad, pos, Some(0.5 * scale))?;
+                    let rim = brush(dc, pal.on_surface.with_alpha(0.13))?;
+                    unsafe { dc.DrawGeometry(&rim_geo, &rim, scale, None) };
+                    let glass_r = if matches!(pos, BarPosition::Right) {
+                        RectF::new(nr.x, nr.y, nr.w + inner_rad, nr.h)
+                    } else {
+                        RectF::new(nr.x - inner_rad, nr.y, nr.w + inner_rad, nr.h)
+                    };
+                    glass_pills.push((glass_r, inner_rad));
+                    notch_zone_x = Some((z, nr.x + (nr.w - inner_w) * 0.5));
+                } else {
+                    let pr = RectF::new(gap_x, top, cap_w, h);
+                    draw_glass_pill(dc, pr, cap_w * 0.5, pal, surface_opacity, scale, has_layers, &mut glass_pills)?;
+                }
+            }
+        }
+        BarStyle::Pills => {
+            for &(_, py, ph, pad) in mod_boxes {
+                let center = py + ph * 0.5;
+                let h = (ph + pad * 2.0)
+                    .max(cap_w)
+                    .min((mon_h_px - gap_y * 2.0).max(1.0));
+                let top = (center - h * 0.5).clamp(gap_y, (mon_h_px - gap_y - h).max(gap_y));
+                let pr = RectF::new(gap_x, top, cap_w, h);
+                draw_glass_pill(dc, pr, cap_w * 0.5, pal, surface_opacity, scale, has_layers, &mut glass_pills)?;
+            }
+        }
+    }
+
+    let mut highlights = Vec::with_capacity(out_hits.capacity());
+    let mut push_hit = |hy: f32, hh: f32, action: BarHitAction| {
+        out_hits.push(HitRegion { rect: RectF::new(0.0, hy, bar_w_px, hh), action, center_y: hy + hh * 0.5 });
+    };
+    let mut highlight = |r: RectF, color: Rgba| highlights.push((r, color));
+
+    let (mut y, mut cur_zone) = (start_y, 0usize);
     for m in modules {
-        match m.as_str() {
-            "spacer" => {
+        let left_x = notch_zone_x.filter(|(z, _)| *z == cur_zone).map_or(left_x, |(_, nx)| nx);
+        let name = m.as_str();
+        let slot_for = |raw_h: f32| {
+            let slot_h = pill_slot_h(name, raw_h);
+            (slot_h, RectF::new(left_x, y + (slot_h - raw_h) * 0.5, inner_w, raw_h))
+        };
+        match name {
+            "spacer" if !is_island => {
                 y += spacer_h + mod_spacing;
+                cur_zone += 1;
             }
             "logo" => {
-                let r = RectF::new(left_x, y, inner_w, dp(28.0));
-                highlight(out_hits.len(), r, pal.primary);
-                draw_text(
-                    dc, fonts, "auto_awesome", FAMILY_ICONS, dp(20.0),
-                    FontEngine::weight_normal(),
-                    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-                    r, pal.primary, false,
-                )?;
-                out_hits.push(HitRegion {
-                    rect: RectF::new(0.0, y, bar_w_px, r.h),
-                    action: BarHitAction::Logo,
-                    center_y: y + r.h * 0.5,
-                });
-                y += r.h + mod_spacing;
+                let (slot_h, r) = slot_for(dp(28.0));
+                highlight(r, pal.primary);
+                bar_marks::draw_bar_logo(dc, cache, fonts, r, scale, compact, snap.config.bar.logo_kind(), &snap.config.bar.logo_color, pal)?;
+                push_hit(y, slot_h, BarHitAction::Logo);
+                y += slot_h + mod_spacing;
             }
             "workspaces" => {
                 let (Some(ink), Some(m)) = (workspace.as_mut(), monitor) else { continue };
-                let ws_pill_h = ink.bounds.h;
-                let pill = RectF::new(left_x, y, inner_w, ws_pill_h);
-                let bg = brush(dc, pill_bg)?;
-                unsafe { dc.FillRoundedRectangle(&rrect(pill, inner_w * 0.5), &bg) };
-
+                let (slot_h, pill) = slot_for(ink.bounds.h);
+                if use_tonal_groups {
+                    fill_rr(dc, pill, inner_w * 0.5, pill_bg)?;
+                }
                 let active = m.active_workspace_idx.min(m.workspaces.len() - 1);
                 ink.place(pill, active, ws_trail, snap.config.bar.workspace_trail);
-                ink.draw_base(dc, fonts, pal, layers.is_none().then_some(active))?;
+                ink.draw_base(dc, fonts, pal, (!has_layers).then_some(active))?;
                 for (i, rect) in ink.slots().enumerate() {
-                    let name = m.workspaces[i].name.clone();
-                    highlight(out_hits.len(), rect, pal.primary);
-                    out_hits.push(HitRegion {
-                        rect: RectF::new(0., rect.y, bar_w_px, rect.h),
-                        action: BarHitAction::Workspace(name),
-                        center_y: rect.y + rect.h * 0.5,
-                    });
+                    highlight(rect, pal.primary);
+                    push_hit(rect.y, rect.h, BarHitAction::Workspace(m.workspaces[i].name.clone()));
                 }
-                y += ws_pill_h + mod_spacing;
+                y += slot_h + mod_spacing;
             }
-            "active_window" => {
+            "active_window" if !is_island => {
                 if active_win_h < dp(24.) { y += active_win_h + mod_spacing; continue; }
                 let focused = snap.motionwm.focused_window.as_ref();
                 let title = focused.map_or("Desktop", |fw| fw.title.as_str());
@@ -684,215 +1440,175 @@ pub fn draw_bar(
                 let title_size = dp(if compact { 12. } else { 14. });
                 let mut metrics = Default::default();
                 if text_avail > dp(16.) {
-                    let format = fonts.create_format(FAMILY_SANS,title_size,FontEngine::weight_medium(),
-                        DWRITE_TEXT_ALIGNMENT_LEADING,DWRITE_PARAGRAPH_ALIGNMENT_CENTER,false)?;
-                    let layout = fonts.layout(&format,title,text_avail,inner_w)?;
+                    let format = fonts.create_format(FAMILY_SANS, title_size, FontEngine::weight_medium(), DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false)?;
+                    let layout = fonts.layout(&format, title, text_avail, inner_w)?;
                     unsafe { layout.GetMetrics(&mut metrics)?; }
                 }
                 let content_h = (dp(32.) + metrics.width).min(active_win_h);
                 let top = y + (active_win_h - content_h) * 0.5;
                 let r = RectF::new(left_x, top, inner_w, content_h);
-                highlight(out_hits.len(),r,pal.primary);
+                highlight(r, pal.primary);
                 let size = dp(20.).min(inner_w);
-                let logo = RectF::new((bar_w_px - size) * 0.5, top + dp(13.) - size * 0.5, size, size);
+                let logo = RectF::new(left_x + (inner_w - size) * 0.5, top + dp(13.) - size * 0.5, size, size);
                 if !draw_active_icon(dc, cache, snap, logo) {
-                    let icon_name = focused.map_or("desktop_windows", |fw| app_category_icon(&fw.process_name));
-                    draw_text(
-                        dc, fonts, icon_name, FAMILY_ICONS, dp(18.0),
-                        FontEngine::weight_normal(),
-                        DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-                        RectF::new(left_x, top + dp(2.), inner_w, dp(22.)), pal.on_surface_variant, false,
-                    )?;
+                    let icon_name = focused.map_or("desktop_windows", |fw| window_category_icon(&fw.process_name, &fw.title, &fw.class_name));
+                    draw_icon(dc, fonts, icon_name, dp(18.0), RectF::new(left_x, top + dp(2.), inner_w, dp(22.)), pal.on_surface_variant)?;
                 }
-
-                // Rotated 90-degree vertical title below icon (exact Caelestia ActiveWindow.qml!)
                 if text_avail > dp(16.0) {
-                    let cx = left_x + inner_w * 0.5;
-                    let ty = top + dp(27.0);
-                    unsafe {
-                        // Rotate 90 deg CW around (cx, ty) so text runs downward along the bar
-                        let rot = Matrix3x2 {
-                            M11: 0.0,
-                            M12: 1.0,
-                            M21: -1.0,
-                            M22: 0.0,
-                            M31: cx + offset.x as f32,
-                            M32: ty + offset.y as f32,
-                        };
-                        dc.SetTransform(&rot);
-                    }
-                    let rot_rect = RectF::new(0.0, -inner_w * 0.5, text_avail, inner_w);
-                    draw_text(
-                        dc, fonts, title, FAMILY_SANS, title_size,
-                        FontEngine::weight_medium(),
-                        DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-                        rot_rect, pal.on_surface_variant, false,
-                    )?;
-                    unsafe {
-                        dc.SetTransform(&Matrix3x2::translation(offset.x as f32, offset.y as f32));
-                    }
+                    let rot = Matrix3x2 {
+                        M11: 0.0, M12: 1.0, M21: -1.0, M22: 0.0,
+                        M31: left_x + inner_w * 0.5 + offset.x as f32,
+                        M32: top + dp(27.0) + offset.y as f32,
+                    };
+                    unsafe { dc.SetTransform(&rot); }
+                    draw_text(dc, fonts, title, FAMILY_SANS, title_size, FontEngine::weight_medium(), DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, RectF::new(0.0, -inner_w * 0.5, text_avail, inner_w), pal.on_surface_variant, false)?;
+                    unsafe { dc.SetTransform(&Matrix3x2::translation(offset.x as f32, offset.y as f32)); }
                 }
-                out_hits.push(HitRegion {
-                    rect: RectF::new(0.0, top, bar_w_px, r.h),
-                    action: BarHitAction::ActiveWindow,
-                    center_y: top + r.h * 0.5,
-                });
+                push_hit(top, r.h, BarHitAction::ActiveWindow);
                 y += active_win_h + mod_spacing;
             }
-            "tray" => {
-                if tray_h > 0.0 {
-                    let pill_r = RectF::new(left_x, y, inner_w, tray_h);
-                    let bg = brush(dc, pill_bg)?;
-                    unsafe { dc.FillRoundedRectangle(&rrect(pill_r, inner_w * 0.5), &bg) };
-
-                    let mut ty = y + dp(4.0);
-                    for (i, icon) in snap.tray_icons.iter().take(tray_inline).enumerate() {
-                        let ir = RectF::new(left_x + (inner_w - tray_item_sz) * 0.5, ty, tray_item_sz, tray_item_sz);
-                        highlight(out_hits.len(),RectF::new(left_x,ty,inner_w,ir.h),pal.primary);
-                        if let Some(source) = &icon.icon_bgra {
-                            let pad = dp(2.0);
-                            let dst = RectF::new(ir.x + pad, ir.y + pad, ir.w - pad * 2.0, ir.h - pad * 2.0);
-                            let _ = cache.icon(dc, source).and_then(|bitmap| draw_bitmap(dc, &bitmap, dst));
-                        }
-                        out_hits.push(HitRegion {
-                            rect: RectF::new(0.0, ty, bar_w_px, tray_item_sz),
-                            action: BarHitAction::TrayIcon(i),
-                            center_y: ty + tray_item_sz * 0.5,
-                        });
-                        ty += tray_item_sz + tray_gap;
-                    }
-                    if has_tray_overflow {
-                        let ov_r = RectF::new(left_x, ty, inner_w, tray_item_sz);
-                        highlight(out_hits.len(),ov_r,pal.primary);
-                        draw_text(
-                            dc, fonts, "more_horiz", FAMILY_ICONS, dp(14.0),
-                            FontEngine::weight_normal(),
-                            DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-                            ov_r,
-                            pal.on_surface_variant,
-                            false,
-                        )?;
-                        out_hits.push(HitRegion {
-                            rect: RectF::new(0.0, ty, bar_w_px, tray_item_sz + dp(5.0)),
-                            action: BarHitAction::TrayOverflow,
-                            center_y: ty + tray_item_sz * 0.5,
-                        });
-                    }
-                    y += tray_h + mod_spacing;
+            "tray" if tray_h > 0.0 => {
+                let (slot_h, pill_r) = slot_for(tray_h);
+                if use_tonal_groups {
+                    fill_rr(dc, pill_r, inner_w * 0.5, pill_bg)?;
                 }
+                let mut ty = pill_r.y + dp(4.0);
+                for (i, icon) in snap.tray_icons.iter().take(tray_inline).enumerate() {
+                    let ir = RectF::new(left_x + (inner_w - tray_item_sz) * 0.5, ty, tray_item_sz, tray_item_sz);
+                    highlight(RectF::new(left_x, ty, inner_w, ir.h), pal.primary);
+                    if let Some(source) = &icon.icon_bgra {
+                        let pad = dp(2.0);
+                        let _ = cache.icon(dc, source).and_then(|bmp| draw_bitmap(dc, &bmp, RectF::new(ir.x + pad, ir.y + pad, ir.w - pad * 2.0, ir.h - pad * 2.0)));
+                    }
+                    push_hit(ty, tray_item_sz, BarHitAction::TrayIcon(i));
+                    ty += tray_item_sz + tray_gap;
+                }
+                if has_tray_overflow {
+                    let ov_r = RectF::new(left_x, ty, inner_w, tray_item_sz);
+                    highlight(ov_r, pal.primary);
+                    draw_icon(dc, fonts, "more_horiz", dp(14.0), ov_r, pal.on_surface_variant)?;
+                    push_hit(ty, tray_item_sz + dp(5.0), BarHitAction::TrayOverflow);
+                }
+                y += slot_h + mod_spacing;
             }
             "clock" => {
+                let (slot_h, r) = slot_for(clock_h);
                 let st = unsafe { GetLocalTime() };
-                let hour = if snap.config.bar.clock_24h {
-                    st.wHour
+                highlight(r, pal.primary);
+                let mut cy = r.y;
+                let hour = clock_hour(st.wHour, snap.config.bar.clock_24h);
+                let (hh, mm) = (stack_fmt!(4, "{hour:02}"), stack_fmt!(4, "{:02}", st.wMinute));
+                if use_clock_pill {
+                    if show_clock_date {
+                        let mon = SHORT_MONTHS[(st.wMonth as usize).saturating_sub(1).min(11)];
+                        let day = stack_fmt!(4, "{}", st.wDay);
+                        draw_centered_text(dc, fonts, mon, FAMILY_SANS, dp(8.8), FontEngine::weight_medium(), RectF::new(left_x, cy, inner_w, dp(11.0)), pal.on_surface_variant)?;
+                        draw_centered_text(dc, fonts, day.as_str(), FAMILY_RUBIK, dp(10.8), FontEngine::weight_semibold(), RectF::new(left_x, cy + dp(10.0), inner_w, dp(13.0)), pal.on_surface)?;
+                        cy += dp(26.0);
+                    }
+                    let pw = (inner_w - dp(1.0)).max(dp(24.0));
+                    let pr = RectF::new(left_x + (inner_w - pw) * 0.5, cy, pw, pill_h);
+                    fill_rr(dc, pr, (pw * 0.42).min(dp(11.0)), pal.primary)?;
+                    let digit_sz = dp(if compact { 11.2 } else { 12.8 });
+                    let line_h = pill_h * 0.5;
+                    draw_centered_text(dc, fonts, hh.as_str(), FAMILY_RUBIK, digit_sz, FontEngine::weight_semibold(), RectF::new(pr.x, pr.y + dp(1.5), pr.w, line_h), pal.on_primary)?;
+                    draw_centered_text(dc, fonts, mm.as_str(), FAMILY_RUBIK, digit_sz, FontEngine::weight_semibold(), RectF::new(pr.x, pr.y + line_h - dp(1.5), pr.w, line_h), pal.on_primary)?;
+                    cy += pill_h + dp(4.0);
+                    if snap.config.bar.clock_show_seconds {
+                        let ss = stack_fmt!(4, ":{:02}", st.wSecond);
+                        draw_centered_text(dc, fonts, ss.as_str(), FAMILY_RUBIK, dp(9.0), FontEngine::weight_medium(), RectF::new(left_x, cy - dp(1.5), inner_w, dp(12.0)), pal.on_surface_variant)?;
+                        cy += dp(13.0);
+                    }
+                    if island_weather {
+                        let temp = fmt_temp(snap.weather.temp_c);
+                        draw_icon(dc, fonts, weather_glyph(snap.weather), dp(15.0), RectF::new(left_x, cy, inner_w, dp(16.0)), pal.primary)?;
+                        draw_centered_text(dc, fonts, temp.as_str(), FAMILY_SANS, dp(10.5), FontEngine::weight_medium(), RectF::new(left_x, cy + dp(15.0), inner_w, dp(13.0)), pal.on_surface_variant)?;
+                    }
                 } else {
-                    match st.wHour % 12 {
-                        0 => 12,
-                        h => h,
+                    if snap.config.bar.clock_show_icon && !compact {
+                        draw_icon(dc, fonts, "calendar_month", dp(16.0), RectF::new(left_x, cy, inner_w, dp(20.0)), pal.secondary)?;
+                        cy += dp(20.0);
                     }
-                };
-                let hh = format!("{:02}", hour);
-                let mm = format!("{:02}", st.wMinute);
-                highlight(out_hits.len(),RectF::new(left_x,y,inner_w,clock_h),pal.primary);
-                let mut cy = y;
-                if snap.config.bar.clock_show_icon && !compact {
-                    draw_text(
-                        dc, fonts, "calendar_month", FAMILY_ICONS, dp(16.0),
-                        FontEngine::weight_normal(),
-                        DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-                        RectF::new(left_x, cy, inner_w, dp(20.0)), pal.secondary, false,
-                    )?;
-                    cy += dp(20.0);
+                    draw_centered_text(dc, fonts, hh.as_str(), FAMILY_RUBIK, dp(15.0), FontEngine::weight_semibold(), RectF::new(left_x, cy, inner_w, dp(19.0)), pal.on_surface)?;
+                    draw_centered_text(dc, fonts, mm.as_str(), FAMILY_RUBIK, dp(15.0), FontEngine::weight_semibold(), RectF::new(left_x, cy + dp(16.0), inner_w, dp(19.0)), pal.on_surface_variant)?;
+                    if snap.config.bar.clock_show_seconds {
+                        let ss = stack_fmt!(4, "{:02}", st.wSecond);
+                        draw_centered_text(dc, fonts, ss.as_str(), FAMILY_RUBIK, dp(11.0), FontEngine::weight_normal(), RectF::new(left_x, cy + dp(34.0), inner_w, dp(14.0)), pal.outline)?;
+                    }
                 }
-                draw_text(
-                    dc, fonts, &hh, FAMILY_RUBIK, dp(15.0),
-                    FontEngine::weight_semibold(),
-                    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-                    RectF::new(left_x, cy, inner_w, dp(19.0)), pal.on_surface, false,
-                )?;
-                draw_text(
-                    dc, fonts, &mm, FAMILY_RUBIK, dp(15.0),
-                    FontEngine::weight_semibold(),
-                    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-                    RectF::new(left_x, cy + dp(16.0), inner_w, dp(19.0)), pal.on_surface_variant, false,
-                )?;
-                if snap.config.bar.clock_show_seconds {
-                    let ss = format!("{:02}", st.wSecond);
-                    draw_text(
-                        dc, fonts, &ss, FAMILY_RUBIK, dp(11.0),
-                        FontEngine::weight_normal(),
-                        DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-                        RectF::new(left_x, cy + dp(34.0), inner_w, dp(14.0)), pal.outline, false,
-                    )?;
-                }
-                out_hits.push(HitRegion {
-                    rect: RectF::new(0.0, y, bar_w_px, clock_h),
-                    action: BarHitAction::Clock,
-                    center_y: y + clock_h * 0.5,
-                });
-                y += clock_h + mod_spacing;
+                push_hit(y, slot_h, BarHitAction::Clock);
+                y += slot_h + mod_spacing;
             }
-            "status_icons" => {
-                if status_h > 0.0 {
-                    let pill_r = RectF::new(left_x, y, inner_w, status_h);
-                    let bg = brush(dc, pill_bg)?;
-                    unsafe { dc.FillRoundedRectangle(&rrect(pill_r, inner_w * 0.5), &bg) };
-
-                    let mut sy = y + st_pad;
-                    for &id in &visible_status {
-                        let ir = RectF::new(left_x, sy, inner_w, st_item_h);
-                        highlight(out_hits.len(),RectF::new(left_x + dp(4.),sy - dp(2.),inner_w - dp(8.),st_item_h + dp(4.)),pal.primary);
-                        let (glyph, pop) = match id {
-                            "lock_status" => ("keyboard_capslock", PopoutKind::None),
-                            "keep_awake" => ("coffee", PopoutKind::None),
-                            "audio" => (volume_icon(snap.audio.volume, snap.audio.muted), PopoutKind::Audio),
-                            "microphone" => (if snap.audio.mic_muted { "mic_off" } else { "mic" }, PopoutKind::Audio),
-                            "network" => (network_icon(snap.network), PopoutKind::Network),
-                            "bluetooth" => (if snap.bluetooth.powered { "bluetooth" } else { "bluetooth_disabled" }, PopoutKind::Bluetooth),
-                            "battery" => (battery_icon(snap.battery), PopoutKind::Battery),
-                            _ => ("circle", PopoutKind::None),
-                        };
-                        let ic_col = if (id == "audio" && snap.audio.muted)
-                            || (id == "microphone" && snap.audio.mic_muted)
-                            || (id == "battery" && snap.battery.percent <= 20 && !snap.battery.charging)
-                        {
-                            pal.error
-                        } else if id == "keep_awake" {
-                            pal.primary
-                        } else {
-                            pal.secondary
-                        };
-                        draw_text(
-                            dc, fonts, glyph, FAMILY_ICONS, dp(19.0),
-                            FontEngine::weight_normal(),
-                            DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-                            ir, ic_col, false,
-                        )?;
-                        out_hits.push(HitRegion {
-                            rect: RectF::new(0.0, sy, bar_w_px, st_item_h),
-                            action: if id == "keep_awake" { BarHitAction::KeepAwake } else { BarHitAction::Status(pop) },
-                            center_y: sy + st_item_h * 0.5,
-                        });
-                        sy += st_item_h + st_gap;
+            "weather" if weather_h > 0.0 => {
+                let (slot_h, r) = slot_for(weather_h);
+                highlight(r, pal.primary);
+                let temp = fmt_temp(snap.weather.temp_c);
+                draw_icon(dc, fonts, weather_glyph(snap.weather), dp(15.5), RectF::new(left_x, r.y, inner_w, dp(17.0)), pal.primary)?;
+                draw_centered_text(dc, fonts, temp.as_str(), FAMILY_SANS, dp(10.0), FontEngine::weight_medium(), RectF::new(left_x, r.y + dp(17.0), inner_w, dp(14.0)), pal.on_surface_variant)?;
+                push_hit(y, slot_h, BarHitAction::Weather);
+                y += slot_h + mod_spacing;
+            }
+            "sysmon" => {
+                let (slot_h, r) = slot_for(sysmon_h);
+                highlight(r, pal.primary);
+                bar_marks::draw_mini_sysmon(dc, fonts, r, scale, false, snap.gauges.cpu_pct, ram_pct(snap.gauges), pal)?;
+                push_hit(y, slot_h, BarHitAction::Sysmon);
+                y += slot_h + mod_spacing;
+            }
+            "notifications" => {
+                let (slot_h, r) = slot_for(notif_h);
+                highlight(r, pal.primary);
+                bar_marks::draw_notif_bell(dc, fonts, r, scale, snap.notifications.len(), pal, island_tone)?;
+                push_hit(y, slot_h, BarHitAction::Notifications);
+                y += slot_h + mod_spacing;
+            }
+            "media" | "visualizer" => {
+                let is_viz = name == "visualizer";
+                let raw_h = if is_viz { viz_h } else { media_h };
+                if raw_h > 0.0 {
+                    let (slot_h, r) = slot_for(raw_h);
+                    highlight(r, pal.primary);
+                    if is_viz || (!has_standalone_viz && snap.media.playing) {
+                        if use_tonal_groups {
+                            fill_rr(dc, r, inner_w * 0.45, pill_bg)?;
+                        }
+                        bar_visualizer::draw_viz_slot(dc, cache, r, scale, false, snap, has_layers, &mut visualizer_rect)?;
+                    } else {
+                        bar_marks::draw_mini_media_eq(dc, fonts, r, scale, false, &[], pal)?;
                     }
-                    y += status_h + mod_spacing;
+                    push_hit(y, slot_h, BarHitAction::Media);
+                    y += slot_h + mod_spacing;
                 }
+            }
+            "status_icons" if status_h > 0.0 => {
+                let (slot_h, pill_r) = slot_for(status_h);
+                if use_tonal_groups {
+                    fill_rr(dc, pill_r, inner_w * 0.5, pill_bg)?;
+                }
+                let mut sy = pill_r.y + st_pad;
+                for &id in visible_status {
+                    let item_h = if show_batt_pct && id == "battery" { st_item_h + dp(8.0) } else { st_item_h };
+                    let ir = RectF::new(left_x, sy, inner_w, item_h);
+                    highlight(RectF::new(left_x + dp(4.), sy - dp(2.), inner_w - dp(8.), item_h + dp(4.)), pal.primary);
+                    let (glyph, pop, ic_col) = status_icon_meta(id, snap, island_tone);
+                    if id == "battery" && (show_batt_pct || island_tone) {
+                        bar_marks::draw_battery_gauge(dc, cache, fonts, ir, scale, false, snap.battery.percent, snap.battery.charging, show_batt_pct, pal, island_tone)?;
+                    } else if id == "network" && (snap.config.bar.show_signal_bars || is_island) && !snap.network.is_ethernet {
+                        bar_marks::draw_signal_bars(dc, ir, scale, snap.network.connected, snap.network.signal_pct, if island_tone { pal.on_surface } else { pal.secondary }, pal.on_surface.with_alpha(0.24))?;
+                    } else {
+                        draw_icon(dc, fonts, glyph, dp(if island_tone { 17.0 } else { 18.0 }), ir, ic_col)?;
+                    }
+                    push_hit(sy, item_h, if id == "keep_awake" { BarHitAction::KeepAwake } else { BarHitAction::Status(pop) });
+                    sy += item_h + st_gap;
+                }
+                y += slot_h + mod_spacing;
             }
             "power" => {
-                let r = RectF::new(left_x, y, inner_w, dp(32.0));
-                highlight(out_hits.len(),r,pal.error);
-                draw_text(
-                    dc, fonts, "power_settings_new", FAMILY_ICONS, dp(19.0),
-                    FontEngine::weight_normal(),
-                    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-                    r, pal.error, false,
-                )?;
-                out_hits.push(HitRegion {
-                    rect: RectF::new(0.0, y, bar_w_px, r.h),
-                    action: BarHitAction::Power,
-                    center_y: y + r.h * 0.5,
-                });
-                y += r.h + mod_spacing;
+                let (slot_h, r) = slot_for(dp(32.0));
+                highlight(r, pal.error);
+                draw_icon(dc, fonts, "power_settings_new", dp(19.0), r, pal.error)?;
+                push_hit(y, slot_h, BarHitAction::Power);
+                y += slot_h + mod_spacing;
             }
             _ => {}
         }
@@ -901,6 +1617,11 @@ pub fn draw_bar(
     if let Some(layers) = layers {
         layers.workspace = workspace;
         layers.highlights = highlights;
+        layers.island_capsule = capsule;
+        layers.glass_pills = glass_pills;
+        layers.highlights_below_bar = !use_tonal_groups;
+        layers.visualizer_rect = visualizer_rect;
+        layers.visualizer_horizontal = false;
     }
     Ok(())
 }
@@ -935,7 +1656,8 @@ pub fn draw_popout_panel(
     hits: &mut Vec<PanelHitRegion>,
 ) -> Result<()> {
     let _brushes = BrushScope::enter(dc);
-    panels::draw_popout_panel(dc, offset, fonts, cache, snap, kind, w, h, scale, hover_tray, switch, hover, hits)
+    panels::draw_popout_panel(dc, offset, fonts, cache, snap, kind, w, h, scale, hover_tray, switch, hover, hits)?;
+    draw_floating_card_rim(dc, w, h, scale, snap)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -952,7 +1674,8 @@ pub fn draw_session_panel(
     hits: &mut Vec<PanelHitRegion>,
 ) -> Result<()> {
     let _brushes = BrushScope::enter(dc);
-    panels::draw_session_panel(dc, offset, fonts, snap, w, h, scale, switch, hover, hits)
+    panels::draw_session_panel(dc, offset, fonts, snap, w, h, scale, switch, hover, hits)?;
+    draw_floating_card_rim(dc, w, h, scale, snap)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -967,7 +1690,8 @@ pub fn draw_osd_panel(
     scale: f32,
 ) -> Result<()> {
     let _brushes = BrushScope::enter(dc);
-    panels::draw_osd_panel(dc, offset, fonts, snap, kind, w, h, scale)
+    panels::draw_osd_panel(dc, offset, fonts, snap, kind, w, h, scale)?;
+    draw_floating_card_rim(dc, w, h, scale, snap)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -975,6 +1699,7 @@ pub fn draw_notifications_panel(
     dc: &ID2D1DeviceContext,
     offset: POINT,
     fonts: &FontEngine,
+    cache: &RenderCache,
     snap: &RenderSnapshot<'_>,
     toast: Option<&NotificationItem>,
     expanded: &[String],
@@ -986,7 +1711,8 @@ pub fn draw_notifications_panel(
     hits: &mut Vec<PanelHitRegion>,
 ) -> Result<()> {
     let _brushes = BrushScope::enter(dc);
-    panels::draw_notifications_panel(dc, offset, fonts, snap, toast, expanded, first, w, h, scale, hover, hits)
+    panels::draw_notifications_panel(dc, offset, fonts, cache, snap, toast, expanded, first, w, h, scale, hover, hits)?;
+    draw_floating_card_rim(dc, w, h, scale, snap)
 }
 
 use super::dashboard::{Dashboard, HEADER_TABS, SETTINGS_TAB};
@@ -1103,36 +1829,16 @@ pub fn draw_dashboard_panel(
         if dt_rect.right() + 2. > left {
             fill_m3_card(dc, dt_rect, dp(20.0), card_bg, card_rim, scale)?;
             let st = unsafe { GetLocalTime() };
-            let hour = if snap.config.bar.clock_24h {
-                st.wHour
-            } else {
-                match st.wHour % 12 { 0 => 12, h => h }
-            };
-            let hh = format!("{:02}", hour);
-            let mm = format!("{:02}", st.wMinute);
-            let dow_names = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-            let day_tag = format!("{}, {}", dow_names.get(st.wDayOfWeek as usize).unwrap_or(&""), st.wDay);
+            let hour = clock_hour(st.wHour, snap.config.bar.clock_24h);
+            let hh = stack_fmt!(4, "{hour:02}");
+            let mm = stack_fmt!(4, "{:02}", st.wMinute);
+            let wd = WEEKDAYS.get(st.wDayOfWeek as usize).copied().unwrap_or("");
+            let day_tag = stack_fmt!(16, "{wd}, {}", st.wDay);
             let dcy = dt_rect.y + row1_h * 0.45;
-            draw_text(
-                dc, fonts, &hh, FAMILY_RUBIK, dp(32.0),
-                FontEngine::weight_semibold(), DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-                RectF::new(dt_rect.x, dcy - dp(58.0), dt_w, dp(40.0)), pal.secondary, false,
-            )?;
-            draw_text(
-                dc, fonts, "•••", FAMILY_RUBIK, dp(20.0),
-                FontEngine::weight_normal(), DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-                RectF::new(dt_rect.x, dcy - dp(16.0), dt_w, dp(26.0)), pal.primary, false,
-            )?;
-            draw_text(
-                dc, fonts, &mm, FAMILY_RUBIK, dp(32.0),
-                FontEngine::weight_semibold(), DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-                RectF::new(dt_rect.x, dcy + dp(12.0), dt_w, dp(40.0)), pal.secondary, false,
-            )?;
-            draw_text(
-                dc, fonts, &day_tag, FAMILY_SANS, dp(14.0),
-                FontEngine::weight_medium(), DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-                RectF::new(dt_rect.x, dt_rect.bottom() - dp(50.0), dt_w, dp(20.0)), pal.tertiary, false,
-            )?;
+            draw_centered_text(dc, fonts, hh.as_str(), FAMILY_RUBIK, dp(32.0), FontEngine::weight_semibold(), RectF::new(dt_rect.x, dcy - dp(58.0), dt_w, dp(40.0)), pal.secondary)?;
+            draw_centered_text(dc, fonts, "•••", FAMILY_RUBIK, dp(20.0), FontEngine::weight_normal(), RectF::new(dt_rect.x, dcy - dp(16.0), dt_w, dp(26.0)), pal.primary)?;
+            draw_centered_text(dc, fonts, mm.as_str(), FAMILY_RUBIK, dp(32.0), FontEngine::weight_semibold(), RectF::new(dt_rect.x, dcy + dp(12.0), dt_w, dp(40.0)), pal.secondary)?;
+            draw_centered_text(dc, fonts, day_tag.as_str(), FAMILY_SANS, dp(14.0), FontEngine::weight_medium(), RectF::new(dt_rect.x, dt_rect.bottom() - dp(50.0), dt_w, dp(20.0)), pal.tertiary)?;
         }
 
         // The three meters share a baseline.
@@ -1158,12 +1864,9 @@ pub fn draw_dashboard_panel(
                 };
                 rail(base-height, height, pal.surface_container_highest)?;
                 rail(base-fill_h, fill_h, accent)?;
-                draw_text(dc, fonts, &format!("{pct:.0}%"), FAMILY_RUBIK, dp(10.5), FontEngine::weight_medium(),
-                    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-                    RectF::new(x,res_rect.y+dp(14.),dp(30.),dp(20.)),accent,false)?;
-                draw_text(dc, fonts, glyph, FAMILY_ICONS, dp(18.), FontEngine::weight_normal(),
-                    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-                    RectF::new(x,base+dp(10.),dp(30.),dp(22.)),accent,false)?;
+                let pct_str = stack_fmt!(8, "{pct:.0}%");
+                draw_centered_text(dc, fonts, pct_str.as_str(), FAMILY_RUBIK, dp(10.5), FontEngine::weight_medium(), RectF::new(x, res_rect.y + dp(14.), dp(30.), dp(20.)), accent)?;
+                draw_icon(dc, fonts, glyph, dp(18.), RectF::new(x, base + dp(10.), dp(30.), dp(22.)), accent)?;
             }
         }
 
@@ -1351,6 +2054,9 @@ pub fn draw_dashboard_panel(
         };
         result?;
     }
+    if !dashboard.page_snapshot {
+        draw_floating_card_rim(dc, w, h, scale, snap)?;
+    }
     Ok(())
 }
 
@@ -1372,33 +2078,7 @@ fn fill_top_rounded_rect(
     rad: f32,
     col: Rgba,
 ) -> Result<()> {
-    let rad = rad.min(r.h).min(r.w * 0.5).max(0.5);
-    let factory = unsafe { dc.GetFactory()? };
-    let path = unsafe { factory.CreatePathGeometry()? };
-    let sink = unsafe { path.Open()? };
-    let sz = windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_F { width: rad, height: rad };
-    unsafe {
-        sink.BeginFigure(Vector2::new(r.x, r.bottom()), D2D1_FIGURE_BEGIN_FILLED);
-        sink.AddLine(Vector2::new(r.x, r.y + rad));
-        sink.AddArc(&D2D1_ARC_SEGMENT {
-            point: Vector2::new(r.x + rad, r.y),
-            size: sz,
-            rotationAngle: 0.0,
-            sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
-            arcSize: D2D1_ARC_SIZE_SMALL,
-        });
-        sink.AddLine(Vector2::new(r.right() - rad, r.y));
-        sink.AddArc(&D2D1_ARC_SEGMENT {
-            point: Vector2::new(r.right(), r.y + rad),
-            size: sz,
-            rotationAngle: 0.0,
-            sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
-            arcSize: D2D1_ARC_SIZE_SMALL,
-        });
-        sink.AddLine(Vector2::new(r.right(), r.bottom()));
-        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
-        sink.Close()?;
-    }
+    let path = build_notch_path(dc, r, rad.min(r.h).min(r.w * 0.5).max(0.5), BarPosition::Bottom, None)?;
     let br = brush(dc, col)?;
     unsafe { dc.FillGeometry(&path, &br, None) };
     Ok(())
@@ -1728,48 +2408,26 @@ fn draw_calendar_card(
     let total_m = (st.wYear as i32) * 12 + (st.wMonth as i32 - 1) + month_offset;
     let disp_year = total_m.div_euclid(12);
     let disp_month = (total_m.rem_euclid(12) + 1) as u32;
-    let header = format!("{} {}", MONTHS[disp_month as usize - 1], disp_year);
+    let header = stack_fmt!(24, "{} {disp_year}", MONTHS[disp_month as usize - 1]);
 
     if hovered_panel_idx == Some(first) {
-        let hb = brush(dc, pal.primary.with_alpha(0.14))?;
-        unsafe { dc.FillRoundedRectangle(&rrect(prev_r, nav_sz * 0.5), &hb) };
+        fill_rr(dc, prev_r, nav_sz * 0.5, pal.primary.with_alpha(0.14))?;
     }
-    draw_text(
-        dc, fonts, "chevron_left", FAMILY_ICONS, dp(16.0),
-        FontEngine::weight_normal(), DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-        prev_r, pal.on_surface_variant, false,
-    )?;
-
+    draw_icon(dc, fonts, "chevron_left", dp(16.0), prev_r, pal.on_surface_variant)?;
     if hovered_panel_idx == Some(first + 1) && month_offset != 0 {
-        let hb = brush(dc, pal.primary.with_alpha(0.14))?;
-        unsafe { dc.FillRoundedRectangle(&rrect(title_r, dp(12.0)), &hb) };
+        fill_rr(dc, title_r, dp(12.0), pal.primary.with_alpha(0.14))?;
     }
-    draw_text(
-        dc, fonts, &header, FAMILY_SANS, dp(15.0),
-        FontEngine::weight_semibold(), DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-        title_r, pal.primary, false,
-    )?;
-
+    draw_centered_text(dc, fonts, header.as_str(), FAMILY_SANS, dp(15.0), FontEngine::weight_semibold(), title_r, pal.primary)?;
     if hovered_panel_idx == Some(first + 2) {
-        let hb = brush(dc, pal.primary.with_alpha(0.14))?;
-        unsafe { dc.FillRoundedRectangle(&rrect(next_r, nav_sz * 0.5), &hb) };
+        fill_rr(dc, next_r, nav_sz * 0.5, pal.primary.with_alpha(0.14))?;
     }
-    draw_text(
-        dc, fonts, "chevron_right", FAMILY_ICONS, dp(16.0),
-        FontEngine::weight_normal(), DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-        next_r, pal.on_surface_variant, false,
-    )?;
+    draw_icon(dc, fonts, "chevron_right", dp(16.0), next_r, pal.on_surface_variant)?;
 
-    let days_hdr = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
     let grid_x = r.x + dp(12.0);
     let cell_w = (r.w - dp(24.0)) / 7.0;
     let mut gy = r.y + dp(43.0);
-    for (i, d) in days_hdr.iter().enumerate() {
-        draw_text(
-            dc, fonts, d, FAMILY_SANS, dp(12.5),
-            FontEngine::weight_medium(), DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-            RectF::new(grid_x + i as f32 * cell_w, gy, cell_w, dp(19.0)), pal.on_surface_variant, false,
-        )?;
+    for (i, d) in WEEKDAYS.iter().enumerate() {
+        draw_centered_text(dc, fonts, d, FAMILY_SANS, dp(12.5), FontEngine::weight_medium(), RectF::new(grid_x + i as f32 * cell_w, gy, cell_w, dp(19.0)), pal.on_surface_variant)?;
     }
     gy += dp(25.0);
 
@@ -1777,44 +2435,24 @@ fn draw_calendar_card(
     let first_dow = weekday_of_date(disp_year, disp_month, 1);
     let rows = (first_dow + days_in_m as usize).div_ceil(7);
     let cell_h = (r.bottom() - gy - dp(12.0)) / rows as f32;
+    let days_before = if disp_month == 1 { days_in_month(disp_year - 1, 12) } else { days_in_month(disp_year, disp_month - 1) };
 
-    let days_before = if disp_month == 1 {
-        days_in_month(disp_year - 1, 12)
-    } else {
-        days_in_month(disp_year, disp_month - 1)
-    };
-
-    // The neighbouring months fill out the first and last weeks, dimmed.
     for slot in 0..rows * 7 {
         let (day, in_month) = if slot < first_dow {
             (days_before - (first_dow - slot - 1) as u32, false)
         } else {
-            let day = (slot - first_dow) as u32 + 1;
-            if day <= days_in_m { (day, true) } else { (day - days_in_m, false) }
+            let d = (slot - first_dow) as u32 + 1;
+            if d <= days_in_m { (d, true) } else { (d - days_in_m, false) }
         };
-        let col_i = slot % 7;
-        let row_i = slot / 7;
-        let cr = RectF::new(grid_x + col_i as f32 * cell_w, gy + row_i as f32 * cell_h, cell_w, cell_h);
+        let cr = RectF::new(grid_x + (slot % 7) as f32 * cell_w, gy + (slot / 7) as f32 * cell_h, cell_w, cell_h);
         let is_today = in_month && month_offset == 0 && day == st.wDay as u32;
-        let ink = if is_today {
-            pal.on_primary
-        } else if in_month {
-            pal.on_surface
-        } else {
-            pal.outline.with_alpha(0.6)
-        };
+        let ink = if is_today { pal.on_primary } else if in_month { pal.on_surface } else { pal.outline.with_alpha(0.6) };
         if is_today {
-            let p_br = brush(dc, pal.primary)?;
             let sz = (cell_h.min(cell_w) - dp(2.0)).min(dp(34.));
-            let pill = RectF::new(cr.x + (cr.w - sz) * 0.5, cr.y + (cr.h - sz) * 0.5, sz, sz);
-            unsafe { dc.FillRoundedRectangle(&rrect(pill, sz * 0.5), &p_br) };
+            fill_rr(dc, RectF::new(cr.x + (cr.w - sz) * 0.5, cr.y + (cr.h - sz) * 0.5, sz, sz), sz * 0.5, pal.primary)?;
         }
-        draw_text(
-            dc, fonts, &day.to_string(), FAMILY_SANS, dp(14.0),
-            if is_today { FontEngine::weight_bold() } else { FontEngine::weight_normal() },
-            DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-            cr, ink, false,
-        )?;
+        let day_s = stack_fmt!(8, "{day}");
+        draw_centered_text(dc, fonts, day_s.as_str(), FAMILY_SANS, dp(14.0), if is_today { FontEngine::weight_bold() } else { FontEngine::weight_normal() }, cr, ink)?;
     }
     Ok(())
 }
@@ -1886,6 +2524,3 @@ fn battery_icon(b: &BatteryState) -> &'static str {
         "battery_1_bar"
     }
 }
-
-#[allow(dead_code)]
-fn _unused_map(_: HashMap<u32, u32>) {}

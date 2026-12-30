@@ -471,117 +471,79 @@ fn split_artist_title(s: &str) -> Option<(&str, &str)> {
     None
 }
 
+const SHARED_EXACT_NOISE: &[&str] = &[
+    "clean", "explicit", "live", "acoustic", "demo", "mono", "stereo",
+];
+
+const SHARED_SUBSTR_NOISE: &[&str] = &[
+    "m/v",
+    "radio edit",
+    "single version",
+    "album version",
+    "bonus track",
+    "live at ",
+    "live from ",
+    "live in ",
+];
+
+const BRACKET_ONLY_SUBSTR_NOISE: &[&str] = &["full ver", "tv size", "clean version", "color coded"];
+
+const DASH_ONLY_EXACT_NOISE: &[&str] = &[
+    "remix", "remaster", "remastered", "instrumental", "karaoke", "mv", "m/v",
+];
+
+const DASH_ONLY_SUBSTR_NOISE: &[&str] = &[
+    "remaster",
+    "official",
+    "music video",
+    "lyric video",
+    "extended mix",
+    "acoustic version",
+    "deluxe",
+    "feat.",
+    "ft.",
+    "featuring",
+    "remix",
+    "instrumental",
+    "karaoke",
+];
+
+const BRACKET_TOKENS: &[&str] = &[
+    "official", "video", "audio", "lyric", "lyrics", "mv", "pv", "hd", "4k", "hq",
+    "visualizer", "visualiser", "remaster", "remastered", "feat", "ft", "featuring",
+    "prod", "explicit", "acoustic", "remix", "ver", "deluxe", "topic", "karaoke", "instrumental",
+];
+
 fn is_bracket_noise(text: &str) -> bool {
     let lower = text.trim().to_ascii_lowercase();
-    if matches!(
-        lower.as_str(),
-        "clean" | "explicit" | "live" | "acoustic" | "demo" | "mono" | "stereo"
-    ) {
-        return true;
-    }
-    if [
-        "m/v",
-        "full ver",
-        "tv size",
-        "radio edit",
-        "single version",
-        "album version",
-        "clean version",
-        "bonus track",
-        "live at ",
-        "live from ",
-        "live in ",
-        "color coded",
-    ]
-    .iter()
-    .any(|p| lower.contains(p))
+    if SHARED_EXACT_NOISE.contains(&lower.as_str())
+        || SHARED_SUBSTR_NOISE.iter().any(|p| lower.contains(p))
+        || BRACKET_ONLY_SUBSTR_NOISE.iter().any(|p| lower.contains(p))
     {
         return true;
     }
     lower
         .split(|c: char| !c.is_ascii_alphanumeric())
-        .any(|tok| {
-            matches!(
-                tok,
-                "official"
-                    | "video"
-                    | "audio"
-                    | "lyric"
-                    | "lyrics"
-                    | "mv"
-                    | "pv"
-                    | "hd"
-                    | "4k"
-                    | "hq"
-                    | "visualizer"
-                    | "visualiser"
-                    | "remaster"
-                    | "remastered"
-                    | "feat"
-                    | "ft"
-                    | "featuring"
-                    | "prod"
-                    | "explicit"
-                    | "acoustic"
-                    | "remix"
-                    | "ver"
-                    | "deluxe"
-                    | "topic"
-                    | "karaoke"
-                    | "instrumental"
-            )
-        })
+        .any(|tok| BRACKET_TOKENS.contains(&tok))
 }
 
 fn is_version_dash_suffix(text: &str) -> bool {
     let lower = text.trim().to_ascii_lowercase();
-    if matches!(
-        lower.as_str(),
-        "live"
-            | "acoustic"
-            | "remix"
-            | "remaster"
-            | "remastered"
-            | "instrumental"
-            | "karaoke"
-            | "demo"
-            | "explicit"
-            | "clean"
-            | "mono"
-            | "stereo"
-            | "mv"
-            | "m/v"
-    ) {
-        return true;
-    }
-    [
-        "remaster",
-        "official",
-        "music video",
-        "lyric video",
-        "radio edit",
-        "single version",
-        "album version",
-        "extended mix",
-        "acoustic version",
-        "deluxe",
-        "bonus track",
-        "live at ",
-        "live from ",
-        "live in ",
-        "feat.",
-        "ft.",
-        "featuring",
-        "remix",
-        "instrumental",
-        "karaoke",
-    ]
-    .iter()
-    .any(|p| lower.contains(p))
+    SHARED_EXACT_NOISE.contains(&lower.as_str())
+        || DASH_ONLY_EXACT_NOISE.contains(&lower.as_str())
+        || SHARED_SUBSTR_NOISE.iter().any(|p| lower.contains(p))
+        || DASH_ONLY_SUBSTR_NOISE.iter().any(|p| lower.contains(p))
 }
 
 fn collapse_spaces(s: &str) -> String {
-    s.split_whitespace().collect::<Vec<_>>().join(" ")
+    let mut out = String::with_capacity(s.len());
+    for word in s.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
+    out
 }
 
 #[cfg(test)]

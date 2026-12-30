@@ -7,30 +7,26 @@ mod motion_tests;
 mod platform;
 mod render;
 mod services;
+mod settings_window;
+mod verify;
+#[cfg(test)]
+pub(crate) use verify::write_png;
 
 use std::cell::RefCell;
 use std::env;
 use std::mem::{size_of, zeroed};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use windows::core::{w, Result};
 use windows::System::DispatcherQueueController;
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Dwm::{DwmFlush, DwmGetCompositionTimingInfo, DWM_TIMING_INFO};
-use windows::Win32::Graphics::Gdi::{
-    BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits,
-    ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, SRCCOPY,
-};
+use windows::Win32::Graphics::Dwm::{DwmGetCompositionTimingInfo, DWM_TIMING_INFO};
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX};
 use windows::Win32::System::SystemInformation::GetLocalTime;
-use windows::Win32::System::Threading::{
-    GetCurrentProcess, GetGuiResources, GetProcessIoCounters, GetProcessTimes, GR_GDIOBJECTS,
-    GR_USEROBJECTS, IO_COUNTERS,
-};
 use windows::Win32::System::WinRT::{
     CreateDispatcherQueueController, DispatcherQueueOptions, DQTAT_COM_STA, DQTYPE_THREAD_CURRENT,
 };
@@ -45,7 +41,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos,
     GetWindowLongPtrW, GetWindowLongW, IsWindowVisible, LoadCursorW, MsgWaitForMultipleObjectsEx,
     PeekMessageW, RegisterClassW, SetCursor, SetLayeredWindowAttributes, SetWindowLongPtrW,
-    SetWindowLongW, SetWindowPos, ShowWindow, TranslateMessage, WindowFromPoint, CS_DBLCLKS,
+    SetWindowLongW, SetWindowPos, ShowWindow, TranslateMessage, CS_DBLCLKS,
     CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, GWL_EXSTYLE, HTTRANSPARENT, HWND_NOTOPMOST,
     HWND_TOPMOST, IDC_ARROW, LWA_ALPHA, MA_NOACTIVATE, MA_NOACTIVATEANDEAT, MSG,
     MWMO_INPUTAVAILABLE, PBT_POWERSETTINGCHANGE, PM_REMOVE, QS_ALLINPUT, SPI_SETDESKWALLPAPER,
@@ -59,7 +55,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use caelestia_core::anim::{step_all, AnimCurve, TimedAnim, WorkspaceTrailAnim};
 use caelestia_core::color::M3DarkPalette;
-use caelestia_core::config::{AppearanceConfig, ShellConfig};
+use caelestia_core::config::{AppearanceConfig, BarPosition, ShellConfig};
 use caelestia_core::geometry::{FrameGeometrySpec, PanelProtrusion, RectF};
 use caelestia_core::motionwm::MotionWmState;
 use caelestia_core::state::{
@@ -80,11 +76,14 @@ use crate::platform::monitors::{enumerate_monitors, MonitorDesc};
 use crate::render::compositor::{is_device_lost_err, GraphicsEngine, MonitorVisualTree};
 use crate::render::dashboard::{Dashboard, SETTINGS_TAB};
 use crate::render::draw::{
+    bar_visualizer::{self, VizAnimState},
     bluetooth_rows, notification_max_scroll, notification_panel_height, wifi_rows, SPECTRUM_BANDS,
-    RenderCache, PlaybackMotion, audio_bar_key, draw_bar, draw_dashboard_panel, draw_notifications_panel, draw_osd_panel, draw_popout_panel,
-    draw_session_panel, BarHitAction, HitRegion, PanelClickAction, PanelHitRegion, PopoutContent,
-    RenderSnapshot,
+    RenderCache, PlaybackMotion, audio_bar_key, draw_bar_for_position, draw_dashboard_panel,
+    draw_notifications_panel, draw_osd_panel, draw_popout_panel, draw_session_panel,
+    settings_hub::{draw_settings_hub, SettingsHubState},
+    BarHitAction, HitRegion, PanelClickAction, PanelHitRegion, PopoutContent, RenderSnapshot,
 };
+use crate::settings_window::{apply_wheel_scroll, SettingsWindow, SettingsWindowEvent};
 use crate::render::fonts::FontEngine;
 use caelestia_core::devices::{BluetoothDevice, DeviceUpdate, WifiList};
 use caelestia_core::lyrics::{Lyrics, TrackKey};
@@ -100,7 +99,7 @@ use crate::services::notifications::{spawn_notification_service, NotificationCon
 use crate::services::system::{
     brightness_level, BrightnessController, BrightnessNotifications, capture_window_preview,
     open_windows_settings, perform_session_action, prime_cpu_tracker, read_battery_state,
-    read_lock_keys, sample_sys_gauges, sample_sys_gauges_with_network, set_detected_gpu_name, set_power_profile,
+    read_lock_keys, sample_sys_gauges_with_network, set_detected_gpu_name, set_power_profile,
     spawn_brightness_service, spawn_network_and_bluetooth_services, spawn_weather_service,
     spawn_window_icons, set_keep_awake, RadioController, RadioSwitch,
 };
@@ -116,12 +115,13 @@ enum UiMsg {
     BarMouseMove { mon_idx: usize, x: f32, y: f32 },
     BarMouseLeave { mon_idx: usize },
     BarClick { mon_idx: usize, x: f32, y: f32, right: bool, double_click: bool },
-    BarWheel { mon_idx: usize, y: f32, delta: i16 },
+    BarWheel { mon_idx: usize, x: f32, y: f32, delta: i16 },
     PanelWheel { mon_idx: usize, delta: i16 },
     TopTriggerEnter { mon_idx: usize },
     PanelMouseMove { mon_idx: usize, x: f32, y: f32, left_down: bool },
     PanelMouseLeave { mon_idx: usize },
     PanelClick { mon_idx: usize, x: f32, y: f32, right: bool, double_click: bool },
+    SettingsWake,
     DisplayChanged,
     FullscreenProbe,
     WorkAreaChanged,
@@ -416,9 +416,10 @@ unsafe extern "system" fn shell_wnd_proc(
                 return LRESULT(0);
             }
             let delta = ((wparam.0 >> 16) & 0xFFFF) as i16;
+            let screen_x = (lparam.0 & 0xFFFF) as i16 as f32;
             let screen_y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
             if role == 1 {
-                push_ui(UiMsg::BarWheel { mon_idx, y: screen_y, delta });
+                push_ui(UiMsg::BarWheel { mon_idx, x: screen_x, y: screen_y, delta });
             } else if role == 3 {
                 push_ui(UiMsg::PanelWheel { mon_idx, delta });
             }
@@ -450,6 +451,65 @@ enum ActivePanelSlot {
     Popout,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ModuleFlags(u8);
+
+impl ModuleFlags {
+    const WEATHER: u8 = 1 << 0;
+    const SYSMON: u8 = 1 << 1;
+    const MEDIA: u8 = 1 << 2;
+    const VISUALIZER: u8 = 1 << 3;
+    const NOTIFICATIONS: u8 = 1 << 4;
+
+    fn from_modules(modules: &[String]) -> Self {
+        let mut bits = 0u8;
+        for m in modules {
+            bits |= match m.as_str() {
+                "weather" => Self::WEATHER,
+                "sysmon" => Self::SYSMON,
+                "media" => Self::MEDIA,
+                "visualizer" => Self::VISUALIZER,
+                "notifications" => Self::NOTIFICATIONS,
+                _ => 0,
+            };
+        }
+        Self(bits)
+    }
+
+    const fn or(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    const fn has_weather(self) -> bool { (self.0 & Self::WEATHER) != 0 }
+    const fn has_sysmon(self) -> bool { (self.0 & Self::SYSMON) != 0 }
+    const fn has_media(self) -> bool { (self.0 & Self::MEDIA) != 0 }
+    const fn has_visualizer(self) -> bool { (self.0 & Self::VISUALIZER) != 0 }
+    const fn has_notifications(self) -> bool { (self.0 & Self::NOTIFICATIONS) != 0 }
+}
+
+struct FrameLayout {
+    spec: FrameGeometrySpec,
+    panel_rect: Option<RectF>,
+    final_target_rect: Option<RectF>,
+    target_size: Option<(f32, f32)>,
+    glass_opacity: f32,
+    content_opacity: f32,
+    slide_progress: f32,
+    slot: ActivePanelSlot,
+    from_right: bool,
+    from_top: bool,
+    nudge_dir: (f32, f32),
+}
+
+fn point_in_edge_strip(bar_pos: BarPosition, r: RectF, lx: f32, ly: f32, mon_w: f32, mon_h: f32, pad: f32) -> bool {
+    match bar_pos {
+        BarPosition::Left => lx >= 0.0 && lx <= r.x + pad && ly >= r.y - pad && ly <= r.bottom() + pad,
+        BarPosition::Right => lx >= r.right() - pad && lx <= mon_w && ly >= r.y - pad && ly <= r.bottom() + pad,
+        BarPosition::Top => ly >= 0.0 && ly <= r.y + pad && lx >= r.x - pad && lx <= r.right() + pad,
+        BarPosition::Bottom => ly >= r.bottom() - pad && ly <= mon_h && lx >= r.x - pad && lx <= r.right() + pad,
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 struct FullscreenSources {
     shell: bool,
@@ -470,11 +530,9 @@ impl FullscreenSources {
         } else if !self.shell {
             self.shell_exit_at = None;
             None
-        } else if display_changed {
-            let dl = now + FULLSCREEN_EXIT_DEBOUNCE;
-            self.shell_exit_at = Some(dl);
-            Some(dl)
-        } else if let Some(dl) = self.shell_exit_at {
+        } else if !display_changed
+            && let Some(dl) = self.shell_exit_at
+        {
             if now >= dl {
                 self.shell = false;
                 self.shell_exit_at = None;
@@ -503,12 +561,18 @@ struct MonitorHost {
     // Layout & animation state
     bar_w_px: f32,
     border_t_px: f32,
+    bar_pos: BarPosition,
+    bar_borderless: bool,
+    mod_flags: ModuleFlags,
+    bar_origin: (i32, i32),
+    bar_surface_size: (i32, i32),
     ws_trail: WorkspaceTrailAnim,
     ws_sample: Instant,
     dash_anim: TimedAnim,
     dashboard: Dashboard,
     popout_anim: TimedAnim,
     popout_content: TimedAnim,
+    popout_x_anim: TimedAnim,
     popout_y_anim: TimedAnim,
     popout_w_anim: TimedAnim,
     popout_h_anim: TimedAnim,
@@ -518,6 +582,8 @@ struct MonitorHost {
     disk_anim: TimedAnim,
     viz_phase: f32,
     audio_peak: f32,
+    viz_state: VizAnimState,
+    viz_was_audible: bool,
     render_cache: RenderCache,
     playback: PlaybackMotion,
     // Interactive panel states
@@ -526,6 +592,7 @@ struct MonitorHost {
     dash_grace_until: Option<Instant>,
     popout_kind: PopoutKind,
     preview_aspect: Option<f32>,
+    popout_center_x: f32,
     popout_center_y: f32,
     popout_opened_at: Instant,
     right_mode: RightPanelMode,
@@ -553,6 +620,8 @@ struct MonitorHost {
     panel_rect: Option<RectF>,
     panel_target_size: Option<(f32, f32)>,
     panel_input_target: Option<RectF>,
+    /// Last `(progress, nudge_dir)` applied to `set_floating_panel_bounds` for exact inverse hit-testing.
+    floating_panel_xform: Option<(f32, (f32, f32))>,
     fullscreen_sources: FullscreenSources,
     is_fullscreen: bool,
     pending_input_reveal: bool,
@@ -584,112 +653,48 @@ impl MonitorHost {
         let mut pending = PendingWindows(Vec::with_capacity(4));
         let style = if initial_fullscreen { WS_POPUP } else { WS_POPUP | WS_VISIBLE };
         let s = desc.scale();
-        let (bar_w_dp, border_t_dp, _compact, _) = cfg.resolved_monitor(&desc.device_name, desc.is_portrait());
+        let (bar_w_dp, border_t_dp, compact, mods) = cfg.resolved_monitor(&desc.device_name, desc.is_portrait());
+        let mod_flags = ModuleFlags::from_modules(mods);
+        let bar_pos = cfg.bar.bar_position();
+        let bar_style = cfg.bar.bar_style();
+        let horizontal = bar_pos.is_horizontal();
+        // Concave 4-edge frame path is Left-bar only; other styles/positions use borderless glass pills + floating cards.
+        let bar_borderless = !bar_style.has_frame() || bar_pos != BarPosition::Left;
         let bar_w_px = (bar_w_dp * s).round();
-        let border_t_px = (border_t_dp * s).round();
+        let border_t_px = if bar_borderless { 0.0 } else { (border_t_dp * s).round() };
         let w = desc.width();
         let h = desc.height();
-
-        // CRITICAL: WS_EX_LAYERED + WS_EX_TRANSPARENT makes the full-screen visual overlay
-        // 100% click-through to ALL desktop apps across processes while keeping HostBackdrop live!
-        let visual_hwnd = unsafe {
-            let hw = CreateWindowExW(
-                WS_EX_TOPMOST
-                    | WS_EX_TOOLWINDOW
-                    | WS_EX_NOACTIVATE
-                    | WS_EX_NOREDIRECTIONBITMAP
-                    | WS_EX_LAYERED
-                    | WS_EX_TRANSPARENT,
-                w!("CaelestiaShellWnd"),
-                w!("CaelestiaVisual"),
-                style,
-                desc.rect.left,
-                desc.rect.top,
-                w,
-                h,
-                None,
-                None,
-                Some(hinst),
-                None,
-            )?;
-            SetWindowLongPtrW(hw, GWLP_USERDATA, encode_userdata(mon_idx, InputRole::Visual));
-            pending.0.push(hw);
-            hw
+        let (bar_origin, bar_surface_size) = match bar_pos {
+            BarPosition::Left => ((0, 0), (bar_w_px as i32, h)),
+            BarPosition::Right => ((w - bar_w_px as i32, 0), (bar_w_px as i32, h)),
+            BarPosition::Top => ((0, 0), (w, bar_w_px as i32)),
+            BarPosition::Bottom => ((0, h - bar_w_px as i32), (w, bar_w_px as i32)),
         };
 
-        set_monitor_input_hidden(mon_idx, true);
-
-        // Invisible 1/255-alpha WS_EX_LAYERED input-catcher windows guarantee 100% reliable
-        // Win32 mouse hit-testing across all edges on Windows 11 while remaining visually invisible.
-        // Always start all input HWNDs locked down until the first frame commits.
+        // Invisible 1/255-alpha WS_EX_LAYERED input catchers guarantee reliable hit-testing across
+        // all edges while staying invisible and locked down until the first frame commits.
+        let make_hwnd = |pending: &mut PendingWindows, ex, title, st, rect: (i32, i32, i32, i32), role, input| -> Result<HWND> {
+            unsafe {
+                let hw = CreateWindowExW(ex, w!("CaelestiaShellWnd"), title, st, rect.0, rect.1, rect.2, rect.3, None, None, Some(hinst), None)?;
+                if input { let _ = SetLayeredWindowAttributes(hw, COLORREF(0), 1, LWA_ALPHA); }
+                SetWindowLongPtrW(hw, GWLP_USERDATA, encode_userdata(mon_idx, role));
+                if input { hide_input_hwnd(hw); }
+                pending.0.push(hw);
+                Ok(hw)
+            }
+        };
+        let visual_ex = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP | WS_EX_LAYERED | WS_EX_TRANSPARENT;
         let input_ex = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT;
-        let bar_input_hwnd = unsafe {
-            let hw = CreateWindowExW(
-                input_ex,
-                w!("CaelestiaShellWnd"),
-                w!("CaelestiaBarInput"),
-                WS_POPUP,
-                desc.rect.left,
-                desc.rect.top,
-                bar_w_px as i32,
-                h,
-                None,
-                None,
-                Some(hinst),
-                None,
-            )?;
-            let _ = SetLayeredWindowAttributes(hw, COLORREF(0), 1, LWA_ALPHA);
-            SetWindowLongPtrW(hw, GWLP_USERDATA, encode_userdata(mon_idx, InputRole::BarInput));
-            hide_input_hwnd(hw);
-            pending.0.push(hw);
-            hw
-        };
-
+        // WS_EX_LAYERED + WS_EX_TRANSPARENT keeps the full-screen visual overlay click-through with live HostBackdrop.
+        let visual_hwnd = make_hwnd(&mut pending, visual_ex, w!("CaelestiaVisual"), style, (desc.rect.left, desc.rect.top, w, h), InputRole::Visual, false)?;
+        set_monitor_input_hidden(mon_idx, true);
+        let bar_input_hwnd = make_hwnd(&mut pending, input_ex, w!("CaelestiaBarInput"), WS_POPUP, (desc.rect.left + bar_origin.0, desc.rect.top + bar_origin.1, bar_surface_size.0.max(1), bar_surface_size.1.max(1)), InputRole::BarInput, true)?;
         let trig_w = ((w as f32 * 0.45).min(540.0 * s)) as i32;
-        let trig_x = desc.rect.left + ((bar_w_px as i32 + w - border_t_px as i32) - trig_w) / 2;
-        let top_trigger_hwnd = unsafe {
-            let hw = CreateWindowExW(
-                input_ex,
-                w!("CaelestiaShellWnd"),
-                w!("CaelestiaTopTrigger"),
-                WS_POPUP,
-                trig_x,
-                desc.rect.top,
-                trig_w.max(60),
-                (border_t_px as i32).max(10),
-                None,
-                None,
-                Some(hinst),
-                None,
-            )?;
-            let _ = SetLayeredWindowAttributes(hw, COLORREF(0), 1, LWA_ALPHA);
-            SetWindowLongPtrW(hw, GWLP_USERDATA, encode_userdata(mon_idx, InputRole::TopTrigger));
-            hide_input_hwnd(hw);
-            pending.0.push(hw);
-            hw
-        };
-
-        let panel_input_hwnd = unsafe {
-            let hw = CreateWindowExW(
-                input_ex,
-                w!("CaelestiaShellWnd"),
-                w!("CaelestiaPanelInput"),
-                WS_POPUP,
-                desc.rect.left,
-                desc.rect.top,
-                1,
-                1,
-                None,
-                None,
-                Some(hinst),
-                None,
-            )?;
-            let _ = SetLayeredWindowAttributes(hw, COLORREF(0), 1, LWA_ALPHA);
-            SetWindowLongPtrW(hw, GWLP_USERDATA, encode_userdata(mon_idx, InputRole::PanelInput));
-            hide_input_hwnd(hw);
-            pending.0.push(hw);
-            hw
-        };
+        let trig_l = if bar_pos == BarPosition::Left { bar_w_px as i32 } else { border_t_px as i32 };
+        let trig_r = if bar_pos == BarPosition::Right { bar_w_px as i32 } else { border_t_px as i32 };
+        let trig_x = desc.rect.left + ((trig_l + w - trig_r) - trig_w) / 2;
+        let top_trigger_hwnd = make_hwnd(&mut pending, input_ex, w!("CaelestiaTopTrigger"), WS_POPUP, (trig_x, desc.rect.top, trig_w.max(60), (border_t_px as i32).max(10)), InputRole::TopTrigger, true)?;
+        let panel_input_hwnd = make_hwnd(&mut pending, input_ex, w!("CaelestiaPanelInput"), WS_POPUP, (desc.rect.left, desc.rect.top, 1, 1), InputRole::PanelInput, true)?;
 
         let spec = FrameGeometrySpec {
             width: w as f32,
@@ -706,7 +711,15 @@ impl MonitorHost {
         };
 
         let tint = palette.surface.with_alpha(cfg.appearance.surface_opacity);
-        let tree = MonitorVisualTree::new(
+        // Pass bar-local rect; `set_bar_placement` shifts it by `bar_origin` once.
+        let island_bar = bar_borderless.then(|| {
+            if horizontal {
+                RectF::new(0.0, 0.0, bar_surface_size.0 as f32, bar_surface_size.1 as f32)
+            } else {
+                crate::render::draw::island_pill_rect(bar_w_px, h as f32, s, compact)
+            }
+        });
+        let mut tree = MonitorVisualTree::new(
             gfx,
             visual_hwnd,
             w,
@@ -715,11 +728,23 @@ impl MonitorHost {
             cfg.appearance.blur_sigma_dp * s,
             tint,
             &spec,
+            island_bar,
+        )?;
+        tree.ensure_bar_size(bar_surface_size.0, bar_surface_size.1)?;
+        tree.set_bar_placement(
+            windows_numerics::Vector2::new(bar_origin.0 as f32, bar_origin.1 as f32),
+            horizontal,
         )?;
         if initial_fullscreen {
             tree.set_visible(false)?;
         }
         pending.0.clear();
+
+        let dash_avail_w = if horizontal {
+            (w as f32 - 48. * s).max(200. * s)
+        } else {
+            (w as f32 - bar_w_px - border_t_px - 2. * spec.inner_r - 40. * s).max(200. * s)
+        };
 
         Ok(Self {
             mon_idx,
@@ -733,15 +758,18 @@ impl MonitorHost {
             tree,
             bar_w_px,
             border_t_px,
+            bar_pos,
+            bar_borderless,
+            mod_flags,
+            bar_origin,
+            bar_surface_size,
             ws_trail: WorkspaceTrailAnim::new(),
             ws_sample: Instant::now(),
             dash_anim: TimedAnim::new(0.0, AnimCurve::ExpressiveDefaultSpatial),
-            dashboard: Dashboard::new(
-                w as f32, h as f32, s,
-                (w as f32 - bar_w_px - border_t_px - 2. * spec.inner_r - 40. * s).max(200. * s),
-            ),
+            dashboard: Dashboard::new(w as f32, h as f32, s, dash_avail_w),
             popout_anim: TimedAnim::new(0.0, AnimCurve::ExpressiveDefaultSpatial),
             popout_content: TimedAnim::new(1., AnimCurve::Standard),
+            popout_x_anim: TimedAnim::new(w as f32 * 0.5, AnimCurve::ExpressiveDefaultSpatial),
             popout_y_anim: TimedAnim::new(h as f32 * 0.5, AnimCurve::ExpressiveDefaultSpatial),
             popout_w_anim: TimedAnim::new(300.0 * s, AnimCurve::ExpressiveDefaultSpatial),
             popout_h_anim: TimedAnim::new(140.0 * s, AnimCurve::ExpressiveDefaultSpatial),
@@ -751,6 +779,8 @@ impl MonitorHost {
             disk_anim: TimedAnim::new(0.0, AnimCurve::StandardDecel),
             viz_phase: 0.0,
             audio_peak: 0.0,
+            viz_state: VizAnimState::default(),
+            viz_was_audible: false,
             render_cache: RenderCache::default(),
             playback: PlaybackMotion::new(false),
             dash_open: false,
@@ -758,6 +788,7 @@ impl MonitorHost {
             dash_grace_until: None,
             popout_kind: PopoutKind::None,
             preview_aspect: None,
+            popout_center_x: w as f32 * 0.5,
             popout_center_y: h as f32 * 0.5,
             popout_opened_at: Instant::now(),
             right_mode: RightPanelMode::None,
@@ -781,6 +812,7 @@ impl MonitorHost {
             panel_rect: None,
             panel_target_size: None,
             panel_input_target: None,
+            floating_panel_xform: None,
             fullscreen_sources: FullscreenSources { shell: initial_fullscreen, motionwm: false, shell_exit_at: None },
             is_fullscreen: initial_fullscreen,
             pending_input_reveal: !initial_fullscreen,
@@ -817,6 +849,7 @@ impl MonitorHost {
             || self.dashboard.active()
             || self.popout_anim.active
             || self.popout_content.active
+            || self.popout_x_anim.active
             || self.popout_y_anim.active
             || self.popout_w_anim.active
             || self.popout_h_anim.active
@@ -854,20 +887,35 @@ impl MonitorHost {
 
     fn popout_target_dims_px(&self, kind: PopoutKind, cfg: &ShellConfig, content: PopoutContent) -> (f32, f32) {
         let s = self.desc.scale();
+        let w = self.desc.width() as f32;
         let h = self.desc.height() as f32;
-        let inner_r = cfg.appearance.border_rounding_dp * s;
-        let fillet_r = cfg.appearance.border_smoothing_dp * s;
-        let content = PopoutContent { preview_aspect: self.preview_aspect, ..content };
+        let inner_r = if self.bar_borderless { 0.0 } else { cfg.appearance.border_rounding_dp * s };
+        let fillet_r = if self.bar_borderless { 0.0 } else { cfg.appearance.border_smoothing_dp * s };
+        let content = PopoutContent {
+            preview_aspect: self.preview_aspect,
+            notification_height: self.notification_height,
+            ..content
+        };
         let (pw, ph) = render::draw::popout_size(kind, content);
-        let max_h = h - self.border_t_px * 2.0 - inner_r * 2.0 - fillet_r * 2.0 - 16.0 * s;
-        let max_w = self.desc.width() as f32 - self.bar_w_px - self.border_t_px - inner_r * 2.;
-        let fitted = s.min(max_h / ph.max(1.)).min(max_w / pw.max(1.));
+        let (max_w, max_h) = if self.bar_pos.is_horizontal() {
+            (w - 24.0 * s, h - self.bar_w_px - 24.0 * s)
+        } else {
+            (
+                w - self.bar_w_px - self.border_t_px - inner_r * 2.0 - 16.0 * s,
+                h - self.border_t_px * 2.0 - inner_r * 2.0 - fillet_r * 2.0 - 16.0 * s,
+            )
+        };
+        let fitted = s.min(max_h.max(60.0) / ph.max(1.)).min(max_w.max(60.0) / pw.max(1.));
         (pw * fitted, ph * fitted)
     }
 
     fn right_panel_max_height_px(&self, cfg: &ShellConfig, top_anchor: bool) -> f32 {
         let s = self.desc.scale();
         let h = self.desc.height() as f32;
+        if self.bar_borderless {
+            let bar_reserve = if self.bar_pos.is_horizontal() { self.bar_w_px + 12.0 * s } else { 16.0 * s };
+            return (h - bar_reserve - 20.0 * s).max(0.0);
+        }
         let inner_r = cfg.appearance.border_rounding_dp * s;
         let fillet_r = cfg.appearance.border_smoothing_dp * s;
         let margin = if top_anchor { inner_r + fillet_r + 12.0 * s } else { inner_r + 20. * s };
@@ -888,6 +936,11 @@ impl MonitorHost {
     fn clamped_popout_y(&self, center_y: f32, ph: f32, cfg: &ShellConfig) -> f32 {
         let s = self.desc.scale();
         let h = self.desc.height() as f32;
+        if self.bar_borderless {
+            let min_y = 10.0 * s;
+            let max_y = (h - ph - 10.0 * s).max(min_y);
+            return (center_y - ph * 0.5).clamp(min_y, max_y);
+        }
         let inner_r = cfg.appearance.border_rounding_dp * s;
         let fillet_r = cfg.appearance.border_smoothing_dp * s;
         let min_y = self.border_t_px + inner_r + fillet_r + 8.0 * s;
@@ -895,67 +948,113 @@ impl MonitorHost {
         (center_y - ph * 0.5).clamp(min_y, max_y)
     }
 
-    /// Returns `(frame_spec, reveal_rect, final_target_rect, full_target_size, anim_opacity, slide_progress, slot, slide_from_right, slide_from_top)`.
-    fn compute_frame_spec(&self, cfg: &ShellConfig, content: PopoutContent) -> (FrameGeometrySpec, Option<RectF>, Option<RectF>, Option<(f32, f32)>, f32, f32, ActivePanelSlot, bool, bool) {
+    fn clamped_popout_x(&self, center_x: f32, pw: f32) -> f32 {
+        let s = self.desc.scale();
+        let w = self.desc.width() as f32;
+        let min_x = 10.0 * s;
+        let max_x = (w - pw - 10.0 * s).max(min_x);
+        (center_x - pw * 0.5).clamp(min_x, max_x)
+    }
+
+    fn popout_final_origin(&self, center_x: f32, center_y: f32, pw: f32, ph: f32, cfg: &ShellConfig) -> (f32, f32) {
         let s = self.desc.scale();
         let w = self.desc.width() as f32;
         let h = self.desc.height() as f32;
-        let inner_r = cfg.appearance.border_rounding_dp * s;
-        let fillet_r = cfg.appearance.border_smoothing_dp * s;
-        let panel_r = cfg.appearance.panel_rounding_dp * s;
+        let gap = if self.bar_borderless { 6.0 * s } else { 0.0 };
+        match self.bar_pos {
+            BarPosition::Left => (self.bar_w_px + gap, self.clamped_popout_y(center_y, ph, cfg)),
+            BarPosition::Right => (w - self.bar_w_px - gap - pw, self.clamped_popout_y(center_y, ph, cfg)),
+            BarPosition::Top => (self.clamped_popout_x(center_x, pw), self.bar_w_px + gap),
+            BarPosition::Bottom => (self.clamped_popout_x(center_x, pw), h - self.bar_w_px - gap - ph),
+        }
+    }
 
-        let mut top_dash = PanelProtrusion::default();
-        let mut left_pop = PanelProtrusion::default();
-        let mut right_pan = PanelProtrusion::default();
-        let mut active_panel_rect: Option<RectF> = None;
-        let mut final_target_rect: Option<RectF> = None;
-        let mut target_size: Option<(f32, f32)> = None;
-        let mut anim_opacity = 1.0f32;
-        let mut slide_progress = 1.0f32;
-        let mut slot = ActivePanelSlot::None;
-        let mut from_right = false;
-        let mut from_top = false;
+    /// Resets transient panel state before activating a new panel slot.
+    fn clear_inactive_panels(&mut self, keep_dash: bool, keep_popout: bool, keep_right: bool) {
+        if !keep_dash {
+            self.dash_open = false;
+            self.dash_anim.snap(0.0);
+        }
+        if !keep_popout {
+            self.popout_anim.snap(0.0);
+            self.popout_kind = PopoutKind::None;
+        }
+        if !keep_right {
+            self.right_anim.snap(0.0);
+            self.right_mode = RightPanelMode::None;
+            self.osd_close_at = None;
+            self.toast_close_at = None;
+        }
+        self.hovered_panel_idx = None;
+        self.hover_close_at = None;
+        self.clip_dirty = true;
+        self.panel_dirty = true;
+    }
 
-        // Keep the dashboard proportions stable on narrow and high-DPI screens.
+    fn compute_frame_spec(&self, cfg: &ShellConfig, content: PopoutContent) -> FrameLayout {
+        let (s, w, h) = (self.desc.scale(), self.desc.width() as f32, self.desc.height() as f32);
+        let (inner_r, fillet_r, panel_r) = (
+            cfg.appearance.border_rounding_dp * s,
+            cfg.appearance.border_smoothing_dp * s,
+            cfg.appearance.panel_rounding_dp * s,
+        );
+        let (mut top_dash, mut left_pop, mut right_pan) = (PanelProtrusion::default(), PanelProtrusion::default(), PanelProtrusion::default());
+        let (mut panel_rect, mut final_target_rect, mut target_size) = (None, None, None);
+        let (mut glass_opacity, mut content_opacity, mut slide_progress) = (1.0f32, 1.0f32, 1.0f32);
+        let (mut slot, mut from_right, mut from_top, mut nudge_dir) = (ActivePanelSlot::None, false, false, (0.0f32, -1.0f32));
+        let borderless = self.bar_borderless;
+        let edge_inset = if borderless { 10.0 * s } else { self.border_t_px };
+        let bar_gap = if borderless { 6.0 * s } else { 0.0 };
+
         let dash_t = self.dash_anim.value.max(0.0);
+        let pop_t = self.popout_anim.value.max(0.0);
+        let right_t = self.right_anim.value.max(0.0);
         if dash_t > 0.005 {
             let (dash_w, target_h) = self.dashboard.size();
             let dash_h = target_h * dash_t;
-            let cx = (self.bar_w_px + (w - self.border_t_px)) * 0.5;
-            top_dash = PanelProtrusion {
-                span_start: cx - dash_w * 0.5,
-                span_end: cx + dash_w * 0.5,
-                depth: dash_h,
+            let cx = match self.bar_pos {
+                BarPosition::Left => (self.bar_w_px + (w - self.border_t_px)) * 0.5,
+                BarPosition::Right => (self.border_t_px + (w - self.bar_w_px)) * 0.5,
+                BarPosition::Top | BarPosition::Bottom => w * 0.5,
             };
-            active_panel_rect = Some(RectF::new(top_dash.span_start, self.border_t_px, dash_w, dash_h));
-            final_target_rect = Some(RectF::new(top_dash.span_start, self.border_t_px, dash_w, target_h));
+            let dash_x = (cx - dash_w * 0.5).clamp(10.0 * s, (w - dash_w - 10.0 * s).max(10.0 * s));
+            let (dash_y, nd) = match self.bar_pos {
+                BarPosition::Top => (self.bar_w_px + bar_gap, (0.0, -1.0)),
+                BarPosition::Bottom => ((h - self.bar_w_px - bar_gap - target_h).max(10.0 * s), (0.0, 1.0)),
+                BarPosition::Left | BarPosition::Right => (edge_inset, (0.0, -1.0)),
+            };
+            top_dash = PanelProtrusion { span_start: dash_x, span_end: dash_x + dash_w, depth: dash_h };
+            let full = RectF::new(dash_x, dash_y, dash_w, target_h);
+            panel_rect = Some(if borderless { full } else { RectF::new(dash_x, dash_y, dash_w, dash_h) });
+            final_target_rect = Some(full);
             target_size = Some((dash_w, target_h));
-            anim_opacity = (dash_t * 1.4).clamp(0.0, 1.0);
-            slide_progress = dash_t.clamp(0.0, 1.0);
-            slot = ActivePanelSlot::Dashboard;
-            from_top = true;
-        }
-
-        // Left-bar popout with liquid-glass Y/W/H morphing (`00:11–00:17`!)
-        let pop_t = self.popout_anim.value.max(0.0);
-        if pop_t > 0.005 && self.popout_kind != PopoutKind::None && active_panel_rect.is_none() {
+            let op = (dash_t * 1.4).clamp(0.0, 1.0);
+            (glass_opacity, content_opacity, slide_progress, slot, from_top, nudge_dir) = (op, op, dash_t.clamp(0.0, 1.0), ActivePanelSlot::Dashboard, true, nd);
+        } else if pop_t > 0.005 && self.popout_kind != PopoutKind::None {
             let (target_w, target_h) = self.popout_target_dims_px(self.popout_kind, cfg, content);
-            let cur_w = self.popout_w_anim.value.max(40.0) * pop_t;
-            let cur_h = self.popout_h_anim.value.max(40.0);
-            let cur_y = self.popout_y_anim.value;
-            let final_y = self.clamped_popout_y(self.popout_center_y, target_h, cfg);
-            left_pop = PanelProtrusion { span_start: cur_y, span_end: cur_y + cur_h, depth: cur_w };
-            active_panel_rect = Some(RectF::new(self.bar_w_px, cur_y, cur_w, cur_h));
-            final_target_rect = Some(RectF::new(self.bar_w_px, final_y, target_w, target_h));
+            let (morph_w, morph_h) = (self.popout_w_anim.value.max(40.0), self.popout_h_anim.value.max(40.0));
+            let (final_x, final_y) = self.popout_final_origin(self.popout_center_x, self.popout_center_y, target_w, target_h, cfg);
+            let (cur_x, cur_y) = (self.popout_x_anim.value, self.popout_y_anim.value);
+            nudge_dir = match self.bar_pos {
+                BarPosition::Left => (-1.0, 0.0),
+                BarPosition::Right => (1.0, 0.0),
+                BarPosition::Top => (0.0, -1.0),
+                BarPosition::Bottom => (0.0, 1.0),
+            };
+            panel_rect = Some(if borderless {
+                RectF::new(cur_x, cur_y, target_w, target_h)
+            } else {
+                let cur_w = morph_w * pop_t;
+                left_pop = PanelProtrusion { span_start: cur_y, span_end: cur_y + morph_h, depth: cur_w };
+                RectF::new(self.bar_w_px, cur_y, cur_w, morph_h)
+            });
+            final_target_rect = Some(RectF::new(final_x, final_y, target_w, target_h));
             target_size = Some((target_w, target_h));
-            anim_opacity = (pop_t * 1.4).clamp(0.0, 1.0) * self.popout_content.value;
+            glass_opacity = (pop_t * 1.4).clamp(0.0, 1.0);
+            content_opacity = glass_opacity * self.popout_content.value;
             slide_progress = pop_t.clamp(0.0, 1.0);
             slot = ActivePanelSlot::Popout;
-        }
-
-        // Right-edge panel (OSD / Session / Notifications / Toast)
-        let right_t = self.right_anim.value.max(0.0);
-        if right_t > 0.005 && self.right_mode != RightPanelMode::None && active_panel_rect.is_none() {
+        } else if right_t > 0.005 && self.right_mode != RightPanelMode::None {
             let (rw_dp, rh_dp, top_anchor) = match self.right_mode {
                 RightPanelMode::Osd(OsdKind::Volume | OsdKind::Microphone | OsdKind::Brightness) => (68.0, 210.0, false),
                 RightPanelMode::Osd(_) => (212.0, 74.0, false),
@@ -968,34 +1067,39 @@ impl MonitorHost {
             let rw = target_w * right_t;
             let rh = (rh_dp * s).min(self.right_panel_max_height_px(cfg, top_anchor));
             let ry = if top_anchor {
-                self.border_t_px + inner_r + fillet_r + 12.0 * s
+                match self.bar_pos {
+                    BarPosition::Top => self.bar_w_px + bar_gap + 4.0 * s,
+                    BarPosition::Bottom => (edge_inset + 6.0 * s).min((h - self.bar_w_px - bar_gap - rh - 6.0 * s).max(edge_inset)),
+                    _ if borderless => edge_inset + 6.0 * s,
+                    _ => self.border_t_px + inner_r + fillet_r + 12.0 * s,
+                }
             } else {
-                (h - rh) * 0.5
+                let (min_y, max_bot) = match self.bar_pos {
+                    BarPosition::Top => (self.bar_w_px + bar_gap + 4.0 * s, h - edge_inset),
+                    BarPosition::Bottom => (edge_inset, h - self.bar_w_px - bar_gap - 4.0 * s),
+                    _ => (0.0, h),
+                };
+                min_y + ((max_bot - min_y).max(rh) - rh) * 0.5
             };
-            right_pan = PanelProtrusion { span_start: ry, span_end: ry + rh, depth: rw };
-            active_panel_rect = Some(RectF::new(w - self.border_t_px - rw, ry, rw, rh));
-            final_target_rect = Some(RectF::new(w - self.border_t_px - target_w, ry, target_w, rh));
+            let flip_left = self.bar_pos == BarPosition::Right;
+            let final_x = if flip_left { edge_inset } else { w - edge_inset - target_w };
+            let full = RectF::new(final_x, ry, target_w, rh);
+            if !borderless { right_pan = PanelProtrusion { span_start: ry, span_end: ry + rh, depth: rw }; }
+            panel_rect = Some(if borderless { full } else { RectF::new(w - edge_inset - rw, ry, rw, rh) });
+            final_target_rect = Some(full);
             target_size = Some((target_w, rh));
-            anim_opacity = (right_t * 1.4).clamp(0.0, 1.0);
-            slide_progress = right_t.clamp(0.0, 1.0);
-            slot = ActivePanelSlot::Right;
-            from_right = true;
+            let op = (right_t * 1.4).clamp(0.0, 1.0);
+            (glass_opacity, content_opacity, slide_progress, slot, from_right, nudge_dir) = (
+                op, op, right_t.clamp(0.0, 1.0), ActivePanelSlot::Right, !flip_left,
+                if flip_left { (-1.0, 0.0) } else { (1.0, 0.0) },
+            );
         }
 
         let spec = FrameGeometrySpec {
-            width: w,
-            height: h,
-            bar_w: self.bar_w_px,
-            border_t: self.border_t_px,
-            inner_r,
-            fillet_r,
-            panel_r,
-            top_dashboard: top_dash,
-            left_popout: left_pop,
-            right_panel: right_pan,
-            bottom_launcher: PanelProtrusion::default(),
+            width: w, height: h, bar_w: self.bar_w_px, border_t: self.border_t_px, inner_r, fillet_r, panel_r,
+            top_dashboard: top_dash, left_popout: left_pop, right_panel: right_pan, bottom_launcher: PanelProtrusion::default(),
         };
-        (spec, active_panel_rect, final_target_rect, target_size, anim_opacity, slide_progress, slot, from_right, from_top)
+        FrameLayout { spec, panel_rect, final_target_rect, target_size, glass_opacity, content_opacity, slide_progress, slot, from_right, from_top, nudge_dir }
     }
 
     // Input stays at the final HWND location to avoid resizing a layered window
@@ -1005,6 +1109,21 @@ impl MonitorHost {
         let reveal = self.panel_rect?;
         let mut u = x + target.x.floor() - reveal.x;
         let mut v = y + target.y.floor() - reveal.y;
+        if self.bar_borderless {
+            if !(self.dash_open || (self.popout_anim.to > 0.5 && self.popout_content.value > 0.5) || self.right_anim.to > 0.5) {
+                return None;
+            }
+            // Exact inverse of `set_floating_panel_bounds`: directional 8px nudge + center-anchored scale.
+            if let Some((prog, nd)) = self.floating_panel_xform {
+                let p = prog.clamp(0.0, 1.0);
+                let s = 0.93 + 0.07 * p;
+                let nudge = 8.0 * (1.0 - p);
+                let (cx, cy) = (reveal.w * 0.5, reveal.h * 0.5);
+                u = cx + (u - nd.0 * nudge - cx) / s;
+                v = cy + (v - nd.1 * nudge - cy) / s;
+            }
+            return RectF::new(0., 0., reveal.w, reveal.h).contains(u, v).then_some((u, v));
+        }
         if !RectF::new(0., 0., reveal.w, reveal.h).contains(u, v) {
             return None;
         }
@@ -1090,6 +1209,9 @@ impl MonitorHost {
             self.panel_rect = None;
             self.panel_target_size = None;
             self.panel_input_target = None;
+            let _ = self.tree.release_panel_surface();
+            let _ = self.tree.release_viz_surface();
+            self.viz_state.reset();
             let _ = self.tree.set_visible(false);
             unsafe {
                 let _ = ShowWindow(self.visual_hwnd, SW_HIDE);
@@ -1137,7 +1259,10 @@ const FULLSCREEN_SETTLE: Duration = Duration::from_millis(200);
 const FULLSCREEN_EXIT_DEBOUNCE: Duration = Duration::from_millis(200);
 const FULLSCREEN_FALLBACK_RECHECK: Duration = Duration::from_secs(2);
 const INPUT_REVEAL_RETRY_DELAY: Duration = Duration::from_millis(50);
-const MEDIA_FRAME_INTERVAL: Duration = Duration::from_millis(33);
+const MEDIA_FRAME_INTERVAL: Duration = Duration::from_millis(16);
+/// Minimum interval between bar visualizer repaints (~166 Hz cap):
+/// 1:1 native VSync on 60/120/144 Hz, exact 2:1 (120 FPS) on 240 Hz.
+const BAR_VIZ_MIN_INTERVAL: Duration = Duration::from_millis(6);
 /// Long enough that reopening a panel straight away keeps the driver's buffers.
 const GPU_TRIM_DELAY: Duration = Duration::from_secs(3);
 
@@ -1231,6 +1356,8 @@ struct ShellApp {
     devices_ctl: DeviceListController,
     /// Settings changed on the Settings page and not yet written to the file.
     unsaved: Vec<Setting>,
+    /// Set when a "Reset defaults" write is still pending (or failed transiently and needs retry).
+    reset_pending: bool,
     save_at: Option<Instant>,
     save_retries: u8,
     saved_config_rev: u64,
@@ -1252,8 +1379,14 @@ struct ShellApp {
     radio_ctl: RadioController,
     // Per-monitor hosts
     hosts: Vec<MonitorHost>,
+    // On-demand standalone frosted Settings window (0 MB idle RAM when closed)
+    settings_window: Option<SettingsWindow>,
+    settings_hub: SettingsHubState,
+    settings_cache: RenderCache,
+    settings_saved_flash_at: Option<Instant>,
     _fullscreen_watcher: FullscreenWatcher,
     pending_monitor_rebuild: bool,
+    pending_rebuild_at: Option<Instant>,
     pending_appbar_check: bool,
     fullscreen_recheck_at: Option<Instant>,
     input_reveal_retry_at: Option<Instant>,
@@ -1264,7 +1397,13 @@ struct ShellApp {
     appbar_retry_delay: Duration,
     gauge_request: std::sync::mpsc::SyncSender<(bool, bool)>,
     last_gauge_sample: Instant,
+    last_bar_media_frame: Instant,
+    last_settings_viz_frame: Instant,
     gpu_trim_at: Option<Instant>,
+    any_mod_flags: ModuleFlags,
+    viz_animating: bool,
+    preview_pending_hwnd: Arc<AtomicU64>,
+    preview_worker_running: Arc<AtomicBool>,
 }
 
 impl ShellApp {
@@ -1355,6 +1494,7 @@ impl ShellApp {
             lyrics_ctl,
             devices_ctl,
             unsaved: Vec::new(),
+            reset_pending: false,
             save_at: None,
             save_retries: 0,
             saved_config_rev: 0,
@@ -1373,8 +1513,13 @@ impl ShellApp {
             brightness_ctl,
             radio_ctl,
             hosts: Vec::new(),
+            settings_window: None,
+            settings_hub: SettingsHubState::default(),
+            settings_cache: RenderCache::default(),
+            settings_saved_flash_at: None,
             _fullscreen_watcher: FullscreenWatcher::new(),
             pending_monitor_rebuild: false,
+            pending_rebuild_at: None,
             pending_appbar_check: false,
             fullscreen_recheck_at: None,
             input_reveal_retry_at: None,
@@ -1384,10 +1529,26 @@ impl ShellApp {
             appbar_check: None,
             appbar_retry_delay: APPBAR_SETTLE,
             last_gauge_sample: Instant::now(),
+            last_bar_media_frame: Instant::now(),
+            last_settings_viz_frame: Instant::now(),
             gpu_trim_at: Some(Instant::now() + GPU_TRIM_DELAY),
+            any_mod_flags: ModuleFlags::default(),
+            viz_animating: false,
+            preview_pending_hwnd: Arc::new(AtomicU64::new(0)),
+            preview_worker_running: Arc::new(AtomicBool::new(false)),
         };
         app.rebuild_monitors()?;
         Ok(app)
+    }
+
+    fn refresh_module_flags(&mut self) {
+        let mut any = ModuleFlags::from_modules(&self.config.bar.modules);
+        for h in &mut self.hosts {
+            let mods = self.config.resolved_monitor(&h.desc.device_name, h.desc.is_portrait()).3;
+            h.mod_flags = ModuleFlags::from_modules(mods);
+            any = any.or(h.mod_flags);
+        }
+        self.any_mod_flags = any;
     }
 
     fn enabled_monitors(&self) -> Vec<MonitorDesc> {
@@ -1480,6 +1641,7 @@ impl ShellApp {
     }
 
     fn rebuild_monitors(&mut self) -> Result<()> {
+        self.pending_rebuild_at = None;
         self.destroy_hosts();
         UI_TOPOLOGY_GENERATION.fetch_add(1, Ordering::AcqRel);
         self.create_hosts()
@@ -1513,6 +1675,7 @@ impl ShellApp {
             }
             self.hosts.push(host);
         }
+        self.refresh_module_flags();
         self.appbar_retry_delay = APPBAR_SETTLE;
         if self.register_appbars && !self.hosts.is_empty() {
             self.ensure_appbars();
@@ -1554,21 +1717,23 @@ impl ShellApp {
                 .is_some_and(|m| !bars.is_reserved(m.rect, m.work))
         }).peekable();
         if missing.peek().is_none() {
-            self.appbar_retry_delay = APPBAR_SETTLE;
+            self.refresh_module_flags();
+        self.appbar_retry_delay = APPBAR_SETTLE;
             return;
         }
 
         // The logon task can run before Explorer has a taskbar. Do not let
         // our proxy become the only Shell_TrayWnd in that interval.
         if explorer_tray_ready() && stop_tray_service() {
+            let bar_pos = self.config.bar.bar_position();
             for h in missing {
                 // Explorer may have discarded the registration itself. Remove
                 // any surviving edges before issuing a fresh ABM_NEW for each.
                 h.appbar = None;
                 let gap = (self.config.motionwm.outer_gap_compensation_dp * h.desc.scale()).round() as i32;
-                let left = (h.bar_w_px as i32 - gap).max(1);
-                let border = (h.border_t_px as i32 - gap).max(1);
-                match FrameAppBars::register(self.hinst, &h.desc, left, border) {
+                let primary_px = (h.bar_w_px as i32 - gap).max(1);
+                let border_px = if h.bar_borderless { 0 } else { (h.border_t_px as i32 - gap).max(1) };
+                match FrameAppBars::register_for_position(self.hinst, &h.desc, bar_pos, primary_px, border_px) {
                     Ok(bars) => h.appbar = Some(bars),
                     Err(err) => eprintln!("AppBar registration failed on {}: {err}", h.desc.device_name),
                 }
@@ -1581,6 +1746,9 @@ impl ShellApp {
     }
 
     fn recover_graphics_device(&mut self) -> Result<()> {
+        self.close_settings_window();
+        // Drop all factory-bound D2D stroke styles/geometries tied to the lost GraphicsEngine.
+        self.settings_cache = RenderCache::default();
         let gfx = GraphicsEngine::new()?;
         self.destroy_hosts();
         self.gfx = gfx;
@@ -1604,6 +1772,34 @@ impl ShellApp {
             h.right_anim.set_target(0.0, 0.20, AnimCurve::Standard);
             h.hover_close_at = None;
             h.clip_dirty = true;
+        }
+    }
+
+    fn enter_dashboard_tab(&mut self, tab: u8, entered_media: bool, entered_perf: bool) {
+        if entered_perf {
+            let _ = self.gauge_request.try_send((true, true));
+            self.last_gauge_sample = Instant::now();
+        }
+        if entered_media {
+            self.retry_failed_lyrics();
+        }
+        let _ = tab;
+        self.sync_lyrics();
+    }
+
+    fn open_dashboard_tab(&mut self, mon_idx: usize, tab: u8) {
+        let (mut was_open, mut entered_media, mut entered_perf) = (false, false, false);
+        if let Some(h) = self.hosts.get_mut(mon_idx) {
+            was_open = h.dash_open;
+            entered_media = tab == 1 && (!was_open || h.dashboard.tab() != 1);
+            entered_perf = tab == 2 && (!was_open || h.dashboard.tab() != 2);
+            h.dashboard.select(tab);
+            h.panel_dirty = true;
+        }
+        if was_open {
+            self.enter_dashboard_tab(tab, entered_media, entered_perf);
+        } else {
+            self.open_dashboard(mon_idx);
         }
     }
 
@@ -1642,21 +1838,12 @@ impl ShellApp {
             h.cpu_anim.set_target(init_cpu, 0.25, AnimCurve::StandardDecel);
             h.ram_anim.set_target(init_ram_pct, 0.25, AnimCurve::StandardDecel);
             h.disk_anim.set_target(init_disk, 0.25, AnimCurve::StandardDecel);
-            h.popout_anim.snap(0.0);
-            h.popout_kind = PopoutKind::None;
-            h.right_anim.snap(0.0);
-            h.right_mode = RightPanelMode::None;
-            h.osd_close_at = None;
-            h.toast_close_at = None;
+            h.clear_inactive_panels(true, false, false);
             h.dash_open = true;
             h.playback = PlaybackMotion::new(self.media.playing);
             h.render_cache.prewarm_media();
-            h.hovered_panel_idx = None;
             h.dash_grace_until = Some(Instant::now() + Duration::from_millis(1200));
             h.dash_anim.set_target(1.0, AnimCurve::ExpressiveDefaultSpatial.default_duration_s(), AnimCurve::ExpressiveDefaultSpatial);
-            h.hover_close_at = None;
-            h.clip_dirty = true;
-            h.panel_dirty = true;
         }
         if self.hosts.get(mon_idx).is_some_and(|h| h.dashboard.tab() == 1) {
             self.retry_failed_lyrics();
@@ -1665,6 +1852,11 @@ impl ShellApp {
     }
 
     fn open_popout(&mut self, mon_idx: usize, kind: PopoutKind, center_y: f32) {
+        let cx = self.hosts.get(mon_idx).map_or(0.0, |h| h.desc.width() as f32 * 0.5);
+        self.open_popout_at(mon_idx, kind, cx, center_y);
+    }
+
+    fn open_popout_at(&mut self, mon_idx: usize, kind: PopoutKind, center_x: f32, center_y: f32) {
         if kind == PopoutKind::None || self.hosts.get(mon_idx).is_none_or(|h| h.is_fullscreen) {
             return;
         }
@@ -1690,15 +1882,13 @@ impl ShellApp {
                     } else { 16. / 9. }
                 });
             }
+            if kind == PopoutKind::Notifications {
+                h.layout_notifications(&self.notifications, cfg);
+            }
             let (tw, th) = h.popout_target_dims_px(kind, cfg, content);
-            let ty = h.clamped_popout_y(center_y, th, cfg);
+            let (tx, ty) = h.popout_final_origin(center_x, center_y, tw, th, cfg);
             h.switch_anim.snap(switch);
-            h.dash_open = false;
-            h.dash_anim.snap(0.0);
-            h.right_anim.snap(0.0);
-            h.right_mode = RightPanelMode::None;
-            h.osd_close_at = None;
-            h.toast_close_at = None;
+            h.clear_inactive_panels(false, true, false);
             // Let the incoming labels emerge as the shell reaches the new anchor.
             if was_open && kind != h.popout_kind {
                 h.popout_content.snap(0.);
@@ -1707,37 +1897,28 @@ impl ShellApp {
                 h.popout_content.snap(1.);
             }
             h.popout_kind = kind;
+            h.popout_center_x = center_x;
             h.popout_center_y = center_y;
             h.popout_opened_at = Instant::now();
             h.hovered_tray_idx = None;
-            h.hovered_panel_idx = None;
             if was_open {
-                // Liquid-glass morph directly from the previous popout's Y/W/H (`00:11–00:17`!)
+                // Liquid-glass morph directly from the previous popout's X/Y/W/H!
+                h.popout_x_anim.set_target(tx, 0.30, AnimCurve::ExpressiveDefaultSpatial);
                 h.popout_y_anim.set_target(ty, 0.30, AnimCurve::ExpressiveDefaultSpatial);
                 h.popout_w_anim.set_target(tw, 0.30, AnimCurve::ExpressiveDefaultSpatial);
                 h.popout_h_anim.set_target(th, 0.30, AnimCurve::ExpressiveDefaultSpatial);
             } else {
+                h.popout_x_anim.snap(tx);
                 h.popout_y_anim.snap(ty);
                 h.popout_w_anim.snap(tw);
                 h.popout_h_anim.snap(th);
             }
-            h.popout_anim.set_target(1.0, 0.36, AnimCurve::ExpressiveDefaultSpatial);
-            h.hover_close_at = None;
-            h.clip_dirty = true;
-            h.panel_dirty = true;
+            h.popout_anim.set_target(1.0, 0.32, AnimCurve::ExpressiveDefaultSpatial);
         }
-        if kind == PopoutKind::ActiveWindow {
-            if let Some(hwnd) = self.motionwm.focused_window.as_ref().map(|w| w.handle) {
-                let tx = self.bus.sender();
-                std::thread::Builder::new()
-                    .name("win-preview".into())
-                    .spawn(move || {
-                        if let Some(prev) = capture_window_preview(hwnd, 1000, 740) {
-                            tx.send(ShellEvent::WindowPreviewReady(prev));
-                        }
-                    })
-                    .ok();
-            }
+        if kind == PopoutKind::ActiveWindow
+            && let Some(hwnd) = self.motionwm.focused_window.as_ref().map(|w| w.handle)
+        {
+            self.request_window_preview(hwnd);
         }
         match kind {
             // The mode may have been changed in Windows Settings since the last read.
@@ -1757,6 +1938,7 @@ impl ShellApp {
             wifi_switch: self.wifi_radio.is_some(),
             wifi_rows: wifi_rows(&self.wifi_networks, self.wifi_radio),
             bluetooth_rows: bluetooth_rows(&self.bluetooth_devices, self.bluetooth.powered),
+            notification_height: 0.0,
         }
     }
 
@@ -1771,16 +1953,66 @@ impl ShellApp {
         f32::from(u8::from(on))
     }
 
+    /// Coalesces rapid hover/click preview requests onto at most one worker thread.
+    fn request_window_preview(&self, hwnd: u64) {
+        if hwnd == 0 {
+            return;
+        }
+        self.preview_pending_hwnd.store(hwnd, Ordering::Release);
+        if self.preview_worker_running.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let pending = Arc::clone(&self.preview_pending_hwnd);
+        let running = Arc::clone(&self.preview_worker_running);
+        let tx = self.bus.sender();
+        let spawned = std::thread::Builder::new()
+            .name("win-preview".into())
+            .spawn(move || loop {
+                let hwnd = pending.swap(0, Ordering::AcqRel);
+                if hwnd != 0
+                    && let Some(prev) = capture_window_preview(hwnd, 1000, 740)
+                    && pending.load(Ordering::Acquire) == 0
+                {
+                    tx.send(ShellEvent::WindowPreviewReady(prev));
+                }
+                if pending.load(Ordering::Acquire) == 0 {
+                    running.store(false, Ordering::Release);
+                    if pending.load(Ordering::Acquire) == 0 || running.swap(true, Ordering::AcqRel) {
+                        break;
+                    }
+                }
+            });
+        if spawned.is_err() {
+            self.preview_worker_running.store(false, Ordering::Release);
+        }
+    }
+
+    fn toggle_popout(&mut self, mon_idx: usize, kind: PopoutKind, anchor_x: f32, anchor_y: f32) {
+        let close = self.hosts.get(mon_idx).is_some_and(|h| {
+            h.popout_anim.to > 0.5 && h.popout_kind == kind && h.popout_opened_at.elapsed().as_millis() > 450
+        });
+        let already_open = self.hosts.get(mon_idx).is_some_and(|h| h.popout_anim.to > 0.5 && h.popout_kind == kind);
+        if close {
+            self.close_all_panels(mon_idx);
+        } else if !already_open {
+            self.open_popout_at(mon_idx, kind, anchor_x, anchor_y);
+        }
+    }
+
     /// Slides visible switches to the state they now represent.
     fn move_switches(&mut self) {
-        let targets: Vec<f32> = self.hosts.iter()
-            .map(|h| self.switch_target(h.popout_kind, h.right_mode))
-            .collect();
-        for (h, target) in self.hosts.iter_mut().zip(targets) {
+        let (keep_awake, wifi_on, bt_on) = (self.keep_awake, self.wifi_radio == Some(true), self.bluetooth.powered);
+        for h in &mut self.hosts {
             if h.right_mode == RightPanelMode::Session
                 || matches!(h.popout_kind, PopoutKind::Network | PopoutKind::Bluetooth)
             {
-                h.switch_anim.set_target(target, 0.18, AnimCurve::Standard);
+                let on = match (h.right_mode, h.popout_kind) {
+                    (RightPanelMode::Session, _) => keep_awake,
+                    (_, PopoutKind::Network) => wifi_on,
+                    (_, PopoutKind::Bluetooth) => bt_on,
+                    _ => false,
+                };
+                h.switch_anim.set_target(f32::from(u8::from(on)), 0.18, AnimCurve::Standard);
                 h.panel_dirty = true;
             }
             // Its quick toggles show the same states.
@@ -1795,6 +2027,10 @@ impl ShellApp {
     /// Applies a new config in place. Only layout changes rebuild the windows,
     /// which closes the panels and makes the window manager tile again.
     fn apply_config(&mut self, next: ShellConfig) {
+        self.apply_config_inner(next, false);
+    }
+
+    fn apply_config_inner(&mut self, next: ShellConfig, defer_rebuild: bool) {
         if next == self.config {
             return;
         }
@@ -1816,13 +2052,24 @@ impl ShellApp {
         }
         if old.needs_rebuild(&self.config) {
             self.sync_lyrics();
-            if let Err(err) = self.rebuild_monitors() {
+            if defer_rebuild {
+                self.pending_rebuild_at = Some(Instant::now() + Duration::from_millis(150));
+            } else if let Err(err) = self.rebuild_monitors() {
                 self.retry_device_recovery(err);
+            }
+            if let Some(win) = &mut self.settings_window {
+                let tint = self.palette.surface.with_alpha(self.config.appearance.surface_opacity);
+                let _ = win.set_appearance(&self.gfx, tint, self.config.appearance.blur_sigma_dp);
+                win.mark_dirty();
             }
             return;
         }
         let tint = self.palette.surface.with_alpha(self.config.appearance.surface_opacity);
         let blur = self.config.appearance.blur_sigma_dp;
+        if let Some(win) = &mut self.settings_window {
+            let _ = win.set_appearance(&self.gfx, tint, blur);
+            win.mark_dirty();
+        }
         let hide = self.config.interaction.hide_on_fullscreen;
         let mut entered_fullscreen = false;
         for h in &mut self.hosts {
@@ -1842,20 +2089,38 @@ impl ShellApp {
         if entered_fullscreen && self.hosts.iter().all(MonitorHost::panels_closed) {
             self.gpu_trim_at.get_or_insert_with(|| Instant::now() + GPU_TRIM_DELAY);
         }
-        if old.hotkeys != self.config.hotkeys {
-            if let Some(h) = self.hosts.first() {
-                hotkeys::unregister_all(h.visual_hwnd);
-                hotkeys::register_all(h.visual_hwnd, &self.config.hotkeys);
-            }
+        if old.hotkeys != self.config.hotkeys
+            && let Some(h) = self.hosts.first()
+        {
+            hotkeys::unregister_all(h.visual_hwnd);
+            hotkeys::register_all(h.visual_hwnd, &self.config.hotkeys);
         }
         if !hide {
             self.flush_after_fullscreen();
         }
+        self.refresh_module_flags();
         self.sync_lyrics();
     }
 
+    fn flash_settings_saved(&mut self) {
+        self.settings_hub.saved_flash = 1.0;
+        self.settings_saved_flash_at = Some(Instant::now() + Duration::from_millis(1600));
+        if let Some(win) = &mut self.settings_window {
+            win.mark_dirty();
+        }
+    }
+
+    fn clear_settings_saved_flash(&mut self) {
+        let changed = self.settings_saved_flash_at.take().is_some()
+            || self.settings_hub.saved_flash != 0.0;
+        self.settings_hub.saved_flash = 0.0;
+        if changed && let Some(win) = &mut self.settings_window {
+            win.mark_dirty();
+        }
+    }
+
     /// Applies a change from the Settings page at once and saves it shortly after.
-    fn change_setting(&mut self, setting: Setting) {
+    fn change_setting(&mut self, setting: Setting, defer_rebuild: bool) {
         let mut changes = vec![setting];
         // Picking a fixed palette means no longer following the wallpaper.
         if matches!(setting, Setting::Theme(_)) && self.config.appearance.dynamic_wallpaper {
@@ -1863,7 +2128,7 @@ impl ShellApp {
         }
         let mut next = self.config.clone();
         for change in &changes {
-            change.apply(&mut next);
+            change.apply_fields(&mut next);
         }
         if next == self.config {
             return;
@@ -1871,41 +2136,217 @@ impl ShellApp {
         self.unsaved.extend(changes);
         self.save_retries = 0;
         self.save_at = Some(Instant::now() + SAVE_DELAY);
-        self.apply_config(next);
+        self.clear_settings_saved_flash();
+        self.apply_config_inner(next, defer_rebuild);
     }
 
     fn save_settings(&mut self) {
         self.save_at = None;
-        if self.unsaved.is_empty() {
+        if self.unsaved.is_empty() && !self.reset_pending {
             return;
         }
-        let mut scratch = self.config.clone();
         let mut fields = Vec::new();
+        if self.reset_pending {
+            fields.extend_from_slice(caelestia_core::settings::reset_defaults_fields());
+        }
+        let mut scratch = self.config.clone();
         for setting in &self.unsaved {
-            let field = setting.apply(&mut scratch);
-            if !fields.contains(&field) {
-                fields.push(field);
+            for field in setting.apply_fields(&mut scratch) {
+                if !fields.contains(&field) {
+                    fields.push(field);
+                }
             }
         }
         if fields.is_empty() {
             self.unsaved.clear();
+            self.reset_pending = false;
             self.save_retries = 0;
             return;
         }
         match save_fields(&self.config, &fields) {
             Ok(rev) => {
                 self.unsaved.clear();
+                self.reset_pending = false;
                 self.save_retries = 0;
                 self.saved_config_rev = rev;
+                self.flash_settings_saved();
             }
             Err(err) => {
                 eprintln!("Could not save the settings: {err}");
-                // Keep pending edits for later retries, external fixes, or shutdown.
+                self.clear_settings_saved_flash();
+                // Keep pending edits/reset for later retries, external fixes, or shutdown.
                 if self.save_retries < 3 {
                     let delay_ms = 1000u64 << self.save_retries;
                     self.save_retries += 1;
                     self.save_at = Some(Instant::now() + Duration::from_millis(delay_ms));
                 }
+            }
+        }
+    }
+
+    fn open_settings_window(&mut self, mon_idx: usize) {
+        self.startup_enabled = services::startup::is_enabled();
+        let _ = self.gauge_request.try_send((false, false));
+        if let Some(win) = &mut self.settings_window {
+            win.focus();
+            win.mark_dirty();
+            return;
+        }
+        let Some(mon) = self.hosts.get(mon_idx).or_else(|| self.hosts.first()).map(|h| h.desc.clone()) else {
+            return;
+        };
+        self.close_all_panels(mon_idx);
+        let tint = self.palette.surface.with_alpha(self.config.appearance.surface_opacity);
+        let blur = self.config.appearance.blur_sigma_dp;
+        match SettingsWindow::open(self.hinst, &self.gfx, &mon, tint, blur, || {
+            push_ui(UiMsg::SettingsWake);
+        }) {
+            Ok(win) => {
+                self.settings_hub.scroll_px = 0.0;
+                self.settings_hub.hovered = None;
+                self.settings_hub.saved_flash = 0.0;
+                self.settings_saved_flash_at = None;
+                self.settings_window = Some(win);
+            }
+            Err(err) => eprintln!("Failed to open standalone Settings window: {err}"),
+        }
+    }
+
+    fn close_settings_window(&mut self) {
+        if self.settings_window.is_some() {
+            self.save_settings();
+            self.settings_window = None;
+            self.settings_hub.hovered = None;
+            self.settings_saved_flash_at = None;
+            self.settings_cache.trim_idle();
+            self.sync_spectrum();
+        }
+    }
+
+    fn reset_bar_defaults(&mut self) {
+        let mut next = self.config.clone();
+        let defaults = ShellConfig::default();
+        let profile_name = self.config.appearance.profile_name.clone();
+        next.bar = defaults.bar;
+        next.appearance = defaults.appearance;
+        next.appearance.profile_name = profile_name;
+        next.interaction = defaults.interaction;
+        next.media.lyrics = defaults.media.lyrics;
+        self.apply_config(next);
+        self.unsaved.clear();
+        self.reset_pending = true;
+        self.save_retries = 0;
+        self.clear_settings_saved_flash();
+        self.save_settings();
+        if let Some(win) = &mut self.settings_window {
+            win.mark_dirty();
+        }
+    }
+
+    fn process_settings_window_events(&mut self) {
+        let events = match self.settings_window.as_mut() {
+            Some(win) => win.drain_events(),
+            None => return,
+        };
+        for ev in events {
+            match ev {
+                SettingsWindowEvent::Action(action) => match action {
+                    PanelClickAction::SettingsNav(sec) => {
+                        if self.settings_hub.section != sec {
+                            self.settings_hub.section = sec;
+                            self.settings_hub.scroll_px = 0.0;
+                            self.settings_hub.hovered = None;
+                            if let Some(win) = &mut self.settings_window {
+                                win.set_scroll_px(0.0);
+                                win.clear_hover();
+                                win.mark_dirty();
+                            }
+                            if sec == 6 {
+                                let _ = self.gauge_request.try_send((false, false));
+                            }
+                            self.sync_spectrum();
+                        }
+                    }
+                    PanelClickAction::CloseSettings => {
+                        self.close_settings_window();
+                        return;
+                    }
+                    PanelClickAction::Setting(setting) => {
+                        self.change_setting(setting, false);
+                    }
+                    PanelClickAction::ToggleStartup => {
+                        let target = !self.startup_enabled;
+                        if let Ok(enabled) = services::startup::set_enabled(target) {
+                            self.startup_enabled = enabled;
+                            if self.unsaved.is_empty() && !self.reset_pending {
+                                self.flash_settings_saved();
+                            } else if let Some(win) = &mut self.settings_window {
+                                win.mark_dirty();
+                            }
+                        }
+                    }
+                    PanelClickAction::EditConfig => {
+                        self.save_settings();
+                        let _ = std::process::Command::new("notepad.exe").arg(config_file_path()).spawn();
+                    }
+                    PanelClickAction::ResetDefaults => {
+                        self.reset_bar_defaults();
+                    }
+                    PanelClickAction::OpenExternalUrl(url) => {
+                        open_windows_settings(url);
+                    }
+                    PanelClickAction::OpenSettings(uri) => {
+                        open_windows_settings(uri);
+                    }
+                    _ => {}
+                },
+                SettingsWindowEvent::SliderDrag { slider, fraction } => {
+                    self.change_setting(slider.at(fraction), true);
+                }
+                SettingsWindowEvent::Scroll(delta) => {
+                    if let Some(win) = &mut self.settings_window {
+                        let next = apply_wheel_scroll(
+                            self.settings_hub.scroll_px,
+                            self.settings_hub.max_scroll_px,
+                            delta,
+                            win.scale(),
+                        );
+                        self.settings_hub.scroll_px = next;
+                        self.settings_hub.hovered = None;
+                        win.set_scroll_px(next);
+                        win.clear_hover();
+                        win.mark_dirty();
+                    }
+                }
+                SettingsWindowEvent::Hover(idx) => {
+                    if self.settings_hub.hovered != idx {
+                        self.settings_hub.hovered = idx;
+                        if let Some(win) = &mut self.settings_window {
+                            win.mark_dirty();
+                        }
+                    }
+                }
+                SettingsWindowEvent::DpiChanged { width_px, height_px, raw_scale } => {
+                    self.settings_hub.hovered = None;
+                    if let Some(win) = &mut self.settings_window {
+                        let prev_scale = win.scale();
+                        if let Err(err) = win.handle_dpi_changed(&self.gfx, width_px, height_px, raw_scale) {
+                            eprintln!("Settings DPI resize failed: {err}");
+                        } else {
+                            let next_scale = win.scale();
+                            if prev_scale > 0.0 && (next_scale - prev_scale).abs() > 1e-4 {
+                                let scaled = self.settings_hub.scroll_px * (next_scale / prev_scale);
+                                self.settings_hub.scroll_px = scaled;
+                                win.set_scroll_px(scaled);
+                            }
+                        }
+                    }
+                }
+                SettingsWindowEvent::Closed => {
+                    self.close_settings_window();
+                    return;
+                }
+                SettingsWindowEvent::RedrawNeeded => {}
             }
         }
     }
@@ -1957,10 +2398,42 @@ impl ShellApp {
         }
     }
 
-    /// Audio is only captured while the Media page shows something playing.
+    /// Returns true if any non-fullscreen bar currently displays the `media` module while playing.
+    fn bar_media_live(&self) -> bool {
+        self.media.active
+            && self.media.playing
+            && self.hosts.iter().any(|h| !h.is_fullscreen && h.mod_flags.has_media())
+    }
+
+    /// Returns true if any non-fullscreen bar has the standalone system-audio `visualizer` module.
+    fn bar_has_standalone_viz(&self) -> bool {
+        self.hosts.iter().any(|h| !h.is_fullscreen && h.mod_flags.has_visualizer())
+    }
+
+    /// Returns true while Settings Hub is open on the Visualizer page (live preview active).
+    fn settings_viz_live(&self) -> bool {
+        self.settings_window.is_some() && self.settings_hub.section == 2
+    }
+
+    /// Returns true while Settings Hub is open on the Workspaces page (live Animation Feel preview).
+    fn settings_ws_preview_live(&self) -> bool {
+        self.settings_window.is_some() && self.settings_hub.section == 1
+    }
+
+    fn spectrum_needed(&self) -> bool {
+        let dash_media = self.media.playing
+            && self
+                .hosts
+                .iter()
+                .any(|h| h.dash_open && !h.is_fullscreen && h.dashboard.tab() == 1);
+        let standalone_live = self.bar_has_standalone_viz() && !self.audio.muted && self.audio.volume > 0.0;
+        self.bar_media_live() || standalone_live || self.settings_viz_live() || dash_media
+    }
+
+    /// Audio is captured while the Media dashboard tab, bar `media` EQ, standalone `visualizer`,
+    /// or Settings Hub Visualizer preview is active. Zero capture when all are inactive/fullscreen.
     fn sync_spectrum(&self) {
-        let shown = self.hosts.iter().any(|h| h.dash_open && !h.is_fullscreen && h.dashboard.tab() == 1);
-        self.spectrum.set_active(shown && self.media.playing);
+        self.spectrum.set_active(self.spectrum_needed());
     }
 
     fn apply_device_update(&mut self, update: DeviceUpdate) {
@@ -2009,9 +2482,11 @@ impl ShellApp {
             if h.popout_kind != kind {
                 continue;
             }
-            let (_, height) = h.popout_target_dims_px(kind, &self.config, content);
-            let top = h.clamped_popout_y(h.popout_center_y, height, &self.config);
+            let (width, height) = h.popout_target_dims_px(kind, &self.config, content);
+            let (left, top) = h.popout_final_origin(h.popout_center_x, h.popout_center_y, width, height, &self.config);
+            h.popout_x_anim.set_target(left, 0.25, AnimCurve::Standard);
             h.popout_y_anim.set_target(top, 0.25, AnimCurve::Standard);
+            h.popout_w_anim.set_target(width, 0.25, AnimCurve::Standard);
             h.popout_h_anim.set_target(height, 0.25, AnimCurve::Standard);
             h.panel_dirty = true;
             h.clip_dirty = true;
@@ -2053,10 +2528,7 @@ impl ShellApp {
                         && h.right_anim.to > 0.5)) {
                 return;
             }
-            h.dash_open = false;
-            h.dash_anim.snap(0.0);
-            h.popout_anim.snap(0.0);
-            h.popout_kind = PopoutKind::None;
+            h.clear_inactive_panels(false, false, true);
             h.right_mode = mode;
             h.switch_anim.snap(switch);
             h.expanded_apps.clear();
@@ -2064,8 +2536,6 @@ impl ShellApp {
             if mode == RightPanelMode::Notifications {
                 h.layout_notifications(&self.notifications, &self.config);
             }
-            h.hovered_panel_idx = None;
-            h.hover_close_at = None;
             h.right_anim.set_target(1.0, 0.38, AnimCurve::ExpressiveDefaultSpatial);
             h.osd_close_at = match mode {
                 RightPanelMode::Osd(_) => Some(Instant::now() + Duration::from_millis(1600)),
@@ -2075,50 +2545,47 @@ impl ShellApp {
                 RightPanelMode::Toast => Some(Instant::now() + Duration::from_millis(4500)),
                 _ => None,
             };
-            h.clip_dirty = true;
-            h.panel_dirty = true;
         }
+    }
+
+    fn mark_bars_dirty(&mut self, dirty: bool) {
+        if dirty {
+            for h in &mut self.hosts { h.bar_dirty = true; }
+        }
+    }
+
+    fn mark_popout_dirty(&mut self, kind: PopoutKind) {
+        for h in &mut self.hosts { h.panel_dirty |= h.popout_kind == kind; }
     }
 
     fn handle_shell_event(&mut self, ev: ShellEvent) {
         match ev {
             ShellEvent::Lyrics { key, lyrics, failed } => {
                 if self.lyrics_requested.as_ref().is_some_and(|r| r.track == key) {
-                    if failed {
-                        self.lyrics_failed = self.lyrics_requested.clone();
-                        self.lyrics = Some((key, None));
-                    } else {
-                        self.lyrics_failed = None;
-                        self.lyrics = Some((key, lyrics));
-                    }
-                    for h in &mut self.hosts {
-                        h.panel_dirty |= h.dash_open && h.dashboard.tab() == 1;
-                    }
+                    self.lyrics_failed = failed.then(|| self.lyrics_requested.clone()).flatten();
+                    self.lyrics = Some((key, if failed { None } else { lyrics }));
+                    for h in &mut self.hosts { h.panel_dirty |= h.dash_open && h.dashboard.tab() == 1; }
                 }
             }
             ShellEvent::Devices(update) => self.apply_device_update(update),
             ShellEvent::PaletteUpdated { generation, palette, wall_luminance } => {
-                if generation != self.palette_generation {
-                    return;
-                }
-                self.palette = palette;
-                self.wall_luminance = wall_luminance;
+                if generation != self.palette_generation { return; }
+                (self.palette, self.wall_luminance) = (palette, wall_luminance);
                 let tint = self.palette.surface.with_alpha(self.config.appearance.surface_opacity);
                 for h in &mut self.hosts {
                     let _ = h.tree.set_tint(tint);
                     h.bar_dirty = true;
                     h.panel_dirty = true;
                 }
+                if let Some(win) = &mut self.settings_window {
+                    let _ = win.set_appearance(&self.gfx, tint, self.config.appearance.blur_sigma_dp);
+                    win.mark_dirty();
+                }
             }
             ShellEvent::ConfigReloaded { config: new_cfg, save_revision } => {
-                if save_revision < self.saved_config_rev {
-                    return;
-                }
+                if save_revision < self.saved_config_rev { return; }
                 let mut next = *new_cfg;
-                // Changes not yet written would otherwise be undone here.
-                for setting in &self.unsaved {
-                    setting.apply(&mut next);
-                }
+                for setting in &self.unsaved { setting.apply_fields(&mut next); }
                 if !self.unsaved.is_empty() {
                     self.save_retries = 0;
                     self.save_at = Some(Instant::now() + SAVE_DELAY);
@@ -2129,258 +2596,182 @@ impl ShellApp {
                 let was_fullscreen = self.any_fullscreen();
                 let focus_changed = self.motionwm.focused_window != st.focused_window;
                 if let Some(window) = &st.focused_window {
-                    let same_window = self.motionwm.focused_window.as_ref()
+                    let same = self.motionwm.focused_window.as_ref()
                         .is_some_and(|old| old.handle == window.handle && old.id == window.id);
-                    if !same_window && window.handle != 0 && !self.window_icons.iter().any(|i| i.matches(window)) {
+                    if !same && window.handle != 0 && !self.window_icons.iter().any(|i| i.matches(window)) {
                         let _ = self.icon_request.send((window.id.clone(), window.handle));
                     }
                 }
-                let mut entered_fullscreen = false;
+                let mut entered_fs = false;
                 for h in &mut self.hosts {
                     let monitor = st.monitors.get(&h.desc.device_name);
                     h.fullscreen_sources.motionwm = monitor.is_some_and(|mg| mg.has_fullscreen);
-                    if h.apply_fullscreen(self.config.interaction.hide_on_fullscreen) && h.is_fullscreen {
-                        entered_fullscreen = true;
-                    }
-                    h.bar_dirty |= focus_changed
-                        || self.motionwm.connected != st.connected
+                    entered_fs |= h.apply_fullscreen(self.config.interaction.hide_on_fullscreen) && h.is_fullscreen;
+                    h.bar_dirty |= focus_changed || self.motionwm.connected != st.connected
                         || self.motionwm.monitors.get(&h.desc.device_name) != monitor;
                     h.panel_dirty |= focus_changed && h.popout_kind == PopoutKind::ActiveWindow;
                 }
-                if entered_fullscreen && self.hosts.iter().all(MonitorHost::panels_closed) {
+                if entered_fs && self.hosts.iter().all(MonitorHost::panels_closed) {
                     self.gpu_trim_at.get_or_insert_with(|| Instant::now() + GPU_TRIM_DELAY);
                 }
                 self.motionwm = st;
                 set_fullscreen_active(self.any_fullscreen());
-                if was_fullscreen {
-                    self.flush_after_fullscreen();
-                }
+                if was_fullscreen { self.flush_after_fullscreen(); }
             }
             ShellEvent::AudioUpdated { state, show_osd } => {
-                // Scrolling the volume sends a stream of updates, and the bar
-                // only changes when its glyph does.
                 let bar_changed = audio_bar_key(&self.audio) != audio_bar_key(&state);
                 let changed = self.audio != state;
                 let resized = self.audio.outputs.len() != state.outputs.len();
                 self.audio = state;
                 for h in &mut self.hosts {
                     h.bar_dirty |= bar_changed;
-                    if changed
-                        && (h.popout_kind == PopoutKind::Audio
-                            || h.right_mode == RightPanelMode::Notifications
-                            || (h.dash_open && h.dashboard.tab() == 1))
-                    {
-                        h.panel_dirty = true;
-                    }
+                    h.panel_dirty |= changed && (h.popout_kind == PopoutKind::Audio
+                        || h.right_mode == RightPanelMode::Notifications
+                        || (h.dash_open && h.dashboard.tab() == 1));
                 }
-                if resized {
-                    self.refit_popout(PopoutKind::Audio);
-                }
-                if let Some(osd) = show_osd {
-                    self.open_right_panel(0, RightPanelMode::Osd(osd));
-                }
+                if resized { self.refit_popout(PopoutKind::Audio); }
+                if let Some(osd) = show_osd { self.open_right_panel(0, RightPanelMode::Osd(osd)); }
             }
             ShellEvent::BrightnessUpdated { percent, show_osd } => {
                 self.brightness_pct = percent;
-                if show_osd {
-                    self.open_right_panel(0, RightPanelMode::Osd(OsdKind::Brightness));
-                }
+                if show_osd { self.open_right_panel(0, RightPanelMode::Osd(OsdKind::Brightness)); }
             }
             ShellEvent::LockKeysUpdated { state, show_osd } => {
                 let changed = self.lock_keys != state;
                 self.lock_keys = state;
-                for h in &mut self.hosts {
-                    h.bar_dirty |= changed;
-                }
-                if let Some(osd) = show_osd {
-                    self.open_right_panel(0, RightPanelMode::Osd(osd));
-                }
+                self.mark_bars_dirty(changed);
+                if let Some(osd) = show_osd { self.open_right_panel(0, RightPanelMode::Osd(osd)); }
             }
             ShellEvent::TimelineUpdated(timeline) => {
                 self.media.timeline = timeline;
-                for h in &mut self.hosts {
-                    if h.dash_open && h.dashboard.tab() <= 1 {
-                        h.panel_dirty = true;
-                    }
-                }
+                for h in &mut self.hosts { h.panel_dirty |= h.dash_open && h.dashboard.tab() <= 1; }
             }
             ShellEvent::MediaUpdated(m) => {
-                if (&self.media.app_id, &self.media.title, &self.media.artist)
-                    != (&m.app_id, &m.title, &m.artist)
-                {
-                    for h in &mut self.hosts {
-                        h.dashboard.lyrics_scroll = 0;
-                    }
+                if (&self.media.app_id, &self.media.title, &self.media.artist) != (&m.app_id, &m.title, &m.artist) {
+                    for h in &mut self.hosts { h.dashboard.lyrics_scroll = 0; }
                 }
                 let art_changed = match (&self.media.art_bgra, &m.art_bgra) {
-                    (Some(old), Some(new)) => !std::sync::Arc::ptr_eq(old, new),
+                    (Some(old), Some(new)) => !Arc::ptr_eq(old, new),
                     (None, None) => false,
                     _ => true,
                 };
+                let on_bar = self.any_mod_flags.has_media();
                 self.media = m;
                 for h in &mut self.hosts {
-                    if art_changed {
-                        h.render_cache.clear_album();
-                    }
-                    if h.dash_open {
-                        h.playback.set_playing(self.media.playing);
-                        h.panel_dirty = true;
-                    }
+                    if art_changed { h.render_cache.clear_album(); }
+                    h.bar_dirty |= on_bar;
+                    if h.dash_open { h.playback.set_playing(self.media.playing); h.panel_dirty = true; }
                 }
                 self.sync_lyrics();
             }
-            // Wi-Fi reports every scan and power events arrive in bursts. Most
-            // repeat the current state, so they should not repaint anything.
             ShellEvent::NetworkUpdated(n) => {
-                if self.network == n {
-                    return;
-                }
+                if self.network == n { return; }
                 let moved = self.network.connected != n.connected || self.network.ssid != n.ssid;
                 self.network = n;
-                for h in &mut self.hosts {
-                    h.bar_dirty = true;
-                    if h.popout_kind == PopoutKind::Network {
-                        h.panel_dirty = true;
-                    }
-                }
-                // Signal changes alone must not rescan, which would report more changes.
-                if moved && self.popout_open(PopoutKind::Network) {
-                    self.devices_ctl.refresh_wifi();
-                }
+                self.mark_bars_dirty(true);
+                self.mark_popout_dirty(PopoutKind::Network);
+                if moved && self.popout_open(PopoutKind::Network) { self.devices_ctl.refresh_wifi(); }
             }
             ShellEvent::BluetoothUpdated(b) => {
-                let confirmed = self.pending_bluetooth_radio == Some(b.powered);
-                if self.bluetooth == b && !confirmed {
-                    return;
-                }
+                if self.bluetooth == b && self.pending_bluetooth_radio != Some(b.powered) { return; }
                 self.pending_bluetooth_radio = None;
                 self.bluetooth = b;
-                for h in &mut self.hosts {
-                    h.bar_dirty = true;
-                }
+                self.mark_bars_dirty(true);
                 self.move_switches();
                 self.refit_popout(PopoutKind::Bluetooth);
-                if self.popout_open(PopoutKind::Bluetooth) {
-                    self.devices_ctl.refresh_bluetooth();
-                }
+                if self.popout_open(PopoutKind::Bluetooth) { self.devices_ctl.refresh_bluetooth(); }
             }
             ShellEvent::WifiRadioUpdated(on) => {
-                let confirmed = self.pending_wifi_radio.is_some() && self.pending_wifi_radio == on;
-                if self.wifi_radio == on && !confirmed {
-                    return;
-                }
+                if self.wifi_radio == on && !(self.pending_wifi_radio.is_some() && self.pending_wifi_radio == on) { return; }
                 self.pending_wifi_radio = None;
                 self.wifi_radio = on;
                 self.refit_popout(PopoutKind::Network);
                 self.move_switches();
-                if on.is_some() && self.popout_open(PopoutKind::Network) {
-                    self.devices_ctl.refresh_wifi();
-                }
+                if on.is_some() && self.popout_open(PopoutKind::Network) { self.devices_ctl.refresh_wifi(); }
             }
             ShellEvent::BatteryUpdated(b) => {
-                if self.battery == b {
-                    return;
-                }
+                if self.battery == b { return; }
                 self.battery = b;
-                for h in &mut self.hosts {
-                    h.bar_dirty = true;
-                    if h.popout_kind == PopoutKind::Battery {
-                        h.panel_dirty = true;
-                    }
-                }
+                self.mark_bars_dirty(true);
+                self.mark_popout_dirty(PopoutKind::Battery);
             }
             ShellEvent::WeatherUpdated(w) => {
                 self.weather = w;
-                for h in &mut self.hosts {
-                    if h.dash_open {
-                        h.panel_dirty = true;
-                    }
-                }
+                let on_bar = self.any_mod_flags.has_weather() || self.config.bar.is_island();
+                for h in &mut self.hosts { h.bar_dirty |= on_bar; h.panel_dirty |= h.dash_open; }
             }
             ShellEvent::SysGaugesUpdated(g) => {
                 self.gauges = g;
+                let on_bar = self.any_mod_flags.has_sysmon();
                 let ram_pct = if self.gauges.ram_total_gb > 0.1 {
                     (self.gauges.ram_used_gb / self.gauges.ram_total_gb * 100.0).clamp(0.0, 100.0)
-                } else {
-                    0.0
-                };
+                } else { 0.0 };
                 for h in &mut self.hosts {
+                    h.bar_dirty |= on_bar;
                     if !h.dash_open || !matches!(h.dashboard.tab(), 0 | 2) { continue; }
                     h.cpu_anim.set_target(self.gauges.cpu_pct, 0.36, AnimCurve::StandardDecel);
                     h.ram_anim.set_target(ram_pct, 0.36, AnimCurve::StandardDecel);
                     h.disk_anim.set_target(self.gauges.disk_used_pct, 0.36, AnimCurve::StandardDecel);
-                    if h.dash_open {
-                        h.panel_dirty = true;
-                    }
+                    h.panel_dirty = true;
+                }
+                if let Some(win) = &mut self.settings_window && self.settings_hub.section == 6 {
+                    win.mark_dirty();
                 }
             }
             ShellEvent::NotificationsUpdated { items, newest_toast } => {
+                let on_bar = self.any_mod_flags.has_notifications();
                 self.notifications = items;
                 for h in &mut self.hosts {
-                    if h.right_mode == RightPanelMode::Notifications {
+                    h.bar_dirty |= on_bar;
+                    if h.right_mode == RightPanelMode::Notifications || h.popout_kind == PopoutKind::Notifications {
                         h.layout_notifications(&self.notifications, &self.config);
                     }
                 }
-                if let Some(toast) = newest_toast {
-                    if let Some(h) = self.hosts.first_mut() {
-                        if !h.is_fullscreen && h.right_mode != RightPanelMode::Notifications && h.right_mode != RightPanelMode::Session {
-                            h.active_toast = Some(toast);
-                            self.open_right_panel(0, RightPanelMode::Toast);
-                        }
+                self.refit_popout(PopoutKind::Notifications);
+                if let Some(toast) = newest_toast
+                    && let Some(h) = self.hosts.first_mut()
+                {
+                    let notifs_open = h.right_mode == RightPanelMode::Notifications
+                        || (h.popout_kind == PopoutKind::Notifications && h.popout_anim.to > 0.5);
+                    if !h.is_fullscreen && !notifs_open && h.right_mode != RightPanelMode::Session {
+                        h.active_toast = Some(toast);
+                        self.open_right_panel(0, RightPanelMode::Toast);
                     }
                 }
             }
             ShellEvent::TrayUpdated(icons) => {
-                let bar_changed = render::draw::tray_bar_changed(&self.tray_icons, &icons);
+                let any_horiz = self.hosts.iter().any(|h| h.bar_pos.is_horizontal());
+                let bar_changed = render::draw::tray_bar_changed(&self.tray_icons, &icons, any_horiz);
                 let count_changed = self.tray_icons.len() != icons.len();
                 self.tray_icons = icons;
-                for h in &mut self.hosts {
-                    h.bar_dirty |= bar_changed;
-                    if h.popout_kind == PopoutKind::TrayOverflow {
-                        h.panel_dirty = true;
-                    }
-                }
-                if count_changed {
-                    self.refit_popout(PopoutKind::TrayOverflow);
-                }
+                self.mark_bars_dirty(bar_changed);
+                self.mark_popout_dirty(PopoutKind::TrayOverflow);
+                if count_changed { self.refit_popout(PopoutKind::TrayOverflow); }
             }
             ShellEvent::WindowIconReady(icon) => {
-                // Ignore late results after a focus switch. Windows can recycle HWNDs.
-                let Some(window) = self.motionwm.focused_window.as_ref().filter(|w| icon.matches(w)) else {
-                    return;
-                };
+                let Some(window) = self.motionwm.focused_window.as_ref().filter(|w| icon.matches(w)) else { return };
                 self.window_icons.retain(|i| !i.matches(window));
                 self.window_icons.insert(0, icon);
                 self.window_icons.truncate(8); // At most 2 MiB of 256px icons.
-                for h in &mut self.hosts {
-                    h.bar_dirty = true;
-                    h.panel_dirty |= h.popout_kind == PopoutKind::ActiveWindow;
-                }
+                self.mark_bars_dirty(true);
+                self.mark_popout_dirty(PopoutKind::ActiveWindow);
             }
             ShellEvent::WindowPreviewReady(prev) => {
                 self.active_preview = Some(prev);
-                for h in &mut self.hosts {
-                    if h.popout_kind == PopoutKind::ActiveWindow {
-                        h.panel_dirty = true;
-                    }
-                }
+                self.mark_popout_dirty(PopoutKind::ActiveWindow);
             }
             ShellEvent::FullscreenChanged { monitor_device, is_fullscreen } => {
-                let mut entered_fullscreen = false;
+                let mut entered_fs = false;
                 if let Some(h) = self.hosts.iter_mut().find(|h| h.desc.device_name == monitor_device) {
                     h.fullscreen_sources.shell = is_fullscreen;
                     h.fullscreen_sources.shell_exit_at = None;
-                    if h.apply_fullscreen(self.config.interaction.hide_on_fullscreen) && h.is_fullscreen {
-                        entered_fullscreen = true;
-                    }
+                    entered_fs = h.apply_fullscreen(self.config.interaction.hide_on_fullscreen) && h.is_fullscreen;
                 }
-                if entered_fullscreen && self.hosts.iter().all(MonitorHost::panels_closed) {
+                if entered_fs && self.hosts.iter().all(MonitorHost::panels_closed) {
                     self.gpu_trim_at.get_or_insert_with(|| Instant::now() + GPU_TRIM_DELAY);
                 }
                 set_fullscreen_active(self.any_fullscreen());
-                if !is_fullscreen {
-                    self.flush_after_fullscreen();
-                }
+                if !is_fullscreen { self.flush_after_fullscreen(); }
             }
             ShellEvent::HotkeyTriggered(action) => self.trigger_action(&action),
             ShellEvent::ClockTick => {
@@ -2394,36 +2785,31 @@ impl ShellApp {
     }
 
     fn trigger_action(&mut self, action: &str) {
+        self.trigger_action_on(0, action);
+    }
+
+    fn trigger_action_on(&mut self, mon_idx: usize, action: &str) {
+        let idx = if mon_idx < self.hosts.len() { mon_idx } else { 0 };
         match action {
             "dashboard" => {
-                let open = self.hosts.first().map(|h| h.dash_open).unwrap_or(false);
-                if open {
-                    self.close_all_panels(0);
-                } else {
-                    self.open_dashboard(0);
-                }
+                if self.hosts.get(idx).is_some_and(|h| h.dash_open) { self.close_all_panels(idx); }
+                else { self.open_dashboard(idx); }
             }
             "session" => {
-                let open = self.hosts.first().map(|h| h.right_mode == RightPanelMode::Session && h.right_anim.to > 0.5).unwrap_or(false);
-                if open {
-                    self.close_all_panels(0);
-                } else {
-                    self.open_right_panel(0, RightPanelMode::Session);
-                }
+                if self.hosts.get(idx).is_some_and(|h| h.right_mode == RightPanelMode::Session && h.right_anim.to > 0.5) {
+                    self.close_all_panels(idx);
+                } else { self.open_right_panel(idx, RightPanelMode::Session); }
             }
             "notifications" => {
-                let open = self.hosts.first().map(|h| h.right_mode == RightPanelMode::Notifications && h.right_anim.to > 0.5).unwrap_or(false);
-                if open {
-                    self.close_all_panels(0);
+                if self.hosts.get(idx).is_some_and(|h| h.right_mode == RightPanelMode::Notifications && h.right_anim.to > 0.5) {
+                    self.close_all_panels(idx);
                 } else {
                     self.notif_ctl.refresh();
-                    self.open_right_panel(0, RightPanelMode::Notifications);
+                    self.open_right_panel(idx, RightPanelMode::Notifications);
                 }
             }
-            "launcher" => {
-                if !self.config.launcher.external_command.is_empty() {
-                    let _ = std::process::Command::new(&self.config.launcher.external_command).spawn();
-                }
+            "launcher" if !self.config.launcher.external_command.is_empty() => {
+                let _ = std::process::Command::new(&self.config.launcher.external_command).spawn();
             }
             _ => {}
         }
@@ -2437,85 +2823,34 @@ impl ShellApp {
                 self.fullscreen_recheck_at = Some(self.fullscreen_recheck_at.map_or(settle, |cur| cur.min(settle)));
             }
             UiMsg::WorkAreaChanged => self.schedule_appbar_check(),
-            UiMsg::WallpaperChanged => {
-                if self.config.appearance.dynamic_wallpaper {
-                    self.palette_generation = self.palette_generation.wrapping_add(1);
-                    spawn_wallpaper_palette_resolve(
-                        self.config.appearance.clone(),
-                        self.bus.sender(),
-                        self.palette_generation,
-                    );
-                }
+            UiMsg::WallpaperChanged if self.config.appearance.dynamic_wallpaper => {
+                self.palette_generation = self.palette_generation.wrapping_add(1);
+                spawn_wallpaper_palette_resolve(self.config.appearance.clone(), self.bus.sender(), self.palette_generation);
             }
+            UiMsg::WallpaperChanged => {}
             UiMsg::BrightnessChanged { hwnd, level } => {
-                let event = self.hosts.first_mut()
+                let ev = self.hosts.first_mut()
                     .filter(|host| host.visual_hwnd == hwnd)
                     .and_then(|host| host.brightness_notifications.as_mut())
-                    .and_then(|notifications| notifications.update(level));
-                if let Some(event) = event {
-                    self.handle_shell_event(event);
-                }
+                    .and_then(|n| n.update(level));
+                if let Some(event) = ev { self.handle_shell_event(event); }
             }
-            UiMsg::PowerChanged => {
-                self.handle_shell_event(ShellEvent::BatteryUpdated(read_battery_state()));
-            }
-            UiMsg::Hotkey(id) => {
-                if let Some(name) = hotkeys::hotkey_action_name(id) {
-                    self.trigger_action(name);
-                }
-            }
+            UiMsg::PowerChanged => self.handle_shell_event(ShellEvent::BatteryUpdated(read_battery_state())),
+            UiMsg::SettingsWake => self.process_settings_window_events(),
+            UiMsg::Hotkey(id) => { if let Some(name) = hotkeys::hotkey_action_name(id) { self.trigger_action(name); } }
             // Input queued before SW_HIDE can arrive after a fullscreen probe.
-            UiMsg::TopTriggerEnter { mon_idx }
-            | UiMsg::BarMouseMove { mon_idx, .. }
-            | UiMsg::BarMouseLeave { mon_idx }
-            | UiMsg::BarClick { mon_idx, .. }
-            | UiMsg::BarWheel { mon_idx, .. }
-            | UiMsg::PanelMouseMove { mon_idx, .. }
-            | UiMsg::PanelMouseLeave { mon_idx }
-            | UiMsg::PanelClick { mon_idx, .. }
+            UiMsg::TopTriggerEnter { mon_idx } | UiMsg::BarMouseMove { mon_idx, .. }
+            | UiMsg::BarMouseLeave { mon_idx } | UiMsg::BarClick { mon_idx, .. }
+            | UiMsg::BarWheel { mon_idx, .. } | UiMsg::PanelMouseMove { mon_idx, .. }
+            | UiMsg::PanelMouseLeave { mon_idx } | UiMsg::PanelClick { mon_idx, .. }
             | UiMsg::PanelWheel { mon_idx, .. }
-                if self.hosts.get(mon_idx).is_none_or(|h| h.is_fullscreen) => return,
-            UiMsg::TopTriggerEnter { mon_idx } => {
-                if self.config.interaction.hover_dashboard {
-                    self.open_dashboard(mon_idx);
-                    if let Some(h) = self.hosts.get_mut(mon_idx) { h.dash_grace_until = None; }
-                }
+                if self.hosts.get(mon_idx).is_none_or(|h| h.is_fullscreen) => {}
+            UiMsg::TopTriggerEnter { mon_idx } if self.config.interaction.hover_dashboard => {
+                self.open_dashboard(mon_idx);
+                if let Some(h) = self.hosts.get_mut(mon_idx) { h.dash_grace_until = None; }
             }
-            UiMsg::BarMouseMove { mon_idx, x, y } => {
-                let mut trigger_popout: Option<(PopoutKind, f32)> = None;
-                let close_delay = Duration::from_millis(self.config.interaction.hover_close_delay_ms);
-                if let Some(h) = self.hosts.get_mut(mon_idx) {
-                    h.pointer_in_bar = true;
-                    let mut found_idx = None;
-                    for (i, hr) in h.bar_hits.iter().enumerate() {
-                        if hr.rect.contains(x, y) {
-                            found_idx = Some(i);
-                            if self.config.interaction.hover_popouts {
-                                match hr.action {
-                                    BarHitAction::ActiveWindow => trigger_popout = Some((PopoutKind::ActiveWindow, hr.center_y)),
-                                    BarHitAction::Status(k) if k != PopoutKind::None => trigger_popout = Some((k, hr.center_y)),
-                                    BarHitAction::TrayOverflow => trigger_popout = Some((PopoutKind::TrayOverflow, hr.center_y)),
-                                    _ => {}
-                                }
-                            }
-                            break;
-                        }
-                    }
-                    if trigger_popout.is_some() {
-                        h.hover_close_at = None;
-                    } else if h.popout_anim.to > 0.5 && !h.pointer_in_panel {
-                        // Moving to a non-popout bar region outside the popout's vertical span schedules clean close
-                        let in_pop_y = h.panel_rect.map(|pr| y >= pr.y - 8.0 && y <= pr.bottom() + 8.0).unwrap_or(false);
-                        if !in_pop_y && h.hover_close_at.is_none() {
-                            h.hover_close_at = Some(Instant::now() + close_delay);
-                        }
-                    }
-                    h.hover_bar(found_idx);
-                }
-                if let Some((kind, cy)) = trigger_popout {
-                    self.open_popout(mon_idx, kind, cy);
-                }
-            }
+            UiMsg::TopTriggerEnter { .. } => {}
+            UiMsg::BarMouseMove { mon_idx, x, y } => self.handle_bar_hover(mon_idx, x, y),
             UiMsg::BarMouseLeave { mon_idx } => {
                 let delay = Duration::from_millis(self.config.interaction.hover_close_delay_ms);
                 if let Some(h) = self.hosts.get_mut(mon_idx) {
@@ -2526,427 +2861,320 @@ impl ShellApp {
                     }
                 }
             }
-            UiMsg::PanelMouseMove { mon_idx, x, y, left_down } => {
-                let mut drag_vol: Option<(bool, f32)> = None;
-                let mut drag_setting: Option<Setting> = None;
-                if let Some(h) = self.hosts.get_mut(mon_idx) {
-                    h.pointer_in_panel = true;
-                    h.dash_grace_until = None;
-                    h.hover_close_at = None;
-                    let Some((x, y)) = h.panel_point(x, y) else {
-                        unsafe { if let Ok(icon) = LoadCursorW(None, IDC_ARROW) { SetCursor(Some(icon)); } }
-                        return;
-                    };
-                    let new_hov_idx = h.panel_hits.iter().position(|hr| hr.contains(x, y));
-                    if h.dash_open {
-                        let on_play = new_hov_idx.is_some_and(|i| matches!(h.panel_hits[i].action, PanelClickAction::MediaPlayPause));
-                        h.playback.pointer(on_play, left_down);
-                    }
-                    let cursor = if new_hov_idx.is_some() {
-                        windows::Win32::UI::WindowsAndMessaging::IDC_HAND
-                    } else { IDC_ARROW };
-                    unsafe { if let Ok(icon) = LoadCursorW(None, cursor) { SetCursor(Some(icon)); } }
-                    if h.hovered_panel_idx != new_hov_idx {
-                        if !h.dash_open && new_hov_idx.is_some() {
-                            h.hover_fade.snap(0.);
-                            h.hover_fade.set_target(1., 0.15, AnimCurve::ExpressiveFastEffects);
-                        }
-                        h.hovered_panel_idx = new_hov_idx;
-                        h.panel_dirty = true;
-                    }
-                    if h.popout_kind == PopoutKind::TrayOverflow {
-                        let new_hov = new_hov_idx.and_then(|idx| {
-                            if let PanelClickAction::TrayClick(ti) = h.panel_hits[idx].action {
-                                Some(ti)
-                            } else {
-                                None
-                            }
-                        });
-                        if h.hovered_tray_idx != new_hov {
-                            h.hovered_tray_idx = new_hov;
-                            h.panel_dirty = true;
-                        }
-                    }
-                    if left_down {
-                        for hr in &h.panel_hits {
-                            if hr.contains(x, y) {
-                                let frac = ((x - hr.rect.x) / hr.rect.w.max(1.0)).clamp(0.0, 1.0);
-                                match hr.action {
-                                    PanelClickAction::AudioSetVolume => drag_vol = Some((false, frac)),
-                                    PanelClickAction::MicSetVolume => drag_vol = Some((true, frac)),
-                                    PanelClickAction::SettingSlider(slider) => drag_setting = Some(slider.at(frac)),
-                                    _ => {}
-                                }
-                            }
-                        }
-                    }
-                }
-                if let Some((is_mic, frac)) = drag_vol {
-                    if is_mic {
-                        self.audio_ctl.set_mic_volume(frac);
-                    } else {
-                        self.audio_ctl.set_volume(frac);
-                    }
-                }
-                if let Some(setting) = drag_setting {
-                    self.change_setting(setting);
-                }
-            }
+            UiMsg::PanelMouseMove { mon_idx, x, y, left_down } => self.handle_panel_hover(mon_idx, x, y, left_down),
             UiMsg::PanelMouseLeave { mon_idx } => {
                 let delay = Duration::from_millis(self.config.interaction.hover_close_delay_ms.max(320));
                 if let Some(h) = self.hosts.get_mut(mon_idx) {
                     h.pointer_in_panel = false;
                     h.playback.pointer(false, false);
-                    if h.hovered_tray_idx.take().is_some() | h.hovered_panel_idx.take().is_some() {
-                        h.panel_dirty = true;
-                    }
+                    if h.hovered_tray_idx.take().is_some() | h.hovered_panel_idx.take().is_some() { h.panel_dirty = true; }
                     if !h.pointer_in_bar && (h.popout_anim.to > 0.5 || h.dash_open) {
                         h.hover_close_at = Some(Instant::now() + delay);
                     }
                 }
             }
-            UiMsg::BarClick { mon_idx, x, y, right, double_click } => {
-                let hit = self
-                    .hosts
-                    .get(mon_idx)
-                    .and_then(|h| h.bar_hits.iter().find(|hr| hr.rect.contains(x, y)).cloned());
-                let mon_rect = self.hosts.get(mon_idx).map(|h| h.desc.rect).unwrap_or_default();
-                let (cur_pop_kind, cur_pop_open, pop_age_ms) = self
-                    .hosts
-                    .get(mon_idx)
-                    .map(|h| (h.popout_kind, h.popout_anim.to > 0.5, h.popout_opened_at.elapsed().as_millis()))
-                    .unwrap_or((PopoutKind::None, false, 0));
-                if let Some(hr) = hit {
-                    match hr.action {
-                        BarHitAction::Logo => self.trigger_action("dashboard"),
-                        BarHitAction::Workspace(ws) => self.motionwm_ctl.focus_workspace(&ws),
-                        BarHitAction::ActiveWindow => {
-                            if cur_pop_open && cur_pop_kind == PopoutKind::ActiveWindow {
-                                if pop_age_ms > 450 {
-                                    self.close_all_panels(mon_idx);
-                                }
-                            } else {
-                                self.open_popout(mon_idx, PopoutKind::ActiveWindow, hr.center_y);
-                            }
-                        }
-                        BarHitAction::TrayIcon(idx) => {
-                            if let Some(ic) = self.tray_icons.get(idx) {
-                                let pt = POINT { x: mon_rect.left + x as i32, y: mon_rect.top + y as i32 };
-                                dispatch_tray_click(ic, pt, right, double_click);
-                            }
-                        }
-                        BarHitAction::TrayOverflow => {
-                            if cur_pop_open && cur_pop_kind == PopoutKind::TrayOverflow {
-                                if pop_age_ms > 450 {
-                                    self.close_all_panels(mon_idx);
-                                }
-                            } else {
-                                self.open_popout(mon_idx, PopoutKind::TrayOverflow, hr.center_y);
-                            }
-                        }
-                        BarHitAction::Clock => {
-                            if right {
-                                self.trigger_action("notifications");
-                            } else {
-                                self.trigger_action("dashboard");
-                            }
-                        }
-                        BarHitAction::Status(k) => {
-                            if right && k == PopoutKind::Audio {
-                                self.audio_ctl.toggle_mute();
-                            } else if k != PopoutKind::None {
-                                if cur_pop_open && cur_pop_kind == k {
-                                    if pop_age_ms > 450 {
-                                        self.close_all_panels(mon_idx);
-                                    }
-                                } else {
-                                    self.open_popout(mon_idx, k, hr.center_y);
-                                }
-                            }
-                        }
-                        BarHitAction::KeepAwake => self.apply_keep_awake(false),
-                        BarHitAction::Power => self.trigger_action("session"),
-                    }
+            UiMsg::BarClick { mon_idx, x, y, right, double_click } => self.handle_bar_click(mon_idx, x, y, right, double_click),
+            UiMsg::PanelClick { mon_idx, x, y, right, double_click } => self.handle_panel_click(mon_idx, x, y, right, double_click),
+            UiMsg::PanelWheel { mon_idx, delta } => self.handle_panel_wheel(mon_idx, delta),
+            UiMsg::BarWheel { mon_idx, x, y, delta } => self.handle_bar_wheel(mon_idx, x, y, delta),
+        }
+    }
+
+    fn handle_bar_hover(&mut self, mon_idx: usize, x: f32, y: f32) {
+        let (mut trigger_popout, mut trigger_dash) = (None, false);
+        let close_delay = Duration::from_millis(self.config.interaction.hover_close_delay_ms);
+        if let Some(h) = self.hosts.get_mut(mon_idx) {
+            h.pointer_in_bar = true;
+            let (ox, oy, horizontal) = (h.bar_origin.0 as f32, h.bar_origin.1 as f32, h.bar_pos.is_horizontal());
+            let mut found_idx = None;
+            for (i, hr) in h.bar_hits.iter().enumerate() {
+                if !hr.rect.contains(x, y) { continue; }
+                found_idx = Some(i);
+                trigger_dash = horizontal && self.config.interaction.hover_dashboard && matches!(hr.action, BarHitAction::Clock);
+                if self.config.interaction.hover_popouts {
+                    let kind = match hr.action {
+                        BarHitAction::ActiveWindow => Some(PopoutKind::ActiveWindow),
+                        BarHitAction::Status(k) if k != PopoutKind::None => Some(k),
+                        BarHitAction::TrayOverflow => Some(PopoutKind::TrayOverflow),
+                        BarHitAction::Notifications => Some(PopoutKind::Notifications),
+                        _ => None,
+                    };
+                    trigger_popout = kind.map(|k| (k, ox + hr.center_x(), oy + hr.center_y));
+                }
+                break;
+            }
+            if trigger_popout.is_some() || trigger_dash {
+                h.hover_close_at = None;
+            } else if h.popout_anim.to > 0.5 && !h.pointer_in_panel {
+                let in_span = h.panel_rect.is_some_and(|pr| if horizontal {
+                    let mx = ox + x; mx >= pr.x - 8.0 && mx <= pr.right() + 8.0
                 } else {
-                    // Clicking empty space on the bar cleanly dismisses any open panel
-                    self.close_all_panels(mon_idx);
-                }
-            }
-            UiMsg::PanelWheel { mon_idx, delta } => {
-                let Some(h) = self.hosts.get_mut(mon_idx) else { return };
-                if delta == 0 {
-                    return;
-                }
-                // Wheel up moves toward the start of a list.
-                let step = -(delta.signum() as isize);
-                if h.right_mode == RightPanelMode::Notifications {
-                    let last = notification_max_scroll(&self.notifications, &h.expanded_apps, h.notification_height);
-                    h.first_notification = h.first_notification.saturating_add_signed(step).min(last);
-                    h.hovered_panel_idx = None;
-                    h.panel_dirty = true;
-                } else if h.dash_open && h.dashboard.tab() == 1 && h.dashboard.lyrics_open {
-                    let lines = self.lyrics.as_ref()
-                        .and_then(|(_, lyrics)| lyrics.as_ref())
-                        .map_or(0, |lyrics| lyrics.lines.len());
-                    let scroll = h.dashboard.lyrics_scroll.saturating_add_signed(step);
-                    h.dashboard.lyrics_scroll = scroll.min(lines.saturating_sub(1));
-                    h.panel_dirty = true;
-                }
-            }
-            UiMsg::BarWheel { mon_idx, y, delta } => {
-                let Some(h) = self.hosts.get(mon_idx) else { return };
-                let local_y = y - h.desc.rect.top as f32;
-                let mon_h = h.desc.height() as f32;
-                let hmon = h.desc.hmon;
-                let on_ws = h.bar_hits.iter().any(|hr| {
-                    matches!(hr.action, BarHitAction::Workspace(_))
-                        && local_y >= hr.rect.y - 12.0
-                        && local_y <= hr.rect.bottom() + 12.0
+                    let my = oy + y; my >= pr.y - 8.0 && my <= pr.bottom() + 8.0
                 });
-                if on_ws {
-                    if delta > 0 {
-                        self.motionwm_ctl.focus_prev_workspace();
-                    } else {
-                        self.motionwm_ctl.focus_next_workspace();
-                    }
-                } else if local_y < mon_h * 0.5 {
-                    self.audio_ctl.delta_volume(if delta > 0 { 0.05 } else { -0.05 });
-                } else {
-                    self.brightness_ctl.adjust(hmon, if delta > 0 { 5 } else { -5 });
-                }
+                if !in_span && h.hover_close_at.is_none() { h.hover_close_at = Some(Instant::now() + close_delay); }
             }
-            UiMsg::PanelClick { mon_idx, x, y, right, double_click } => {
-                let Some(h) = self.hosts.get_mut(mon_idx) else { return };
-                if h.dash_open {
-                    let on_play = h.panel_point(x, y).is_some_and(|(u,v)| h.panel_hits.iter().any(|hit| {
-                        matches!(hit.action,PanelClickAction::MediaPlayPause) && hit.rect.contains(u,v)
-                    }));
-                    h.playback.pointer(on_play, false);
+            h.hover_bar(found_idx);
+        }
+        if trigger_dash {
+            self.open_dashboard(mon_idx);
+            if let Some(h) = self.hosts.get_mut(mon_idx) { h.dash_grace_until = Some(Instant::now() + Duration::from_millis(650)); }
+        } else if let Some((kind, cx, cy)) = trigger_popout {
+            self.open_popout_at(mon_idx, kind, cx, cy);
+        }
+    }
+
+    fn handle_panel_hover(&mut self, mon_idx: usize, x: f32, y: f32, left_down: bool) {
+        let (mut drag_vol, mut drag_setting) = (None, None);
+        if let Some(h) = self.hosts.get_mut(mon_idx) {
+            h.pointer_in_panel = true;
+            h.dash_grace_until = None;
+            h.hover_close_at = None;
+            let Some((x, y)) = h.panel_point(x, y) else {
+                unsafe { if let Ok(icon) = LoadCursorW(None, IDC_ARROW) { SetCursor(Some(icon)); } }
+                return;
+            };
+            let new_hov_idx = h.panel_hits.iter().position(|hr| hr.contains(x, y));
+            if h.dash_open {
+                let on_play = new_hov_idx.is_some_and(|i| matches!(h.panel_hits[i].action, PanelClickAction::MediaPlayPause));
+                h.playback.pointer(on_play, left_down);
+            }
+            let cursor = if new_hov_idx.is_some() { windows::Win32::UI::WindowsAndMessaging::IDC_HAND } else { IDC_ARROW };
+            unsafe { if let Ok(icon) = LoadCursorW(None, cursor) { SetCursor(Some(icon)); } }
+            if h.hovered_panel_idx != new_hov_idx {
+                if !h.dash_open && new_hov_idx.is_some() {
+                    h.hover_fade.snap(0.);
+                    h.hover_fade.set_target(1., 0.15, AnimCurve::ExpressiveFastEffects);
                 }
-                let mon_rect = h.desc.rect;
-                let Some(panel_origin) = h.panel_input_target else { return };
-                let screen_pt = POINT {
-                    x: mon_rect.left + panel_origin.x.floor() as i32 + x as i32,
-                    y: mon_rect.top + panel_origin.y.floor() as i32 + y as i32,
-                };
-                let Some((x, y)) = h.panel_point(x, y) else { return };
-                let hit = h.panel_hits.iter().position(|hr| hr.contains(x, y))
-                    .map(|i| (i, h.panel_hits[i].clone()));
-                if let Some((hit_index, hr)) = hit {
+                h.hovered_panel_idx = new_hov_idx;
+                h.panel_dirty = true;
+            }
+            if h.popout_kind == PopoutKind::TrayOverflow {
+                let new_hov = new_hov_idx.and_then(|idx| match h.panel_hits[idx].action {
+                    PanelClickAction::TrayClick(ti) => Some(ti),
+                    _ => None,
+                });
+                if h.hovered_tray_idx != new_hov { h.hovered_tray_idx = new_hov; h.panel_dirty = true; }
+            }
+            if left_down {
+                for hr in &h.panel_hits {
+                    if !hr.contains(x, y) { continue; }
+                    let frac = ((x - hr.rect.x) / hr.rect.w.max(1.0)).clamp(0.0, 1.0);
                     match hr.action {
-                        PanelClickAction::AudioToggleMute => self.audio_ctl.toggle_mute(),
-                        PanelClickAction::AudioSetVolume => {
-                            let frac = ((x - hr.rect.x) / hr.rect.w.max(1.0)).clamp(0.0, 1.0);
-                            self.audio_ctl.set_volume(frac);
-                        }
-                        PanelClickAction::MicToggleMute => self.audio_ctl.toggle_mic_mute(),
-                        PanelClickAction::MicSetVolume => {
-                            let frac = ((x - hr.rect.x) / hr.rect.w.max(1.0)).clamp(0.0, 1.0);
-                            self.audio_ctl.set_mic_volume(frac);
-                        }
-                        PanelClickAction::MediaPrev => self.media_ctl.prev(),
-                        PanelClickAction::MediaPlayPause => self.media_ctl.play_pause(),
-                        PanelClickAction::MediaNext => self.media_ctl.next(),
-                        PanelClickAction::MediaSelectSession { app_id, occurrence } => {
-                            self.media_ctl.select_session(app_id, occurrence);
-                        }
-                        PanelClickAction::MediaCycleSession(delta) => {
-                            self.media_ctl.cycle_session(delta);
-                        }
-                        PanelClickAction::SessionAction(act) => {
-                            self.close_all_panels(mon_idx);
-                            perform_session_action(act);
-                        }
-                        PanelClickAction::NotifDismiss(id) => {
-                            if h.right_mode == RightPanelMode::Toast {
-                                self.close_all_panels(mon_idx);
-                            }
-                            self.notif_ctl.dismiss(id);
-                        }
-                        PanelClickAction::NotifClearAll => self.notif_ctl.clear_all(),
-                        PanelClickAction::TrayClick(idx) => {
-                            if let Some(ic) = self.tray_icons.get(idx) {
-                                dispatch_tray_click(ic, screen_pt, right, double_click);
-                            }
-                        }
-                        PanelClickAction::DashTab(tab) => {
-                            let mut entered_media = false;
-                            let mut entered_perf = false;
-                            let mut entered_settings = false;
-                            if let Some(hm) = self.hosts.get_mut(mon_idx) {
-                                hm.hovered_panel_idx = None;
-                                // The avatar closes Settings again.
-                                let closing = tab == SETTINGS_TAB && hm.dashboard.tab() == SETTINGS_TAB;
-                                let target = if closing { hm.dashboard.previous_tab() } else { tab };
-                                entered_media = target == 1 && hm.dashboard.tab() != 1;
-                                entered_perf = target == 2 && hm.dashboard.tab() != 2;
-                                entered_settings = target == SETTINGS_TAB && hm.dashboard.tab() != SETTINGS_TAB;
-                                hm.dashboard.select(target);
-                                hm.panel_dirty = true;
-                            }
-                            if entered_perf {
-                                let _ = self.gauge_request.try_send((true, true));
-                                self.last_gauge_sample = Instant::now();
-                            }
-                            if entered_settings {
-                                self.startup_enabled = services::startup::is_enabled();
-                            }
-                            if entered_media {
-                                self.retry_failed_lyrics();
-                            }
-                            self.sync_lyrics();
-                        }
-                        PanelClickAction::CalendarPrev => {
-                            if let Some(hm) = self.hosts.get_mut(mon_idx) {
-                                hm.cal_month_offset -= 1;
-                                hm.panel_dirty = true;
-                            }
-                        }
-                        PanelClickAction::CalendarNext => {
-                            if let Some(hm) = self.hosts.get_mut(mon_idx) {
-                                hm.cal_month_offset += 1;
-                                hm.panel_dirty = true;
-                            }
-                        }
-                        PanelClickAction::CalendarToday => {
-                            if let Some(hm) = self.hosts.get_mut(mon_idx) {
-                                hm.cal_month_offset = 0;
-                                hm.panel_dirty = true;
-                            }
-                        }
-                        PanelClickAction::OpenSettings(uri) => {
-                            self.close_all_panels(mon_idx);
-                            open_windows_settings(uri);
-                        }
-                        PanelClickAction::PowerProfile(mode) => {
-                            set_power_profile(mode, self.battery.plugged_in);
-                            self.handle_shell_event(ShellEvent::BatteryUpdated(read_battery_state()));
-                        }
-                        PanelClickAction::MediaSeek | PanelClickAction::MediaSeekArc { .. } => {
-                            if let Some(fraction) = hr.seek_fraction(x, y) {
-                                self.seek_media(fraction);
-                            }
-                        }
-                        PanelClickAction::AudioOutput(id) => self.audio_ctl.set_output(id),
-                        PanelClickAction::WifiSwitch => {
-                            // Show the choice now; the radio reports back when done.
-                            let on = self.wifi_radio != Some(true);
-                            self.wifi_radio = Some(on);
-                            self.pending_wifi_radio = Some(on);
-                            self.radio_ctl.set(RadioSwitch::WiFi, on);
-                            self.move_switches();
-                            self.refit_popout(PopoutKind::Network);
-                        }
-                        PanelClickAction::BluetoothSwitch => {
-                            let on = !self.bluetooth.powered;
-                            self.bluetooth.powered = on;
-                            self.pending_bluetooth_radio = Some(on);
-                            self.radio_ctl.set(RadioSwitch::Bluetooth, on);
-                            for h in &mut self.hosts {
-                                h.bar_dirty = true;
-                            }
-                            self.move_switches();
-                            self.refit_popout(PopoutKind::Bluetooth);
-                        }
-                        PanelClickAction::KeepAwake => {
-                            let on = !self.keep_awake;
-                            self.apply_keep_awake(on);
-                        }
-                        PanelClickAction::Setting(setting) => {
-                            if let Some(h) = self.hosts.get_mut(mon_idx) {
-                                // Slides the knob of the switch that was clicked.
-                                h.switch_anim.snap(0.);
-                                h.switch_anim.set_target(1., 0.18, AnimCurve::Standard);
-                                h.dashboard.switch_flip = Some((hit_index, 0.));
-                                h.panel_dirty = true;
-                            }
-                            self.change_setting(setting);
-                        }
-                        PanelClickAction::SettingSlider(slider) => {
-                            let frac = ((x - hr.rect.x) / hr.rect.w.max(1.0)).clamp(0.0, 1.0);
-                            self.change_setting(slider.at(frac));
-                        }
-                        PanelClickAction::ToggleStartup => {
-                            let target = !self.startup_enabled;
-                            if let Ok(enabled) = services::startup::set_enabled(target) {
-                                self.startup_enabled = enabled;
-                                if let Some(h) = self.hosts.get_mut(mon_idx) {
-                                    h.switch_anim.snap(0.);
-                                    h.switch_anim.set_target(1., 0.18, AnimCurve::Standard);
-                                    h.dashboard.switch_flip = Some((hit_index, 0.));
-                                }
-                                for h in &mut self.hosts {
-                                    h.panel_dirty = true;
-                                }
-                            }
-                        }
-                        PanelClickAction::EditConfig => {
-                            self.close_all_panels(mon_idx);
-                            // The editor should show the latest choices.
-                            self.save_settings();
-                            let _ = std::process::Command::new("notepad.exe").arg(config_file_path()).spawn();
-                        }
-                        PanelClickAction::SettingsPage => {
-                            self.startup_enabled = services::startup::is_enabled();
-                            if let Some(h) = self.hosts.get_mut(mon_idx).filter(|h| h.dash_open) {
-                                // From the avatar on the overview: slide there.
-                                h.hovered_panel_idx = None;
-                                h.dashboard.select(SETTINGS_TAB);
-                                h.panel_dirty = true;
-                            } else if self.hosts.get(mon_idx).is_some_and(|h| !h.is_fullscreen) {
-                                self.close_all_panels(mon_idx);
-                                if let Some(h) = self.hosts.get_mut(mon_idx) {
-                                    // Select Settings before opening so Media-only side effects do not run.
-                                    h.dashboard.jump(SETTINGS_TAB);
-                                }
-                                self.open_dashboard(mon_idx);
-                                if let Some(h) = self.hosts.get_mut(mon_idx) {
-                                    // Time to move the pointer from the side to the dashboard.
-                                    h.dash_grace_until = Some(Instant::now() + Duration::from_millis(2500));
-                                    h.panel_dirty = true;
-                                }
-                            }
-                        }
-                        PanelClickAction::Screenshot => {
-                            self.close_all_panels(mon_idx);
-                            // Let the panel slide away so it is not in the picture.
-                            self.screenshot_at = Some(Instant::now() + Duration::from_millis(320));
-                        }
-                        PanelClickAction::NotifExpand(app) => {
-                            if let Some(h) = self.hosts.get_mut(mon_idx) {
-                                match h.expanded_apps.iter().position(|open| *open == app) {
-                                    Some(i) => {
-                                        h.expanded_apps.remove(i);
-                                    }
-                                    None => h.expanded_apps.push(app),
-                                }
-                                h.layout_notifications(&self.notifications, &self.config);
-                            }
-                        }
-                        PanelClickAction::NotifDismissGroup(app) => {
-                            for item in self.notifications.iter().filter(|item| item.app_name == app) {
-                                self.notif_ctl.dismiss(item.id);
-                            }
-                        }
-                        PanelClickAction::WifiConnect(ssid) => self.devices_ctl.connect_wifi(ssid),
-                        PanelClickAction::BluetoothDevice(id) => self.devices_ctl.toggle_bluetooth(id),
-                        PanelClickAction::LyricsToggle => {
-                            if let Some(h) = self.hosts.get_mut(mon_idx) {
-                                h.dashboard.lyrics_open = !h.dashboard.lyrics_open;
-                                h.dashboard.lyrics_scroll = 0;
-                                h.hovered_panel_idx = None;
-                                h.panel_dirty = true;
-                            }
-                        }
-                        PanelClickAction::LyricSeek(time) => {
-                            let duration = self.media.timeline.as_ref().map_or(0., |t| t.duration);
-                            if duration > 0. {
-                                self.seek_media((f64::from(time) / duration).clamp(0., 1.) as f32);
-                            }
-                        }
+                        PanelClickAction::AudioSetVolume => drag_vol = Some((false, frac)),
+                        PanelClickAction::MicSetVolume => drag_vol = Some((true, frac)),
+                        PanelClickAction::SettingSlider(slider) => drag_setting = Some(slider.at(frac)),
+                        _ => {}
                     }
                 }
             }
+        }
+        if let Some((is_mic, frac)) = drag_vol {
+            if is_mic { self.audio_ctl.set_mic_volume(frac); } else { self.audio_ctl.set_volume(frac); }
+        }
+        if let Some(setting) = drag_setting { self.change_setting(setting, true); }
+    }
+
+    fn handle_bar_click(&mut self, mon_idx: usize, x: f32, y: f32, right: bool, double_click: bool) {
+        let Some(h) = self.hosts.get(mon_idx) else { return };
+        let (mon_rect, bar_origin) = (h.desc.rect, h.bar_origin);
+        let Some(hr) = h.bar_hits.iter().find(|hr| hr.rect.contains(x, y)).cloned() else {
+            self.close_all_panels(mon_idx);
+            return;
+        };
+        let (ax, ay) = (bar_origin.0 as f32 + hr.center_x(), bar_origin.1 as f32 + hr.center_y);
+        match hr.action {
+            BarHitAction::Logo if right => self.open_settings_window(mon_idx),
+            BarHitAction::Logo => self.trigger_action_on(mon_idx, "dashboard"),
+            BarHitAction::Workspace(ws) => self.motionwm_ctl.focus_workspace(&ws),
+            BarHitAction::ActiveWindow => self.toggle_popout(mon_idx, PopoutKind::ActiveWindow, ax, ay),
+            BarHitAction::TrayOverflow => self.toggle_popout(mon_idx, PopoutKind::TrayOverflow, ax, ay),
+            BarHitAction::Notifications => self.toggle_popout(mon_idx, PopoutKind::Notifications, ax, ay),
+            BarHitAction::TrayIcon(idx) => if let Some(ic) = self.tray_icons.get(idx) {
+                let pt = POINT { x: mon_rect.left + bar_origin.0 + x as i32, y: mon_rect.top + bar_origin.1 + y as i32 };
+                dispatch_tray_click(ic, pt, right, double_click);
+            },
+            BarHitAction::Clock => self.trigger_action_on(mon_idx, if right { "notifications" } else { "dashboard" }),
+            BarHitAction::Status(k) if right && k == PopoutKind::Audio => self.audio_ctl.toggle_mute(),
+            BarHitAction::Status(k) if k != PopoutKind::None => self.toggle_popout(mon_idx, k, ax, ay),
+            BarHitAction::Weather => self.open_dashboard_tab(mon_idx, 3),
+            BarHitAction::Sysmon => self.open_dashboard_tab(mon_idx, 2),
+            BarHitAction::Media if right => self.media_ctl.play_pause(),
+            BarHitAction::Media => self.open_dashboard_tab(mon_idx, 1),
+            BarHitAction::KeepAwake => self.apply_keep_awake(false),
+            BarHitAction::Power => self.trigger_action_on(mon_idx, "session"),
+            BarHitAction::Status(_) => {}
+        }
+    }
+
+    fn handle_panel_wheel(&mut self, mon_idx: usize, delta: i16) {
+        let Some(h) = self.hosts.get_mut(mon_idx).filter(|_| delta != 0) else { return };
+        let step = -(delta.signum() as isize);
+        if h.right_mode == RightPanelMode::Notifications || h.popout_kind == PopoutKind::Notifications {
+            let last = notification_max_scroll(&self.notifications, &h.expanded_apps, h.notification_height);
+            h.first_notification = h.first_notification.saturating_add_signed(step).min(last);
+            h.hovered_panel_idx = None;
+            h.panel_dirty = true;
+        } else if h.dash_open && h.dashboard.tab() == 1 && h.dashboard.lyrics_open {
+            let lines = self.lyrics.as_ref().and_then(|(_, l)| l.as_ref()).map_or(0, |l| l.lines.len());
+            h.dashboard.lyrics_scroll = h.dashboard.lyrics_scroll.saturating_add_signed(step).min(lines.saturating_sub(1));
+            h.panel_dirty = true;
+        }
+    }
+
+    fn handle_bar_wheel(&mut self, mon_idx: usize, x: f32, y: f32, delta: i16) {
+        let Some(h) = self.hosts.get(mon_idx) else { return };
+        let (lx, ly) = (x - (h.desc.rect.left + h.bar_origin.0) as f32, y - (h.desc.rect.top + h.bar_origin.1) as f32);
+        let (mon_w, mon_h, horizontal, hmon) = (h.desc.width() as f32, h.desc.height() as f32, h.bar_pos.is_horizontal(), h.desc.hmon);
+        let on_ws = h.bar_hits.iter().any(|hr| matches!(hr.action, BarHitAction::Workspace(_)) && if horizontal {
+            lx >= hr.rect.x - 12.0 && lx <= hr.rect.right() + 12.0
+        } else {
+            ly >= hr.rect.y - 12.0 && ly <= hr.rect.bottom() + 12.0
+        });
+        if on_ws {
+            if delta > 0 { self.motionwm_ctl.focus_prev_workspace(); } else { self.motionwm_ctl.focus_next_workspace(); }
+        } else if (horizontal && lx < mon_w * 0.5) || (!horizontal && ly < mon_h * 0.5) {
+            self.audio_ctl.delta_volume(if delta > 0 { 0.05 } else { -0.05 });
+        } else {
+            self.brightness_ctl.adjust(hmon, if delta > 0 { 5 } else { -5 });
+        }
+    }
+
+    fn handle_panel_click(&mut self, mon_idx: usize, x: f32, y: f32, right: bool, double_click: bool) {
+        let Some(h) = self.hosts.get_mut(mon_idx) else { return };
+        if h.dash_open {
+            let on_play = h.panel_point(x, y).is_some_and(|(u, v)| h.panel_hits.iter().any(|hit| {
+                matches!(hit.action, PanelClickAction::MediaPlayPause) && hit.rect.contains(u, v)
+            }));
+            h.playback.pointer(on_play, false);
+        }
+        let Some(panel_origin) = h.panel_input_target else { return };
+        let screen_pt = POINT { x: h.desc.rect.left + panel_origin.x.floor() as i32 + x as i32, y: h.desc.rect.top + panel_origin.y.floor() as i32 + y as i32 };
+        let Some((x, y)) = h.panel_point(x, y) else { return };
+        let Some((hit_index, hr)) = h.panel_hits.iter().position(|hr| hr.contains(x, y)).map(|i| (i, h.panel_hits[i].clone())) else { return };
+        let slider_frac = |r: RectF| ((x - r.x) / r.w.max(1.0)).clamp(0.0, 1.0);
+        let is_toast = h.right_mode == RightPanelMode::Toast;
+        match hr.action {
+            PanelClickAction::AudioToggleMute => self.audio_ctl.toggle_mute(),
+            PanelClickAction::AudioSetVolume => self.audio_ctl.set_volume(slider_frac(hr.rect)),
+            PanelClickAction::MicToggleMute => self.audio_ctl.toggle_mic_mute(),
+            PanelClickAction::MicSetVolume => self.audio_ctl.set_mic_volume(slider_frac(hr.rect)),
+            PanelClickAction::MediaPrev => self.media_ctl.prev(),
+            PanelClickAction::MediaPlayPause => self.media_ctl.play_pause(),
+            PanelClickAction::MediaNext => self.media_ctl.next(),
+            PanelClickAction::MediaSelectSession { app_id, occurrence } => self.media_ctl.select_session(app_id, occurrence),
+            PanelClickAction::MediaCycleSession(delta) => self.media_ctl.cycle_session(delta),
+            PanelClickAction::SessionAction(act) => { self.close_all_panels(mon_idx); perform_session_action(act); }
+            PanelClickAction::NotifDismiss(id) => { if is_toast { self.close_all_panels(mon_idx); } self.notif_ctl.dismiss(id); }
+            PanelClickAction::NotifClearAll => self.notif_ctl.clear_all(),
+            PanelClickAction::TrayClick(idx) => if let Some(ic) = self.tray_icons.get(idx) { dispatch_tray_click(ic, screen_pt, right, double_click); },
+            PanelClickAction::DashTab(tab) if tab == SETTINGS_TAB => self.open_settings_window(mon_idx),
+            PanelClickAction::DashTab(tab) => {
+                let (mut entered_media, mut entered_perf) = (false, false);
+                if let Some(hm) = self.hosts.get_mut(mon_idx) {
+                    hm.hovered_panel_idx = None;
+                    entered_media = tab == 1 && hm.dashboard.tab() != 1;
+                    entered_perf = tab == 2 && hm.dashboard.tab() != 2;
+                    hm.dashboard.select(tab);
+                    hm.panel_dirty = true;
+                }
+                self.enter_dashboard_tab(tab, entered_media, entered_perf);
+            }
+            PanelClickAction::CalendarPrev | PanelClickAction::CalendarNext | PanelClickAction::CalendarToday => {
+                if let Some(hm) = self.hosts.get_mut(mon_idx) {
+                    hm.cal_month_offset = match hr.action {
+                        PanelClickAction::CalendarPrev => hm.cal_month_offset - 1,
+                        PanelClickAction::CalendarNext => hm.cal_month_offset + 1,
+                        _ => 0,
+                    };
+                    hm.panel_dirty = true;
+                }
+            }
+            PanelClickAction::OpenSettings(uri) => { self.close_all_panels(mon_idx); open_windows_settings(uri); }
+            PanelClickAction::PowerProfile(mode) => {
+                set_power_profile(mode, self.battery.plugged_in);
+                self.handle_shell_event(ShellEvent::BatteryUpdated(read_battery_state()));
+            }
+            PanelClickAction::MediaSeek | PanelClickAction::MediaSeekArc { .. } => {
+                if let Some(fraction) = hr.seek_fraction(x, y) { self.seek_media(fraction); }
+            }
+            PanelClickAction::AudioOutput(id) => self.audio_ctl.set_output(id),
+            PanelClickAction::WifiSwitch => {
+                let on = self.wifi_radio != Some(true);
+                self.wifi_radio = Some(on);
+                self.pending_wifi_radio = Some(on);
+                self.radio_ctl.set(RadioSwitch::WiFi, on);
+                self.move_switches();
+                self.refit_popout(PopoutKind::Network);
+            }
+            PanelClickAction::BluetoothSwitch => {
+                let on = !self.bluetooth.powered;
+                self.bluetooth.powered = on;
+                self.pending_bluetooth_radio = Some(on);
+                self.radio_ctl.set(RadioSwitch::Bluetooth, on);
+                self.mark_bars_dirty(true);
+                self.move_switches();
+                self.refit_popout(PopoutKind::Bluetooth);
+            }
+            PanelClickAction::KeepAwake => self.apply_keep_awake(!self.keep_awake),
+            PanelClickAction::Setting(setting) => {
+                if let Some(h) = self.hosts.get_mut(mon_idx) {
+                    h.switch_anim.snap(0.);
+                    h.switch_anim.set_target(1., 0.18, AnimCurve::Standard);
+                    h.dashboard.switch_flip = Some((hit_index, 0.));
+                    h.panel_dirty = true;
+                }
+                self.change_setting(setting, false);
+            }
+            PanelClickAction::SettingSlider(slider) => self.change_setting(slider.at(slider_frac(hr.rect)), false),
+            PanelClickAction::ToggleStartup => if let Ok(enabled) = services::startup::set_enabled(!self.startup_enabled) {
+                self.startup_enabled = enabled;
+                if let Some(h) = self.hosts.get_mut(mon_idx) {
+                    h.switch_anim.snap(0.);
+                    h.switch_anim.set_target(1., 0.18, AnimCurve::Standard);
+                    h.dashboard.switch_flip = Some((hit_index, 0.));
+                }
+                for h in &mut self.hosts { h.panel_dirty = true; }
+            },
+            PanelClickAction::EditConfig => {
+                self.close_all_panels(mon_idx);
+                self.save_settings();
+                let _ = std::process::Command::new("notepad.exe").arg(config_file_path()).spawn();
+            }
+            PanelClickAction::SettingsPage => self.open_settings_window(mon_idx),
+            PanelClickAction::Screenshot => {
+                self.close_all_panels(mon_idx);
+                self.screenshot_at = Some(Instant::now() + Duration::from_millis(320));
+            }
+            PanelClickAction::NotifExpand(app) => {
+                let is_popout = self.hosts.get_mut(mon_idx).is_some_and(|h| {
+                    match h.expanded_apps.iter().position(|open| *open == app) {
+                        Some(i) => { h.expanded_apps.remove(i); }
+                        None => h.expanded_apps.push(app),
+                    }
+                    h.layout_notifications(&self.notifications, &self.config);
+                    h.popout_kind == PopoutKind::Notifications
+                });
+                if is_popout { self.refit_popout(PopoutKind::Notifications); }
+            }
+            PanelClickAction::NotifDismissGroup(app) => {
+                for item in self.notifications.iter().filter(|item| item.app_name == app) {
+                    self.notif_ctl.dismiss(item.id);
+                }
+            }
+            PanelClickAction::WifiConnect(ssid) => self.devices_ctl.connect_wifi(ssid),
+            PanelClickAction::BluetoothDevice(id) => self.devices_ctl.toggle_bluetooth(id),
+            PanelClickAction::LyricsToggle => if let Some(h) = self.hosts.get_mut(mon_idx) {
+                h.dashboard.lyrics_open = !h.dashboard.lyrics_open;
+                h.dashboard.lyrics_scroll = 0;
+                h.hovered_panel_idx = None;
+                h.panel_dirty = true;
+            },
+            PanelClickAction::LyricSeek(time) => {
+                let duration = self.media.timeline.as_ref().map_or(0., |t| t.duration);
+                if duration > 0. { self.seek_media((f64::from(time) / duration).clamp(0., 1.) as f32); }
+            }
+            PanelClickAction::SettingsNav(_) | PanelClickAction::CloseSettings
+            | PanelClickAction::ResetDefaults | PanelClickAction::OpenExternalUrl(_) => {}
         }
     }
 
@@ -2988,14 +3216,29 @@ impl ShellApp {
                 self.gfx.trim_gpu();
             }
         }
+        if self.pending_rebuild_at.is_some_and(|deadline| now >= deadline) {
+            self.pending_rebuild_at = None;
+            if let Err(err) = self.rebuild_monitors() {
+                self.retry_device_recovery(err);
+            }
+        }
         if self.save_at.is_some_and(|deadline| now >= deadline) {
             self.save_settings();
+        }
+        if self.settings_saved_flash_at.is_some_and(|deadline| now >= deadline) {
+            self.settings_saved_flash_at = None;
+            self.settings_hub.saved_flash = 0.0;
+            if let Some(win) = &mut self.settings_window {
+                win.mark_dirty();
+            }
         }
         if self.screenshot_at.is_some_and(|deadline| now >= deadline) {
             self.screenshot_at = None;
             open_windows_settings("ms-screenclip:");
         }
-        let mut need_gauge_refresh = false;
+        let about_open = self.settings_window.is_some() && self.settings_hub.section == 6;
+        let mut need_gauge_refresh = (self.any_mod_flags.has_sysmon() || about_open)
+            && now.duration_since(self.last_gauge_sample) >= Duration::from_secs(2);
         let mut need_network = false;
         let close_delay = Duration::from_millis(self.config.interaction.hover_close_delay_ms);
         let cursor_pt = std::cell::LazyCell::new(|| unsafe {
@@ -3009,71 +3252,40 @@ impl ShellApp {
                 // Ground-truth cursor-outside check ONLY while a hover popout or dashboard is open
                 // (zero polling when closed!). Catches fast mouse exits even if Windows drops WM_MOUSELEAVE.
                 let hover_panel_open = (h.popout_anim.to > 0.5 && h.popout_kind != PopoutKind::None) || h.dash_open;
-                if hover_panel_open {
-                    if let Some(pt) = *cursor_pt {
-                        let lx = (pt.x - h.desc.rect.left) as f32;
-                        let ly = (pt.y - h.desc.rect.top) as f32;
-                        let pad = 12.0 * h.desc.scale();
-                        let in_panel = h.panel_input_target.map(|r| {
-                            lx >= r.x - pad && lx <= r.right() + pad && ly >= r.y - pad && ly <= r.bottom() + pad
-                        }).unwrap_or(false);
-                        let in_trigger = if h.dash_open {
-                            // Top trigger strip along the dashboard's horizontal span (plus 1.2s grace
-                            // when opened via clock/logo click so user can move cursor up to dashboard)
-                            let grace = h.dash_grace_until.is_some_and(|until| now < until);
-                            grace
-                                || h.panel_input_target.map(|r| {
-                                    lx >= r.x - pad && lx <= r.right() + pad && ly >= 0.0 && ly <= h.border_t_px + pad
-                                }).unwrap_or(false)
-                        } else {
-                            // Left bar within the open popout's vertical span OR hovering its own bar module
-                            let on_matching_bar_mod = h.pointer_in_bar
-                                && h.hovered_bar_idx
-                                    .and_then(|idx| h.bar_hits.get(idx))
-                                    .map(|hr| match hr.action {
-                                        BarHitAction::ActiveWindow => h.popout_kind == PopoutKind::ActiveWindow,
-                                        BarHitAction::TrayOverflow => h.popout_kind == PopoutKind::TrayOverflow,
-                                        BarHitAction::Status(k) => k == h.popout_kind,
-                                        _ => false,
-                                    })
-                                    .unwrap_or(false);
-                            on_matching_bar_mod
-                                || (lx >= 0.0
-                                    && lx <= h.bar_w_px + pad
-                                    && h.panel_input_target
-                                        .map(|r| ly >= r.y - pad && ly <= r.bottom() + pad)
-                                        .unwrap_or(false))
-                        };
-                        if in_panel || in_trigger {
-                            h.hover_close_at = None;
-                        } else {
-                            h.pointer_in_panel = false;
-                            if h.hover_close_at.is_none() {
-                                h.hover_close_at = Some(now + close_delay);
-                            }
-                        }
+                if hover_panel_open && let Some(pt) = *cursor_pt {
+                    let (lx, ly, pad) = ((pt.x - h.desc.rect.left) as f32, (pt.y - h.desc.rect.top) as f32, 12.0 * h.desc.scale());
+                    let in_panel = h.panel_input_target.is_some_and(|r| {
+                        lx >= r.x - pad && lx <= r.right() + pad && ly >= r.y - pad && ly <= r.bottom() + pad
+                    });
+                    let (mon_w, mon_h) = (h.desc.width() as f32, h.desc.height() as f32);
+                    let in_edge = h.panel_input_target.is_some_and(|r| point_in_edge_strip(h.bar_pos, r, lx, ly, mon_w, mon_h, pad));
+                    let in_trigger = if h.dash_open {
+                        h.dash_grace_until.is_some_and(|until| now < until) || in_edge
+                            || (matches!(h.bar_pos, BarPosition::Left | BarPosition::Right)
+                                && h.panel_input_target.is_some_and(|r| lx >= r.x - pad && lx <= r.right() + pad && ly >= 0.0 && ly <= r.y + pad))
+                    } else {
+                        let on_mod = h.pointer_in_bar && h.hovered_bar_idx.and_then(|idx| h.bar_hits.get(idx)).is_some_and(|hr| match hr.action {
+                            BarHitAction::ActiveWindow => h.popout_kind == PopoutKind::ActiveWindow,
+                            BarHitAction::TrayOverflow => h.popout_kind == PopoutKind::TrayOverflow,
+                            BarHitAction::Notifications => h.popout_kind == PopoutKind::Notifications,
+                            BarHitAction::Status(k) => k == h.popout_kind,
+                            _ => false,
+                        });
+                        on_mod || in_edge
+                    };
+                    if in_panel || in_trigger {
+                        h.hover_close_at = None;
+                    } else {
+                        h.pointer_in_panel = false;
+                        h.hover_close_at.get_or_insert(now + close_delay);
                     }
                 }
                 if let Some(dl) = h.hover_close_at {
-                    if !hover_panel_open {
-                        h.hover_close_at = None;
-                    } else if now >= dl {
-                        close_hover = true;
-                        h.hover_close_at = None;
-                    }
+                    if !hover_panel_open { h.hover_close_at = None; }
+                    else if now >= dl { close_hover = true; h.hover_close_at = None; }
                 }
-                if let Some(dl) = h.osd_close_at {
-                    if now >= dl {
-                        close_right = true;
-                        h.osd_close_at = None;
-                    }
-                }
-                if let Some(dl) = h.toast_close_at {
-                    if now >= dl {
-                        close_right = true;
-                        h.toast_close_at = None;
-                    }
-                }
+                if h.osd_close_at.is_some_and(|dl| now >= dl) { close_right = true; h.osd_close_at = None; }
+                if h.toast_close_at.is_some_and(|dl| now >= dl) { close_right = true; h.toast_close_at = None; }
                 if h.dash_open && !h.is_fullscreen && matches!(h.dashboard.tab(), 0 | 2) && now.duration_since(self.last_gauge_sample) >= Duration::from_secs(1) {
                     need_gauge_refresh = true;
                     need_network |= h.dashboard.tab() == 2;
@@ -3081,10 +3293,29 @@ impl ShellApp {
             }
             if close_hover {
                 self.close_all_panels(i);
-            } else if close_right {
-                if let Some(h) = self.hosts.get_mut(i) {
-                    h.right_anim.set_target(0.0, 0.22, AnimCurve::Standard);
-                    h.clip_dirty = true;
+            } else if close_right && let Some(h) = self.hosts.get_mut(i) {
+                h.right_anim.set_target(0.0, 0.22, AnimCurve::Standard);
+                h.clip_dirty = true;
+            }
+        }
+        if !self.settings_viz_live() && self.settings_ws_preview_live() {
+            let elapsed = now.duration_since(self.last_settings_viz_frame);
+            let interval = if self.settings_hub.ws_anim_trail.is_active() {
+                Duration::from_millis(16)
+            } else {
+                Duration::from_millis(60)
+            };
+            if elapsed >= interval {
+                self.last_settings_viz_frame = now;
+                let changed = self.settings_hub.step_ws_preview(
+                    elapsed.as_secs_f32(),
+                    self.config.bar.ws_anim(),
+                    self.config.bar.workspace_trail,
+                );
+                if changed
+                    && let Some(win) = &mut self.settings_window
+                {
+                    win.mark_dirty();
                 }
             }
         }
@@ -3094,8 +3325,41 @@ impl ShellApp {
         }
     }
 
-    fn render_dirty(&mut self, dt: f32) -> Result<bool> {
-        self.read_spectrum();
+    fn render_dirty(&mut self, dt: f32) -> Result<(bool, bool)> {
+        let now = Instant::now();
+        let viz_elapsed = now.duration_since(self.last_bar_media_frame);
+        let bar_viz_due = viz_elapsed >= BAR_VIZ_MIN_INTERVAL
+            || self.hosts.iter().any(|h| h.bar_dirty);
+        let settings_viz_elapsed = now.duration_since(self.last_settings_viz_frame);
+        let settings_viz_due = self.settings_viz_live()
+            && settings_viz_elapsed >= Duration::from_millis(16);
+        let dash_media_live = self.hosts.iter().any(|h| h.is_live_media_only(self.media.playing));
+
+        let any_viz_rect = self.hosts.iter().any(|h| !h.is_fullscreen && h.tree.has_viz_rect());
+        if self.spectrum_needed() {
+            // Only drain peak-latched bands when a consumer will step this frame
+            // (prevents skipped frames or hidden standalone visualizers from discarding peaks).
+            if (bar_viz_due && any_viz_rect) || settings_viz_due || dash_media_live || !self.viz_animating {
+                self.read_spectrum();
+            }
+        } else {
+            self.spectrum_bands.clear();
+        }
+        if settings_viz_due {
+            self.last_settings_viz_frame = now;
+            let bar_cfg = &self.config.bar;
+            self.settings_hub.viz_preview.step_preview(
+                &self.spectrum_bands,
+                settings_viz_elapsed.as_secs_f32().clamp(0.001, 0.05),
+                bar_cfg.viz_bars,
+                bar_cfg.viz_reactivity_kind(),
+                bar_cfg.viz_sensitivity,
+                self.media.art_bgra.as_ref(),
+            );
+            if let Some(win) = &mut self.settings_window {
+                win.mark_dirty();
+            }
+        }
         let snap = RenderSnapshot {
             palette: &self.palette,
             wall_luminance: self.wall_luminance,
@@ -3133,26 +3397,48 @@ impl ShellApp {
             spectrum: &self.spectrum_bands,
         };
 
-        let any_animating = Self::render_hosts(&mut self.hosts, &self.gfx, &self.fonts, &snap, dt)?;
+        let viz_dt = viz_elapsed.as_secs_f32().clamp(0.001, 0.05);
+        let (any_animating, any_viz_animating, painted_viz) =
+            Self::render_hosts(&mut self.hosts, &self.gfx, &self.fonts, &snap, dt, viz_dt, bar_viz_due)?;
+        if painted_viz {
+            self.last_bar_media_frame = now;
+        }
+        if let Some(win) = &mut self.settings_window
+            && win.is_dirty()
+        {
+            let fonts = &self.fonts;
+            let cache = &self.settings_cache;
+            let hub = &mut self.settings_hub;
+            win.render_with(|dc, off, w_px, h_px, scale, hits| {
+                draw_settings_hub(dc, off, fonts, cache, &snap, hub, w_px, h_px, scale, hits)
+            })?;
+            self.settings_hub.hovered = win.hovered_idx();
+            win.set_max_scroll_px(self.settings_hub.max_scroll_px);
+            self.gfx.commit()?;
+        }
         // After rendering, which is what notices a dashboard has closed.
         self.sync_spectrum();
         if self.active_preview.is_some() && !self.hosts.iter().any(|h| h.popout_kind == PopoutKind::ActiveWindow) {
             self.active_preview = None;
         }
-        Ok(any_animating)
+        Ok((any_animating, any_viz_animating))
     }
 
     fn render_hosts(
         hosts: &mut [MonitorHost], gfx: &GraphicsEngine, fonts: &FontEngine,
-        snap: &RenderSnapshot<'_>, dt: f32,
-    ) -> Result<bool> {
+        snap: &RenderSnapshot<'_>, dt: f32, viz_dt: f32, bar_viz_due: bool,
+    ) -> Result<(bool, bool, bool)> {
         let mut any_animating = false;
+        let mut any_viz_animating = false;
+        let mut painted_viz = false;
         let mut needs_commit = false;
+        let has_audio_energy = snap.spectrum.iter().any(|&v| v.is_finite() && v > 0.012);
         for h in hosts.iter_mut() {
             needs_commit |= h.visibility_dirty || h.pending_input_reveal;
             if h.is_fullscreen {
                 continue;
             }
+            let bar_was_dirty = h.bar_dirty;
             let mut bar_motion = h.bar_dirty;
             let mut tray_motion = false;
             let mut opacity_changed = false;
@@ -3176,7 +3462,7 @@ impl ShellApp {
                     h.panel_dirty |= !tray_motion;
                 }
                 if step_all([
-                    &mut h.popout_anim, &mut h.popout_y_anim,
+                    &mut h.popout_anim, &mut h.popout_x_anim, &mut h.popout_y_anim,
                     &mut h.popout_w_anim, &mut h.popout_h_anim,
                 ], dt) {
                     h.clip_dirty = true;
@@ -3229,10 +3515,9 @@ impl ShellApp {
             if h.bar_dirty {
                 let (_, _, compact, mods) =
                     snap.config.resolved_monitor(&h.desc.device_name, h.desc.is_portrait());
-                h.tree.ensure_bar_size(h.bar_w_px as i32, h.desc.height())?;
+                let (surf_w, surf_h) = h.bar_surface_size;
+                h.tree.ensure_bar_size(surf_w, surf_h)?;
                 let dev_name = &h.desc.device_name;
-                let bar_w = h.bar_w_px;
-                let mon_h = h.desc.height() as f32;
                 let scale = h.desc.scale();
                 // DWM owns the workspace animation and can run it while the
                 // UI thread sleeps. Sample its previous trajectory only when
@@ -3245,8 +3530,8 @@ impl ShellApp {
                 let bar_hits = &mut h.bar_hits;
                 let cache = &h.render_cache;
                 h.tree.draw_bar_with(fonts, |dc, off, layers| {
-                    draw_bar(
-                        dc, off, fonts, cache, snap, dev_name, bar_w, mon_h, scale, compact, mods,
+                    draw_bar_for_position(
+                        dc, off, fonts, cache, snap, dev_name, surf_w as f32, surf_h as f32, scale, compact, mods,
                         ws_trail, Some(layers), bar_hits,
                     )
                 })?;
@@ -3261,6 +3546,70 @@ impl ShellApp {
                 h.tree.move_bar(gfx, &h.ws_trail, &h.bar_feedback)?;
             }
 
+            // Dedicated tiny visualizer overlay (never triggers bar_dirty or full-bar repaints).
+            let has_standalone_viz = h.mod_flags.has_visualizer();
+            let viz_signal_live = snap.media.playing || (has_standalone_viz && has_audio_energy);
+            let hide_silent_cfg = has_standalone_viz && snap.config.bar.viz_hide_when_silent;
+            let viz_waiting_hide = hide_silent_cfg && h.viz_state.is_audible();
+            let viz_active = viz_signal_live || !h.viz_state.is_settled_silent() || viz_waiting_hide;
+            let viz_has_rect = h.tree.has_viz_rect();
+            let viz_needs_step = (viz_has_rect && (viz_active || bar_was_dirty))
+                || (hide_silent_cfg && (viz_waiting_hide || !h.viz_state.is_settled_silent()));
+            if viz_needs_step && (bar_viz_due || bar_was_dirty) {
+                let bcfg = &snap.config.bar;
+                h.viz_state.step(
+                    snap.spectrum,
+                    viz_dt,
+                    bcfg.viz_bars,
+                    bcfg.viz_reactivity_kind(),
+                    bcfg.viz_sensitivity,
+                    viz_signal_live,
+                    snap.media.art_bgra.as_ref(),
+                );
+                if viz_has_rect {
+                    let scale = h.desc.scale();
+                    let horiz = h.tree.viz_is_horizontal();
+                    let cache = &h.render_cache;
+                    let viz_state = &h.viz_state;
+                    if h.tree.paint_viz(|dc, _off, local| {
+                        bar_visualizer::draw_bar_visualizer(
+                            dc,
+                            cache,
+                            local,
+                            scale,
+                            horiz,
+                            bcfg.viz_style_kind(),
+                            bcfg.viz_color_kind(),
+                            bcfg.viz_bars,
+                            bcfg.viz_peak_hold,
+                            bcfg.viz_glow,
+                            viz_state,
+                            snap.palette,
+                        )
+                    })? {
+                        needs_commit = true;
+                        painted_viz = true;
+                    }
+                } else {
+                    // Advance the timer reference even when hidden so silence_secs steps accurately.
+                    painted_viz = true;
+                }
+            }
+            if hide_silent_cfg {
+                let audible_now = viz_signal_live || h.viz_state.is_audible();
+                if audible_now != h.viz_was_audible {
+                    h.viz_was_audible = audible_now;
+                    h.bar_dirty = true;
+                    any_animating = true;
+                }
+            }
+            let still_waiting_hide = hide_silent_cfg && h.viz_state.is_audible();
+            if (viz_has_rect && (viz_signal_live || !h.viz_state.is_settled_silent()))
+                || still_waiting_hide
+            {
+                any_viz_animating = true;
+            }
+
             if h.clip_dirty || h.panel_dirty || opacity_changed || tray_motion {
                 let content = PopoutContent {
                     tray_icons: snap.tray_icons.len(),
@@ -3269,21 +3618,47 @@ impl ShellApp {
                     wifi_switch: snap.wifi_radio.is_some(),
                     wifi_rows: wifi_rows(snap.wifi, snap.wifi_radio),
                     bluetooth_rows: bluetooth_rows(snap.bluetooth_devices, snap.bluetooth.powered),
+                    notification_height: h.notification_height,
                 };
-                let (spec, panel_rect, final_target_rect, target_sz, anim_opacity, slide_prog, slot, from_right, from_top) =
-                    h.compute_frame_spec(snap.config, content);
-                if h.clip_dirty {
-                    h.tree.update_clip(gfx, &spec)?;
-                    h.clip_dirty = false;
-                }
+                let FrameLayout {
+                    spec, panel_rect, final_target_rect, target_size: target_sz,
+                    glass_opacity, content_opacity, slide_progress: slide_prog,
+                    slot, from_right, from_top, nudge_dir,
+                } = h.compute_frame_spec(snap.config, content);
                 let target_changed = h.panel_target_size != target_sz;
-                if h.panel_rect != panel_rect || target_changed || opacity_changed {
-                    h.panel_rect = panel_rect;
-                    h.panel_target_size = target_sz;
-                    h.tree.set_panel_bounds(panel_rect, target_sz, anim_opacity, slide_prog, from_right, from_top)?;
-                    if target_changed {
-                        update_left = 0;
-                        h.panel_dirty = true;
+                if h.bar_borderless {
+                    if h.clip_dirty || h.panel_rect != panel_rect || target_changed || opacity_changed {
+                        h.clip_dirty = false;
+                        h.panel_rect = panel_rect;
+                        h.panel_target_size = target_sz;
+                        h.floating_panel_xform = panel_rect.map(|_| (slide_prog, nudge_dir));
+                        h.tree.set_floating_panel_bounds(
+                            panel_rect,
+                            slide_prog,
+                            glass_opacity,
+                            content_opacity,
+                            nudge_dir,
+                            spec.panel_r,
+                        )?;
+                        if target_changed {
+                            update_left = 0;
+                            h.panel_dirty = true;
+                        }
+                    }
+                } else {
+                    h.floating_panel_xform = None;
+                    if h.clip_dirty {
+                        h.tree.update_clip(gfx, &spec, panel_rect)?;
+                        h.clip_dirty = false;
+                    }
+                    if h.panel_rect != panel_rect || target_changed || opacity_changed {
+                        h.panel_rect = panel_rect;
+                        h.panel_target_size = target_sz;
+                        h.tree.set_panel_bounds(panel_rect, target_sz, content_opacity, slide_prog, from_right, from_top)?;
+                        if target_changed {
+                            update_left = 0;
+                            h.panel_dirty = true;
+                        }
                     }
                 }
                 // Position the Win32 input catcher ONCE at final target rect (never 60x/s SetWindowPos!)
@@ -3328,15 +3703,24 @@ impl ShellApp {
                                     ActivePanelSlot::Right => match right_mode {
                                         RightPanelMode::Osd(k) => draw_osd_panel(dc, off, fonts, snap, k, tw, th, scale),
                                         RightPanelMode::Session => draw_session_panel(dc, off, fonts, snap, tw, th, scale, switch, hover, panel_hits),
-                                        RightPanelMode::Notifications => draw_notifications_panel(dc, off, fonts, snap, None, &h.expanded_apps, h.first_notification, tw, th, scale, hover, panel_hits),
-                                        RightPanelMode::Toast => draw_notifications_panel(dc, off, fonts, snap, toast_ref, &[], 0, tw, th, scale, hover, panel_hits),
+                                        RightPanelMode::Notifications => draw_notifications_panel(dc, off, fonts, &h.render_cache, snap, None, &h.expanded_apps, h.first_notification, tw, th, scale, hover, panel_hits),
+                                        RightPanelMode::Toast => draw_notifications_panel(dc, off, fonts, &h.render_cache, snap, toast_ref, &[], 0, tw, th, scale, hover, panel_hits),
                                         RightPanelMode::None => Ok(()),
                                     },
-                                    ActivePanelSlot::Popout => draw_popout_panel(
-                                        dc, off, fonts, &h.render_cache, snap, pop_kind, tw, th,
-                                        tw / render::draw::popout_size(pop_kind, content).0,
-                                        hov_tray, switch, hover, panel_hits,
-                                    ),
+                                    ActivePanelSlot::Popout => {
+                                        if pop_kind == PopoutKind::Notifications {
+                                            draw_notifications_panel(
+                                                dc, off, fonts, &h.render_cache, snap, None, &h.expanded_apps,
+                                                h.first_notification, tw, th, scale, hover, panel_hits,
+                                            )
+                                        } else {
+                                            draw_popout_panel(
+                                                dc, off, fonts, &h.render_cache, snap, pop_kind, tw, th,
+                                                tw / render::draw::popout_size(pop_kind, content).0,
+                                                hov_tray, switch, hover, panel_hits,
+                                            )
+                                        }
+                                    }
                                     ActivePanelSlot::None => Ok(()),
                                 })?;
                             }
@@ -3367,31 +3751,50 @@ impl ShellApp {
                     h.pending_input_reveal = false;
                     set_monitor_input_hidden(h.mon_idx, false);
                     show_input_hwnd(h.bar_input_hwnd, None);
-                    show_input_hwnd(h.top_trigger_hwnd, None);
+                    if !h.bar_pos.is_horizontal() {
+                        show_input_hwnd(h.top_trigger_hwnd, None);
+                    }
                     if h.panel_input_target.is_some() {
                         h.sync_panel_input_hwnd(h.panel_input_target);
                     }
                 }
             }
         }
-        Ok(any_animating)
+        Ok((any_animating, any_viz_animating, painted_viz))
     }
 
     fn next_wait_ms(&self, now: Instant) -> u32 {
         let mut wait = ms_until_next_clock_tick(self.config.bar.clock_show_seconds);
         let deadlines = [
             self.appbar_check, self.fullscreen_recheck_at, self.device_recovery_retry_at,
-            self.input_reveal_retry_at, self.gpu_trim_at, self.save_at, self.screenshot_at,
+            self.input_reveal_retry_at, self.gpu_trim_at, self.pending_rebuild_at, self.save_at,
+            self.screenshot_at, self.settings_saved_flash_at,
         ];
         for deadline in deadlines.into_iter().flatten()
         {
             wait = wait.min((deadline.saturating_duration_since(now).as_millis() as u32).max(1));
         }
+        if self.any_mod_flags.has_sysmon()
+            || (self.settings_window.is_some() && self.settings_hub.section == 6)
+        {
+            wait = wait.min(2000);
+        }
+        if self.settings_viz_live() {
+            wait = wait.min(16);
+        } else if self.settings_ws_preview_live() {
+            wait = wait.min(if self.settings_hub.ws_anim_trail.is_active() { 16 } else { 60 });
+        }
+        if self.viz_animating {
+            return 0;
+        } else if self.bar_has_standalone_viz() && !self.audio.muted && self.audio.volume > 0.0 {
+            // Lightweight onset probe while unmuted & silent so non-SMTC audio wakes cleanly.
+            wait = wait.min(100);
+        }
         if self.device_recovery_retry_at.is_some() {
             return wait;
         }
         for h in &self.hosts {
-            if h.is_animating(self.media.playing) {
+            if h.bar_dirty || h.is_animating(self.media.playing) {
                 return 0;
             }
             for dl in [h.hover_close_at, h.osd_close_at, h.toast_close_at].into_iter().flatten() {
@@ -3443,12 +3846,14 @@ impl ShellApp {
         for ev in events.drain(..) {
             self.handle_shell_event(ev);
         }
+        self.process_settings_window_events();
     }
 
     fn run_forever(mut self) -> Result<()> {
         let mut events = Vec::with_capacity(64);
         let mut last_tick = Instant::now();
         let mut was_animating = false;
+        let mut was_vsync = false;
         let mut last_minute = current_clock_key(self.config.bar.clock_show_seconds);
 
         while !SHUTDOWN_REQUESTED.load(Ordering::Relaxed) {
@@ -3473,12 +3878,15 @@ impl ShellApp {
             };
 
             let mut animating = false;
+            let mut viz_animating = false;
             if self.device_recovery_retry_at.is_none() {
                 match self.render_dirty(dt) {
-                    Ok(a) => {
+                    Ok((a, va)) => {
                         self.input_reveal_retry_at = None;
                         self.input_reveal_failures = 0;
                         animating = a;
+                        viz_animating = va;
+                        self.viz_animating = va;
                     }
                     Err(e) if is_device_lost_err(&e) || self.gfx.is_device_lost() => {
                         self.input_reveal_retry_at = None;
@@ -3521,27 +3929,29 @@ impl ShellApp {
             }
 
             if animating {
-                // First paint may allocate the dashboard surface and upload art.
-                // Start the elapsed-time clock once that frame is submitted so
-                // the next frame doesn't jump ahead by the setup time.
-                if !was_animating {
+                self.gpu_trim_at = None;
+            } else if was_animating && self.gpu_trim_at.is_none() {
+                self.gpu_trim_at = self.hosts.iter().all(MonitorHost::panels_closed).then(|| Instant::now() + GPU_TRIM_DELAY);
+            }
+            let live_vsync = animating || viz_animating || self.settings_viz_live();
+            if live_vsync {
+                if !was_vsync {
                     last_tick = Instant::now();
                 }
-                // Locked to monitor VSync ONLY while an animation or spring is active!
+                // Locked to DWM compositor VSync while springs or live visualizers are active
+                // (eliminates Windows 15.6 ms timer quantization and 120 Hz pulldown judder).
                 wait_for_frame();
-                was_animating = true;
-                self.gpu_trim_at = None;
+                was_animating = animating;
+                was_vsync = true;
             } else {
-                if was_animating {
-                    self.gpu_trim_at = self.hosts.iter().all(MonitorHost::panels_closed).then(|| Instant::now() + GPU_TRIM_DELAY);
-                }
                 was_animating = false;
+                was_vsync = false;
                 // The commit pump above can dispatch new pointer messages. They
                 // are already in our queue, so a kernel wait would miss them.
                 if UI_QUEUE.with(|q| !q.borrow().is_empty()) {
                     continue;
                 }
-                // Deep zero-CPU kernel sleep until next OS event, timer, or minute boundary!
+                // Deep zero-CPU sleep until next OS event, timer, or clock boundary.
                 let wait_ms = self.next_wait_ms(Instant::now());
                 let handles = [self.bus.wake_handle()];
                 unsafe {
@@ -3559,363 +3969,15 @@ impl ShellApp {
         }
 
         // A change made moments before quitting.
+        self.close_settings_window();
         self.save_settings();
         self.destroy_hosts();
         Ok(())
     }
-
-    // ========================================================================
-    // Objective Acceptance Gate Verification Runner (`--verify <out_dir>`)
-    // Runs on the real stripped LTO release binary with live services!
-    // ========================================================================
-
-    fn run_verification_suite(mut self, out_dir: PathBuf, idle_secs: u64, cycles: u32) -> Result<()> {
-        std::fs::create_dir_all(&out_dir).ok();
-        let mut events = Vec::with_capacity(64);
-        let mut report = String::new();
-        let mut log = |line: String| {
-            report.push_str(&line);
-            report.push('\n');
-        };
-
-        log("=== CAELESTIA-WIN OBJECTIVE VERIFICATION SUITE ===".into());
-
-        // Let services settle for 2.5s (MotionWM WS, Tray proxy, SMTC, WinRT Notifs, Core Audio, Weather)
-        let settle_end = Instant::now() + Duration::from_millis(2500);
-        let mut last_render_err: Option<String> = None;
-        while Instant::now() < settle_end {
-            self.drain_all_queues(&mut events);
-            self.check_timers(Instant::now());
-            if let Err(e) = self.render_dirty(1.0 / 60.0) {
-                last_render_err = Some(format!("{:?}", e));
-            }
-            let _ = unsafe { DwmFlush() };
-        }
-        let (cd_cnt, map_cnt) = crate::services::tray::tray_debug_counts();
-        log(format!(
-            "SERVICES: motionwm_connected={} monitors={} tray_icons={} (copydata={} map={}) notifs={} media_active={} weather_loaded={} render_err={:?}",
-            self.motionwm.connected,
-            self.hosts.len(),
-            self.tray_icons.len(),
-            cd_cnt,
-            map_cnt,
-            self.notifications.len(),
-            self.media.active,
-            self.weather.loaded,
-            last_render_err
-        ));
-        for m in enumerate_monitors() {
-            log(format!(
-                "ACTIVE_WORKAREA: dev={} mon=({},{},{},{}) work=({},{},{},{})",
-                m.device_name, m.rect.left, m.rect.top, m.rect.right, m.rect.bottom,
-                m.work.left, m.work.top, m.work.right, m.work.bottom
-            ));
-        }
-        for (i, h) in self.hosts.iter().enumerate() {
-            let vis = unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(h.visual_hwnd).as_bool() };
-            let mut wr = RECT::default();
-            let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowRect(h.visual_hwnd, &mut wr) };
-            let mut cloaked: u32 = 0;
-            let _ = unsafe {
-                windows::Win32::Graphics::Dwm::DwmGetWindowAttribute(
-                    h.visual_hwnd,
-                    windows::Win32::Graphics::Dwm::DWMWA_CLOAKED,
-                    &mut cloaked as *mut u32 as *mut _,
-                    4,
-                )
-            };
-            let cx = (h.desc.rect.left + h.desc.rect.right) / 2;
-            let cy = (h.desc.rect.top + h.desc.rect.bottom) / 2;
-            let hit_hwnd = unsafe { WindowFromPoint(POINT { x: cx, y: cy }) };
-            let click_through_ok = hit_hwnd != h.visual_hwnd
-                && hit_hwnd != h.bar_input_hwnd
-                && hit_hwnd != h.panel_input_hwnd;
-            log(format!(
-                "HOST[{}]: dev={} hwnd={:?} visible={} cloaked={} click_through={} (center_hit={:?}) rect=({},{},{},{}) is_fs={} root_vis={:?} surface=#{:06X}",
-                i,
-                h.desc.device_name,
-                h.visual_hwnd,
-                vis,
-                cloaked,
-                click_through_ok,
-                hit_hwnd,
-                wr.left, wr.top, wr.right, wr.bottom,
-                h.is_fullscreen,
-                h.tree.root.IsVisible().ok(),
-                self.palette.surface.to_argb() & 0xFFFFFF
-            ));
-        }
-
-        // 1. Settle all animations completely, then measure BASELINE & IDLE resources FIRST!
-        for _ in 0..45 {
-            self.drain_all_queues(&mut events);
-            let _ = self.render_dirty(1.0 / 30.0);
-        }
-        let _ = unsafe { DwmFlush() };
-        self.gfx.trim_gpu();
-        let (cpu_before, io_before) = sample_cpu_and_io();
-        let idle_start = Instant::now();
-        let idle_end = idle_start + Duration::from_secs(idle_secs);
-        let (mut idle_wakes, mut ev_wakes, mut msg_wakes, mut to_wakes, mut anim_wakes) = (0u32, 0u32, 0u32, 0u32, 0u32);
-        while Instant::now() < idle_end {
-            idle_wakes += 1;
-            self.drain_all_queues(&mut events);
-            self.check_timers(Instant::now());
-            let _ = self.render_dirty(1.0 / 60.0);
-            let nwm = self.next_wait_ms(Instant::now());
-            if nwm == 0 {
-                anim_wakes += 1;
-            }
-            let rem = idle_end.saturating_duration_since(Instant::now()).as_millis() as u32;
-            let wait_ms = rem.min(nwm).max(1);
-            let handles = [self.bus.wake_handle()];
-            let res = unsafe {
-                MsgWaitForMultipleObjectsEx(Some(&handles), wait_ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE)
-            };
-            match res.0 {
-                0 => ev_wakes += 1,
-                1 => msg_wakes += 1,
-                _ => to_wakes += 1,
-            }
-        }
-        let idle_wall_ms = idle_start.elapsed().as_secs_f64() * 1000.0;
-        let (cpu_after, io_after) = sample_cpu_and_io();
-        let (idle_ram, idle_gdi, idle_user) = sample_proc_resources();
-        let idle_cpu_pct = ((cpu_after - cpu_before) / idle_wall_ms.max(1.0)) * 100.0;
-        let disk_writes = io_after.WriteTransferCount.saturating_sub(io_before.WriteTransferCount);
-        log(format!(
-            "IDLE_RESOURCES ({}s, wakes={} [ev={} msg={} to={} anim={}]): cpu={:.4}% private_ram={:.2}MB disk_write_bytes={} gdi={} user={}",
-            idle_secs, idle_wakes, ev_wakes, msg_wakes, to_wakes, anim_wakes, idle_cpu_pct, idle_ram, disk_writes, idle_gdi, idle_user
-        ));
-
-        // 2. Endurance Leak Proof: N automated popout/dashboard/session open-close cycles!
-        // Warm up the high-water panel surface (Dashboard width x Session height) once before ram_before.
-        self.open_dashboard(0);
-        let _ = self.render_dirty(0.5);
-        self.open_right_panel(0, RightPanelMode::Session);
-        let _ = self.render_dirty(0.5);
-        self.close_all_panels(0);
-        let _ = self.render_dirty(0.5);
-        self.drain_all_queues(&mut events);
-        let _ = unsafe { DwmFlush() };
-        self.gfx.trim_gpu();
-        let (ram_before, gdi_before, user_before) = sample_proc_resources();
-
-        for c in 0..cycles {
-            match c % 3 {
-                0 => self.open_popout(0, PopoutKind::Audio, 900.0),
-                1 => self.open_dashboard(0),
-                _ => self.open_right_panel(0, RightPanelMode::Session),
-            }
-            let _ = self.render_dirty(0.5);
-            self.close_all_panels(0);
-            let _ = self.render_dirty(0.5);
-            self.drain_all_queues(&mut events);
-            if c % 5 == 0 {
-                let _ = unsafe { DwmFlush() };
-            }
-        }
-        for _ in 0..20 {
-            self.drain_all_queues(&mut events);
-            let _ = self.render_dirty(0.05);
-            let _ = unsafe { DwmFlush() };
-        }
-        self.gfx.trim_gpu();
-        let (ram_after, gdi_after, user_after) = sample_proc_resources();
-        log(format!(
-            "ENDURANCE ({} cycles): ram_before={:.2}MB ram_after={:.2}MB (delta={:+.2}MB) | gdi={}->{} user={}->{}",
-            cycles,
-            ram_before,
-            ram_after,
-            ram_after - ram_before,
-            gdi_before,
-            gdi_after,
-            user_before,
-            user_after
-        ));
-
-        // 3. Frame Pacing & Visual Parity Screenshots on BOTH DISPLAY1 (175%) and DISPLAY2 (125%)
-        self.close_all_panels(0);
-        let _ = self.animate_and_measure_frames(20, &mut events);
-        capture_monitors(&self.hosts, &out_dir, "idle");
-
-        // Workspace trail animation pacing proof
-        if let Some(h) = self.hosts.first_mut() {
-            h.ws_trail.set_bounds(0.0, 42.0, true);
-            h.ws_trail.set_bounds(126.0, 168.0, true);
-            h.bar_dirty = true;
-        }
-        let (ws_work_p99, ws_vsync_p50, ws_dropped, refresh_ms) = self.animate_and_measure_frames(35, &mut events);
-
-        self.open_dashboard(0);
-        if let Some(h) = self.hosts.first_mut() {
-            h.dashboard.select(0);
-            h.dashboard.step(1.);
-            h.clip_dirty = true;
-            h.panel_dirty = true;
-        }
-        let (dash_work_p99, dash_vsync_p50, dash_dropped, _) = self.animate_and_measure_frames(45, &mut events);
-        capture_monitors(&self.hosts, &out_dir, "dashboard");
-        if let Some(h) = self.hosts.first_mut() {
-            h.dashboard.select(1);
-            h.panel_dirty = true;
-        }
-        let _ = self.animate_and_measure_frames(25, &mut events);
-        capture_monitors(&self.hosts, &out_dir, "dash_media");
-        if let Some(h) = self.hosts.first_mut() {
-            h.dashboard.select(2);
-            h.panel_dirty = true;
-        }
-        // Sample 2 live network points so the Network Sparkline renders live in verify!
-        let _ = self.animate_and_measure_frames(18, &mut events);
-        let g2 = sample_sys_gauges();
-        self.handle_shell_event(ShellEvent::SysGaugesUpdated(g2));
-        let _ = self.animate_and_measure_frames(15, &mut events);
-        capture_monitors(&self.hosts, &out_dir, "dash_perf");
-        if let Some(h) = self.hosts.first_mut() {
-            h.dashboard.select(3);
-            h.panel_dirty = true;
-        }
-        let _ = self.animate_and_measure_frames(22, &mut events);
-        capture_monitors(&self.hosts, &out_dir, "dash_weather");
-        if let Some(h) = self.hosts.first_mut() {
-            h.dashboard.select(0);
-            h.dashboard.step(1.);
-            h.clip_dirty = true;
-        }
-        self.close_all_panels(0);
-        let _ = self.animate_and_measure_frames(20, &mut events);
-
-        self.open_popout(0, PopoutKind::Audio, 950.0);
-        let (pop_work_p99, pop_vsync_p50, pop_dropped, _) = self.animate_and_measure_frames(30, &mut events);
-        capture_monitors(&self.hosts, &out_dir, "popout_audio");
-        self.close_all_panels(0);
-        let _ = self.animate_and_measure_frames(20, &mut events);
-
-        // Verify ActiveWindow mid-slide AND full-open (zero text squishing!)
-        self.open_popout(0, PopoutKind::ActiveWindow, 620.0);
-        let _ = self.animate_and_measure_frames(5, &mut events);
-        capture_monitors(&self.hosts, &out_dir, "popout_active_mid");
-        let _ = self.animate_and_measure_frames(25, &mut events);
-        capture_monitors(&self.hosts, &out_dir, "popout_active_full");
-        self.close_all_panels(0);
-        let _ = self.animate_and_measure_frames(20, &mut events);
-
-        // Verify TrayOverflow shows ALL captured tray icons + hover tooltip highlight
-        self.open_popout(0, PopoutKind::TrayOverflow, 1250.0);
-        if let Some(h) = self.hosts.first_mut() {
-            h.hovered_tray_idx = Some(0);
-            h.panel_dirty = true;
-        }
-        let _ = self.animate_and_measure_frames(30, &mut events);
-        capture_monitors(&self.hosts, &out_dir, "popout_tray");
-        let tray_hit_count = self.hosts.first().map(|h| h.panel_hits.len()).unwrap_or(0);
-        log(format!("TRAY_OVERFLOW_VERIFY: captured_icons={} rendered_hit_tiles={}", self.tray_icons.len(), tray_hit_count));
-        self.close_all_panels(0);
-        let _ = self.animate_and_measure_frames(20, &mut events);
-
-        self.open_right_panel(0, RightPanelMode::Session);
-        let _ = self.animate_and_measure_frames(30, &mut events);
-        capture_monitors(&self.hosts, &out_dir, "session");
-        self.close_all_panels(0);
-        let _ = self.animate_and_measure_frames(20, &mut events);
-
-        self.open_right_panel(0, RightPanelMode::Notifications);
-        let _ = self.animate_and_measure_frames(30, &mut events);
-        capture_monitors(&self.hosts, &out_dir, "notifications");
-        self.close_all_panels(0);
-        let _ = self.animate_and_measure_frames(20, &mut events);
-
-        log(format!(
-            "FRAME_PACING (refresh={:.2}ms): ws_work_p99={:.2}ms (vsync_p50={:.2}ms, dropped={}) | dash_work_p99={:.2}ms (vsync_p50={:.2}ms, dropped={}) | pop_work_p99={:.2}ms (vsync_p50={:.2}ms, dropped={})",
-            refresh_ms, ws_work_p99, ws_vsync_p50, ws_dropped, dash_work_p99, dash_vsync_p50, dash_dropped, pop_work_p99, pop_vsync_p50, pop_dropped
-        ));
-
-        // 4. Fullscreen toggle check
-        let monitor_device = self.hosts.first().map(|h| h.desc.device_name.clone()).unwrap_or_default();
-        self.handle_shell_event(ShellEvent::FullscreenChanged {
-            monitor_device: monitor_device.clone(),
-            is_fullscreen: true,
-        });
-        let expected_hidden = self.config.interaction.hide_on_fullscreen;
-        let fs_hidden = self.hosts.first().is_some_and(|h| h.is_fullscreen == expected_hidden);
-        let visual_hidden = self.hosts.first().is_some_and(|h| unsafe {
-            !IsWindowVisible(h.visual_hwnd).as_bool() == expected_hidden
-        });
-        self.handle_shell_event(ShellEvent::FullscreenChanged { monitor_device, is_fullscreen: false });
-        let fs_restored = self.hosts.first().is_some_and(|h| !h.is_fullscreen);
-        let visual_restored = self.hosts.first().is_some_and(|h| unsafe {
-            IsWindowVisible(h.visual_hwnd).as_bool()
-        });
-        log(format!("FULLSCREEN_TOGGLE: expected_hidden={expected_hidden} hidden={fs_hidden} restored={fs_restored} visual_hidden={visual_hidden} visual_restored={visual_restored}"));
-
-        // Write verification report to out_dir (outside git repo)
-        let report_path = out_dir.join("verify_report.txt");
-        let _ = std::fs::write(&report_path, &report);
-
-        self.destroy_hosts();
-        if !(fs_hidden && fs_restored && visual_hidden && visual_restored) {
-            return Err(windows::core::Error::new(windows::Win32::Foundation::E_FAIL,
-                "Fullscreen toggle did not match the configured visibility and restore the visual window"));
-        }
-        Ok(())
-    }
-
-    fn animate_and_measure_frames(&mut self, frames: usize, events: &mut Vec<ShellEvent>) -> (f64, f64, u64, f64) {
-        let dwm_before = get_dwm_timing();
-        let mut work_ms = Vec::with_capacity(frames);
-        let mut vsync_ms = Vec::with_capacity(frames);
-        for _ in 0..frames {
-            let t0 = Instant::now();
-            // Pump Win32 + OS events without letting stray mouse hover/clicks hijack automated verify shots
-            unsafe {
-                let mut msg = MSG::default();
-                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
-                    let _ = TranslateMessage(&msg);
-                    DispatchMessageW(&msg);
-                }
-            }
-            UI_QUEUE.with(|q| q.borrow_mut().clear());
-            events.clear();
-            self.bus.drain(events);
-            for ev in events.drain(..) {
-                self.handle_shell_event(ev);
-            }
-            let _ = self.render_dirty(1.0 / 60.0);
-            unsafe {
-                let mut msg = MSG::default();
-                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
-                    let _ = TranslateMessage(&msg);
-                    DispatchMessageW(&msg);
-                }
-            }
-            work_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
-            let _ = unsafe { DwmFlush() };
-            vsync_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
-        }
-        let dwm_after = get_dwm_timing();
-        work_ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
-        vsync_ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
-        let work_p99 = work_ms[(work_ms.len() * 99) / 100];
-        let vsync_p50 = vsync_ms[vsync_ms.len() / 2];
-        let (dropped, refresh_ms) = match (dwm_before, dwm_after) {
-            (Some(b), Some(a)) => {
-                let d = a.cFramesDropped.saturating_sub(b.cFramesDropped);
-                let r = if a.rateRefresh.uiNumerator > 0 {
-                    1000.0 * a.rateRefresh.uiDenominator as f64 / a.rateRefresh.uiNumerator as f64
-                } else {
-                    16.67
-                };
-                (d, r)
-            }
-            _ => (0, 16.67),
-        };
-        (work_p99, vsync_p50, dropped, refresh_ms)
-    }
 }
 
 // ============================================================================
-// Helpers: Clock, DWM Timing, Process Resources, Screenshots
+// Helpers: Clock & DWM Timing
 // ============================================================================
 
 fn current_clock_key(show_seconds: bool) -> u32 {
@@ -3962,12 +4024,12 @@ fn wait_for_frame() {
 }
 
 fn get_refresh_interval_s() -> f32 {
-    if let Some(info) = get_dwm_timing() {
-        if info.rateRefresh.uiNumerator > 0 {
-            let s = info.rateRefresh.uiDenominator as f32 / info.rateRefresh.uiNumerator as f32;
-            if s >= 0.002 && s <= 0.034 {
-                return s;
-            }
+    if let Some(info) = get_dwm_timing()
+        && info.rateRefresh.uiNumerator > 0
+    {
+        let s = info.rateRefresh.uiDenominator as f32 / info.rateRefresh.uiNumerator as f32;
+        if (0.002..=0.034).contains(&s) {
+            return s;
         }
     }
     1.0 / 60.0
@@ -3983,181 +4045,6 @@ fn get_dwm_timing() -> Option<DWM_TIMING_INFO> {
             None
         }
     }
-}
-
-fn sample_proc_resources() -> (f64, u32, u32) {
-    unsafe {
-        let proc = GetCurrentProcess();
-        let mut pmc: PROCESS_MEMORY_COUNTERS_EX = zeroed();
-        pmc.cb = size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
-        let ram_mb = if GetProcessMemoryInfo(
-            proc,
-            &mut pmc as *mut _ as *mut _,
-            size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32,
-        )
-        .is_ok()
-        {
-            pmc.PrivateUsage as f64 / (1024.0 * 1024.0)
-        } else {
-            0.0
-        };
-        let gdi = GetGuiResources(proc, GR_GDIOBJECTS);
-        let user = GetGuiResources(proc, GR_USEROBJECTS);
-        (ram_mb, gdi, user)
-    }
-}
-
-fn sample_cpu_and_io() -> (f64, IO_COUNTERS) {
-    unsafe {
-        let proc = GetCurrentProcess();
-        let (mut c, mut e, mut k, mut u) = (zeroed(), zeroed(), zeroed(), zeroed());
-        let cpu_ms = if GetProcessTimes(proc, &mut c, &mut e, &mut k, &mut u).is_ok() {
-            let kt = ((k.dwHighDateTime as u64) << 32) | (k.dwLowDateTime as u64);
-            let ut = ((u.dwHighDateTime as u64) << 32) | (u.dwLowDateTime as u64);
-            (kt + ut) as f64 / 10_000.0
-        } else {
-            0.0
-        };
-        let mut io: IO_COUNTERS = zeroed();
-        let _ = GetProcessIoCounters(proc, &mut io);
-        (cpu_ms, io)
-    }
-}
-
-fn capture_monitors(hosts: &[MonitorHost], out_dir: &PathBuf, tag: &str) {
-    for h in hosts {
-        let dev = h.desc.device_name.replace("\\\\.\\", "");
-        let path = out_dir.join(format!("caelestia_{}_{}.png", tag, dev));
-        let _ = capture_rect_png(h.desc.rect, &path);
-    }
-}
-
-fn capture_rect_png(rc: RECT, path: &PathBuf) -> Result<()> {
-    let w = rc.right - rc.left;
-    let h = rc.bottom - rc.top;
-    if w <= 0 || h <= 0 {
-        return Ok(());
-    }
-    let Some(buf_len) = (w as usize)
-        .checked_mul(h as usize)
-        .and_then(|n| n.checked_mul(4))
-    else {
-        return Err(windows::core::Error::new(
-            windows::Win32::Foundation::E_OUTOFMEMORY,
-            "capture rectangle size overflow",
-        ));
-    };
-    unsafe {
-        let hdc_screen = GetDC(None);
-        if hdc_screen.is_invalid() {
-            return Err(windows::core::Error::new(
-                windows::Win32::Foundation::E_FAIL,
-                "GetDC failed",
-            ));
-        }
-        let hdc_mem = CreateCompatibleDC(Some(hdc_screen));
-        if hdc_mem.is_invalid() {
-            ReleaseDC(None, hdc_screen);
-            return Err(windows::core::Error::new(
-                windows::Win32::Foundation::E_FAIL,
-                "CreateCompatibleDC failed",
-            ));
-        }
-        let hbm = CreateCompatibleBitmap(hdc_screen, w, h);
-        if hbm.is_invalid() {
-            let _ = DeleteDC(hdc_mem);
-            ReleaseDC(None, hdc_screen);
-            return Err(windows::core::Error::new(
-                windows::Win32::Foundation::E_FAIL,
-                "CreateCompatibleBitmap failed",
-            ));
-        }
-        let old = SelectObject(hdc_mem, hbm.into());
-        if old.is_invalid() {
-            let _ = DeleteObject(hbm.into());
-            let _ = DeleteDC(hdc_mem);
-            ReleaseDC(None, hdc_screen);
-            return Err(windows::core::Error::new(
-                windows::Win32::Foundation::E_FAIL,
-                "SelectObject failed",
-            ));
-        }
-        let _ = BitBlt(hdc_mem, 0, 0, w, h, Some(hdc_screen), rc.left, rc.top, SRCCOPY);
-        let mut bmi: BITMAPINFO = zeroed();
-        bmi.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
-        bmi.bmiHeader.biWidth = w;
-        bmi.bmiHeader.biHeight = -h;
-        bmi.bmiHeader.biPlanes = 1;
-        bmi.bmiHeader.biBitCount = 32;
-        bmi.bmiHeader.biCompression = BI_RGB.0;
-        let mut pixels = vec![0u8; buf_len];
-        // GetDIBits requires the bitmap not be selected into a device context.
-        SelectObject(hdc_mem, old);
-        GetDIBits(hdc_mem, hbm, 0, h as u32, Some(pixels.as_mut_ptr() as *mut _), &mut bmi, DIB_RGB_COLORS);
-        let _ = DeleteObject(hbm.into());
-        let _ = DeleteDC(hdc_mem);
-        ReleaseDC(None, hdc_screen);
-        write_png(path, w as u32, h as u32, &pixels);
-    }
-    Ok(())
-}
-
-fn write_png(path: &PathBuf, w: u32, h: u32, bgra: &[u8]) {
-    let mut scan = Vec::with_capacity(((w * 3 + 1) * h) as usize);
-    for row in 0..h {
-        scan.push(0u8);
-        let rs = (row * w * 4) as usize;
-        for col in 0..w {
-            let i = rs + (col * 4) as usize;
-            scan.push(bgra[i + 2]);
-            scan.push(bgra[i + 1]);
-            scan.push(bgra[i]);
-        }
-    }
-    let mut zlib = Vec::with_capacity(scan.len() + 64);
-    zlib.push(0x78);
-    zlib.push(0x01);
-    let mut pos = 0usize;
-    while pos < scan.len() {
-        let len = (scan.len() - pos).min(65535);
-        zlib.push(if pos + len == scan.len() { 0x01 } else { 0x00 });
-        let l16 = len as u16;
-        zlib.extend_from_slice(&l16.to_le_bytes());
-        zlib.extend_from_slice(&(!l16).to_le_bytes());
-        zlib.extend_from_slice(&scan[pos..pos + len]);
-        pos += len;
-    }
-    let (mut a, mut b) = (1u32, 0u32);
-    for &byte in &scan {
-        a = (a + byte as u32) % 65521;
-        b = (b + a) % 65521;
-    }
-    zlib.extend_from_slice(&((b << 16) | a).to_be_bytes());
-
-    let mut out = Vec::with_capacity(zlib.len() + 128);
-    out.extend_from_slice(&[137, 80, 78, 71, 13, 10, 26, 10]);
-    let mut ihdr = Vec::with_capacity(13);
-    ihdr.extend_from_slice(&w.to_be_bytes());
-    ihdr.extend_from_slice(&h.to_be_bytes());
-    ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
-    push_chunk(&mut out, b"IHDR", &ihdr);
-    push_chunk(&mut out, b"IDAT", &zlib);
-    push_chunk(&mut out, b"IEND", &[]);
-    let _ = std::fs::write(path, &out);
-}
-
-fn push_chunk(out: &mut Vec<u8>, tag: &[u8; 4], data: &[u8]) {
-    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
-    out.extend_from_slice(tag);
-    out.extend_from_slice(data);
-    let mut crc = 0xFFFF_FFFFu32;
-    for &b in tag.iter().chain(data.iter()) {
-        crc ^= b as u32;
-        for _ in 0..8 {
-            crc = if (crc & 1) != 0 { (crc >> 1) ^ 0xEDB8_8320 } else { crc >> 1 };
-        }
-    }
-    out.extend_from_slice(&(!crc).to_be_bytes());
 }
 
 // ============================================================================
@@ -4248,6 +4135,7 @@ fn run_main() -> Result<()> {
 #[cfg(test)]
 mod fullscreen_tests {
     use super::*;
+    use windows::Win32::UI::WindowsAndMessaging::WindowFromPoint;
 
     #[test]
     fn either_source_keeps_the_host_hidden_until_both_clear() {

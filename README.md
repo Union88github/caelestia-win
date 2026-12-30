@@ -2,32 +2,58 @@
 
 # Caelestia Win
 
-**A native Windows 11 sidebar and dashboard, inspired by [Caelestia Shell](https://github.com/caelestia-dots/shell).**
+**A native Windows 11 desktop bar, dashboard and live audio visualizer, inspired by [Caelestia Shell](https://github.com/caelestia-dots/shell).**
 
 [![Windows build](https://github.com/braces157/caelestia-win/actions/workflows/windows.yml/badge.svg)](https://github.com/braces157/caelestia-win/actions/workflows/windows.yml)
 [![Latest release](https://img.shields.io/github/v/release/braces157/caelestia-win?color=c9b3f5&label=Windows%20x64)](https://github.com/braces157/caelestia-win/releases/latest)
 [![License](https://img.shields.io/badge/license-MIT-a8d8c2)](LICENSE)
 
-[**Download for Windows x64**](https://github.com/braces157/caelestia-win/releases/latest/download/caelestia-win-x64.zip) · [Start with Windows](#start-with-windows) · [Customize](#customize) · [Build](#build-from-source)
+[**Download for Windows x64**](https://github.com/braces157/caelestia-win/releases/latest/download/caelestia-win-x64.zip) · [Screenshots](#screenshots) · [Start with Windows](#start-with-windows) · [Customize](#customize) · [Build](#build-from-source)
 
 ![Caelestia Win sidebar and dashboard cycling through the overview, media player, performance graphs and five-day forecast](docs/media/dashboard.gif)
 
-<sub>Rendered by the app with sample data. The sidebar and dashboard are shown together for the demo.</sub>
+<sub>Rendered by the app with sample data. The classic Frame sidebar and dashboard are shown together for the demo.</sub>
 
 </div>
 
-Move the pointer to the top center of your screen to see your calendar, now playing, weather and system meters. Hover over the left bar for audio controls, network details or a window preview. With MotionWM running, you can also switch workspaces from the bar.
+Anchor a translucent bar to any screen edge—or float it as a capsule, split pills or notch—and reveal a bento dashboard with your calendar, now playing, weather and system meters. Hover over bar modules for audio devices, network details, notifications or a live window preview. With MotionWM (or GlazeWM) running, switch workspaces straight from the bar.
 
-- **Across monitors** — Choose a full or compact layout, reorder modules, and adjust the width and frame on each display.
-- **Media and system controls** — Control and seek playback, pick the output device, adjust volume, mute the microphone, and keep the PC awake. A visualizer moves with the sound, and lyrics follow the song.
-- **Networks and devices** — Pick a saved Wi-Fi network or connect a Bluetooth headset from the bar, with battery levels where devices report them.
-- **Notification center** — Notifications grouped by app, with quick toggles for Wi-Fi, Bluetooth, the microphone, keep awake, screenshots and settings.
-- **Appearance** — Pick a fixed palette or derive one from your wallpaper. Rounded panels slide out of a translucent desktop frame.
-- **Settings page** — Change colors, transparency and bar modules from the dashboard, without editing a file.
-- **Native rendering** — Rust, Direct2D, DirectWrite and Windows Composition. Fonts and icons ship inside the executable.
+- **7 bar styles × 4 edges** — Switch live between `frame`, `island`, `floating`, `edge`, `islands`, `pills` and `notch` on the `left`, `right`, `top` or `bottom` edge, with full or compact layouts per monitor.
+- **Standalone Settings Hub** — A frosted-glass configuration window with 5 one-click presets (`Caelestia`, `Oyasumi`, `Focus`, `Minimal`, `Everything`), live previews for every style, module toggles and geometry sliders—released from memory when closed.
+- **8 live audio visualizers** — Native WASAPI loopback spectrum (`cava`, `mirror`, `ribbon`, `led`, `matrix`, `dual`, `pulse`, `waveform`) with 6 color modes and 3 reactivity curves, running smoothly at your display refresh rate inside the bar's `media` pill, a standalone `visualizer` module, or the Media dashboard.
+- **Workspaces & bar marks** — 7 workspace styles (`apps`, `single`, `dots`, `numbers`, `letters`, `pacman`, `lines`) with smooth/bouncy/snappy motion curves, plus 5 leading logo marks (`windows`, `blackhole`, `moon`, `sparkles`, `apps`) in 7 accent colors.
+- **Media, networks & notifications** — Control and seek playback with synced lyrics, pick audio output devices, join Wi-Fi networks, connect Bluetooth headsets with battery readouts, and manage grouped notifications with quick toggles.
+- **Appearance** — Pick `caelestia`, `sakura` or `light`, pin a custom hex seed, or extract a Material You HCT dark scheme from your wallpaper behind live Windows Composition blur.
+- **Native rendering** — Rust, Direct2D 1.1, DirectWrite and Windows Composition with embedded fonts and Material Symbols.
+
+## Screenshots
+
+### Bar styles
+
+![Horizontal bar styles: Island, Islands, Floating, Pills, Notch and Edge rendered by Caelestia Win](docs/media/bar-styles.png)
+
+<sub>Horizontal bar styles rendered offscreen by Caelestia Win. Every style also supports left, right and bottom placement (with the 4-edge concave `frame` on the left edge).</sub>
+
+### Standalone Settings Hub
+
+![Caelestia Win standalone Settings Hub showing Quick Presets, Bar position and live Bar Style previews](docs/media/settings-hub.png)
 
 <details>
-<summary><b>More screenshots</b> · Light theme, quick controls and notifications</summary>
+<summary><b>More screenshots</b> · Visualizer styles, Workspaces, Modules, Light theme, quick controls and notifications</summary>
+
+#### Live audio visualizer (8 styles × 6 color modes, horizontal & vertical)
+
+| Settings Hub — Visualizer | Horizontal & Vertical showcase |
+| :---: | :---: |
+| ![Settings Hub Visualizer page with live preview, 8 styles and 6 color modes](docs/media/settings-visualizer.png) | ![All 8 visualizer styles rendered in horizontal and vertical bar orientations](docs/media/visualizer-styles.png) |
+
+#### Workspaces & Bar Modules
+
+| Workspaces (7 styles & motion curves) | Modules, Logo marks & Colors |
+| :---: | :---: |
+| ![Settings Hub Workspaces page showing all 7 workspace styles and live animation feel curves](docs/media/settings-workspaces.png) | ![Settings Hub Modules and Bar page showing module toggles, 5 logo marks and 7 color swatches](docs/media/settings-modules.png) |
+
+#### Light theme, quick controls & notifications
 
 ![Light dashboard](docs/media/light.png)
 
@@ -41,13 +67,13 @@ Move the pointer to the top center of your screen to see your calendar, now play
 
 1. Download the [Windows x64 ZIP](https://github.com/braces157/caelestia-win/releases/latest/download/caelestia-win-x64.zip) and extract the entire folder to a permanent location.
 2. Run **`caelestia-shell.exe`**. Windows 11 and a Direct3D 11-capable graphics adapter are required. MotionWM is optional.
-3. Press **Alt + Shift + D** to open the dashboard. The shell reserves space around the desktop. Run `.\caelestia-shell.exe --no-appbar` for an overlay without reserving space.
+3. Press **Alt + Shift + D** to open the dashboard, or **right-click the bar logo** to open the Settings Hub. The shell reserves space along the bar edge by default; run `.\caelestia-shell.exe --no-appbar` for an overlay without reserving space.
 
 The portable build is unsigned. The [release page](https://github.com/braces157/caelestia-win/releases/latest) includes a SHA-256 checksum. Weather uses automatic IP-based location by default. See [Weather, lyrics and privacy](#weather-lyrics-and-privacy) for the opt-out settings.
 
 ## Start with Windows
 
-Turn on **Start with Windows** in the Settings page (click your avatar on the dashboard), or run from PowerShell in the extracted folder:
+Turn on **Start with Windows** in Settings (**Behavior → Interaction & Startup**), or run from PowerShell in the extracted folder:
 
 ```powershell
 .\caelestia-shell.exe --install-startup
@@ -62,20 +88,21 @@ To disable automatic startup, turn off the switch in Settings or run `.\caelesti
 
 | Action | Shortcut or gesture |
 | --- | --- |
+| Open Settings Hub | Right-click the bar logo, click your avatar on the dashboard, or click Settings in the notification center |
 | Dashboard | **Alt + Shift + D**, click the logo or clock, or hover at the top center |
-| Notification center | **Alt + Shift + N** or right-click the clock |
+| Media / Performance / Weather tabs | Click the `media`, `sysmon`, or `weather` module on the bar (right-click `media` to play/pause) |
+| Notification center | **Alt + Shift + N**, right-click the clock, or click/hover the `notifications` bell |
 | Session menu | **Alt + Shift + P** or click the power icon |
 | Switch MotionWM workspaces | Click a workspace or scroll over the workspace list |
-| Change volume | Scroll on the upper half of the bar, outside the workspaces |
-| Mute or unmute | Right-click the speaker |
-| Change display brightness | Scroll on the lower half of the bar, on supported displays |
-| Choose speakers or headphones | Hover the speaker icon and click a device |
+| Change volume | Scroll on the upper half (vertical bar) or left half (horizontal bar), outside workspaces |
+| Mute or unmute | Right-click the speaker icon |
+| Change display brightness | Scroll on the lower half (vertical bar) or right half (horizontal bar), on supported displays |
+| Choose speakers or headphones | Hover or click the speaker icon and pick a device |
 | Jump within a song | Click the arc around the cover, or the progress bar on the Media page |
 | Read the whole song | Click the lyrics on the Media page; click a line to jump to it |
-| Turn Wi-Fi or Bluetooth on or off | Hover its icon and use the switch |
+| Turn Wi-Fi or Bluetooth on or off | Hover or click its icon and use the switch |
 | Join a saved network or connect a headset | Click it in the Wi-Fi or Bluetooth popup |
-| Switch Windows power mode | Hover the battery icon and pick Saver, Balanced or Performance |
-| Change settings | Click your avatar on the dashboard, or Settings in the notification center |
+| Switch Windows power mode | Hover or click the battery icon and pick Saver, Balanced or Performance |
 | Keep the PC and screen awake | Use the switch in the session menu or notification center; click the cup on the bar to stop |
 
 The brightness popup also appears when you use the brightness keys or the Windows slider on displays that report changes to Windows.
@@ -86,22 +113,39 @@ Choosing an output device moves calls too, unless you picked a separate device f
 
 ## Customize
 
-The Settings page (click your avatar on the dashboard) covers the common choices. It writes them into your config file and keeps your comments and layout.
+The **Settings Hub** (right-click the bar logo, or click your avatar on the dashboard) lets you switch presets, bar style, screen edge, workspace style, visualizer style/colors, modules, logo mark, theme, blur and geometry live. It writes changes back to your config file in place while preserving your comments and layout.
 
-On first launch, Caelestia writes `%APPDATA%\caelestia-win\config.toml`. Edit the existing sections in that file for everything else. If `config.json` is present in the same folder, it takes precedence.
+On first launch, Caelestia writes `%APPDATA%\caelestia-win\config.toml`. Edit that file directly (or click **Edit config.toml** in Settings) for per-monitor overrides, custom module ordering, hotkeys, weather and MotionWM settings. If `config.json` is present in the same folder, it takes precedence.
 
 ```toml
 [appearance]
 profile_name = "Alex"
-theme = "sakura"
+theme = "caelestia"          # caelestia | sakura | light
 dynamic_wallpaper = false
 surface_opacity = 0.95
+layer_opacity = 0.92
 blur_sigma_dp = 22.0
 
 [bar]
-width_dp = 60.0
-modules = ["logo", "workspaces", "spacer", "active_window", "spacer", "tray", "clock", "status_icons", "power"]
-clock_24h = true
+style = "island"             # frame | island | floating | edge | islands | pills | notch
+position = "top"             # left | right | top | bottom
+width_dp = 46.0
+logo_style = "blackhole"     # windows | blackhole | moon | sparkles | apps
+logo_color = "default"       # default | theme | white | gold | ice | rose | violet
+workspace_style = "dots"     # apps | single | dots | numbers | letters | pacman | lines
+workspace_anim = "bouncy"    # smooth | bouncy | snappy
+clock_pill = true
+show_date = true
+show_battery_pct = true
+show_signal_bars = true
+modules = ["logo", "workspaces", "clock", "weather", "media", "status_icons", "power"]
+
+# Live audio visualizer (shown in the `media` pill or standalone `visualizer` module)
+viz_style = "cava"           # cava | mirror | ribbon | led | matrix | dual | pulse | waveform
+viz_color = "theme"          # theme | gradient | spectrum | album | heat | mono
+viz_reactivity = "balanced"  # calm | balanced | punchy
+viz_bars = 12                # 4..=24
+viz_hide_when_silent = false
 
 [interaction]
 hover_dashboard = true
@@ -110,32 +154,33 @@ hover_close_delay_ms = 280
 hide_on_fullscreen = true
 ```
 
-- **Themes** — Choose `caelestia`, `sakura` or `light`. Set `dynamic_wallpaper = true` for a wallpaper-derived dark palette.
-- **Transparency** — `surface_opacity` sets how solid the border and popups are, and `layer_opacity` the pills and cards on them. `blur_sigma_dp = 0` swaps the frosted glass for plain see-through.
+- **Presets** — Pick **Caelestia** (classic left frame), **Oyasumi** (top island with black hole mark), **Focus** (three split floating pills), **Minimal** (dots & clock), or **Everything** (full-width floating bar with all modules) from Settings.
+- **Modules** — Supported module names are `logo`, `workspaces`, `spacer`, `active_window`, `media`, `visualizer`, `weather`, `sysmon`, `tray`, `clock`, `notifications`, `status_icons` and `power`. Add `"visualizer"` in `config.toml` for a standalone bar visualizer alongside or instead of `"media"`.
+- **Themes & glass** — Choose `caelestia`, `sakura` or `light`, set `pinned_seed = "#a8627b"` for a fixed Material You accent, or enable `dynamic_wallpaper = true` for a wallpaper-derived dark palette. `surface_opacity` controls the bar/popup backdrop, `layer_opacity` controls pills and cards, and `blur_sigma_dp = 0` disables backdrop blur.
 - **Portrait** — Place a square `profile.png` beside the config and restart. Without a picture the profile card shows a moon.
-- **Displays** — Edit the generated `monitors` entries. The default for `DISPLAY2` is a compact bar. Set `compact = false` to use the full layout.
+- **Displays** — Edit the generated `monitors` entries. The default for `DISPLAY2` is a compact bar. Set `compact = false` to use the full layout, or supply per-monitor `modules` and `bar_width_dp`.
 - **MotionWM** — Workspaces come from MotionWM's `[bar_compat]` server at `ws://127.0.0.1:6123`; change the address under `[motionwm]`. MotionWM already leaves Caelestia's windows alone. GlazeWM speaks the same protocol, so it works too.
-- **Reloading** — Layout and theme changes reload on save. Restart for changes to the portrait, weather provider settings or MotionWM connection.
+- **Reloading** — Bar styles, modules, visualizer settings and themes hot-reload on save. Restart for changes to the portrait, weather provider settings or MotionWM connection.
 
 See the [configuration definitions and defaults](crates/caelestia-core/src/config.rs) for the complete field list.
 
 ### Weather, lyrics and privacy
 
-Weather uses [ipwho.is](https://ipwho.is/) to estimate your location and sends coordinates to [Open-Meteo](https://open-meteo.com/) for the forecast. For a manual location, set `auto_location = false` and supply `latitude`, `longitude` and `city` under `[weather]`. To disable weather requests entirely, use the following setting before starting the app.
+Weather uses [ipwho.is](https://ipwho.is/) to estimate your location and sends coordinates to [Open-Meteo](https://open-meteo.com/) for the forecast. For a manual location, set `auto_location = false` and supply `latitude`, `longitude` and `city` under `[weather]`. To disable weather requests entirely, set the following before starting the app:
 
 ```toml
 [weather]
 enabled = false
 ```
 
-While the Media page is open, Caelestia asks [LRCLIB](https://lrclib.net/) for lyrics, sending the song's title, artist and album. Turn this off on the Settings page, or with:
+While the Media page is open, Caelestia asks [LRCLIB](https://lrclib.net/) for lyrics, sending the song's title, artist and album. Turn this off in **Settings → Behavior**, or with:
 
 ```toml
 [media]
 lyrics = false
 ```
 
-The visualizer reads your PC's sound output only while the Media page shows a playing song, and nothing is recorded or sent. Windows lists nearby Wi-Fi networks only to apps allowed to use your location.
+The audio visualizer reads your PC's playback mix locally via WASAPI loopback only while the Media page is open or an active bar `media` / `visualizer` module is shown. Audio is processed in memory for FFT bands only—nothing is recorded or sent over the network. Windows lists nearby Wi-Fi networks only to apps allowed to use your location.
 
 The window preview captures the focused window locally. Notifications depend on Windows granting listener access. Check previews, titles, locations and notifications before sharing a screenshot.
 
@@ -158,7 +203,7 @@ cargo build --release --locked
 .\target\release\caelestia-shell.exe
 ```
 
-The [core crate](crates/caelestia-core) handles layout, color, animation and state. The [shell crate](crates/caelestia-shell) connects Windows services to the renderer. See [Contributing](CONTRIBUTING.md) for visual checks and demo generation.
+The [core crate](crates/caelestia-core) handles layout, color, animation, presets and state. The [shell crate](crates/caelestia-shell) connects Windows services to the Direct2D/DirectComposition renderer. See [Contributing](CONTRIBUTING.md) for visual checks and demo generation.
 
 ## Credits and license
 

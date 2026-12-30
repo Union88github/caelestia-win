@@ -1,4 +1,4 @@
-use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
+use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::Arc;
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::System::Threading::{CreateEventW, ResetEvent, SetEvent};
@@ -81,11 +81,8 @@ impl EventBus {
         unsafe {
             let _ = ResetEvent(self.wake_handle());
         }
-        loop {
-            match self.rx.try_recv() {
-                Ok(ev) => out.push(ev),
-                Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => break,
-            }
+        while let Ok(ev) = self.rx.try_recv() {
+            out.push(ev);
         }
     }
 }

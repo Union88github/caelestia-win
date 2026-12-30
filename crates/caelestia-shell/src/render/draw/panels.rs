@@ -53,6 +53,8 @@ pub struct PopoutContent {
     pub wifi_rows: usize,
     /// Rows in the Bluetooth popup's device list.
     pub bluetooth_rows: usize,
+    /// Logical height of the notifications popout when anchored to the bar.
+    pub notification_height: f32,
 }
 
 pub fn popout_size(kind: PopoutKind, content: PopoutContent) -> (f32, f32) {
@@ -75,6 +77,7 @@ pub fn popout_size(kind: PopoutKind, content: PopoutContent) -> (f32, f32) {
             TRAY_PAD * 2. + TRAY_COLUMNS as f32 * TRAY_CELL,
             TRAY_TOP + content.tray_icons.div_ceil(TRAY_COLUMNS).max(1) as f32 * TRAY_CELL + TRAY_PAD,
         ),
+        PopoutKind::Notifications => (380., content.notification_height.max(150.)),
         PopoutKind::None => (0., 0.),
     }
 }
@@ -124,75 +127,91 @@ fn r(x: f32, y: f32, w: f32, h: f32) -> RectF {
     RectF::new(x, y, w, h)
 }
 
-fn mix(a: Rgba, b: Rgba, t: f32) -> Rgba {
-    let channel = |a: u8, b: u8| (f32::from(a) + (f32::from(b) - f32::from(a)) * t).round() as u8;
-    Rgba::new(channel(a.r, b.r), channel(a.g, b.g), channel(a.b, b.b), channel(a.a, b.a))
+pub(super) use super::mix_rgba as mix;
+
+pub(super) fn draw_scrollbar(
+    dc: &ID2D1DeviceContext, track: RectF, thumb_frac: f32, scroll_frac: f32, min_thumb: f32, p: &M3DarkPalette,
+) -> Result<()> {
+    let rad = track.w * 0.5;
+    let thumb_h = (track.h * thumb_frac.clamp(0.14, 1.0)).clamp(min_thumb.min(track.h), track.h);
+    let thumb = r(track.x, track.y + (track.h - thumb_h) * scroll_frac.clamp(0.0, 1.0), track.w, thumb_h);
+    let (track_br, thumb_br) = (brush(dc, p.surface_container_highest.with_alpha(0.45))?, brush(dc, p.outline.with_alpha(0.65))?);
+    unsafe {
+        dc.FillRoundedRectangle(&rrect(track, rad), &track_br);
+        dc.FillRoundedRectangle(&rrect(thumb, rad), &thumb_br);
+    }
+    Ok(())
+}
+
+pub(super) fn fill_and_stroke_rounded(
+    dc: &ID2D1DeviceContext, b: RectF, radius: f32, fill: Rgba, stroke: Option<Rgba>, stroke_w: f32,
+) -> Result<()> {
+    let (rr, bg) = (rrect(b, radius), brush(dc, fill)?);
+    unsafe {
+        dc.FillRoundedRectangle(&rr, &bg);
+        if let Some(sc) = stroke {
+            dc.DrawRoundedRectangle(&rr, &brush(dc, sc)?, stroke_w, None);
+        }
+    }
+    Ok(())
 }
 
 /// Picks a symbol from the Windows `EndpointFormFactor`.
 fn output_icon(form: u32) -> &'static str {
-    match form {
-        3 => "headphones",
-        5 => "headset_mic",
-        9 => "tv",
-        _ => "speaker",
-    }
+    match form { 3 => "headphones", 5 => "headset_mic", 9 => "tv", _ => "speaker" }
 }
 
 impl<'a> Panel<'a> {
     fn new(dc: &'a ID2D1DeviceContext, fonts: &'a FontEngine, p: &'a M3DarkPalette, bounds: RectF, scale: f32) -> Self {
         Self { dc, fonts, p, bounds, scale }
     }
-    fn width(&self) -> f32 {
-        self.bounds.w / self.scale
-    }
-    fn height(&self) -> f32 {
-        self.bounds.h / self.scale
-    }
+    fn width(&self) -> f32 { self.bounds.w / self.scale }
+    fn height(&self) -> f32 { self.bounds.h / self.scale }
     fn px(&self, b: RectF) -> RectF {
         let s = self.scale;
         r(self.bounds.x + b.x * s, self.bounds.y + b.y * s, b.w * s, b.h * s)
     }
     fn fill(&self, b: RectF, radius: f32, color: Rgba) -> Result<()> {
-        if b.w <= 0. || b.h <= 0. {
-            return Ok(());
-        }
+        if b.w <= 0. || b.h <= 0. { return Ok(()); }
         let br = brush(self.dc, color)?;
-        let rad = radius.min(b.w.min(b.h) * 0.5);
-        unsafe { self.dc.FillRoundedRectangle(&rrect(self.px(b), rad * self.scale), &br) }
+        unsafe { self.dc.FillRoundedRectangle(&rrect(self.px(b), radius.min(b.w.min(b.h) * 0.5) * self.scale), &br) }
+        Ok(())
+    }
+    fn stroke_rounded(&self, b: RectF, radius: f32, color: Rgba) -> Result<()> {
+        if b.w <= 0. || b.h <= 0. { return Ok(()); }
+        let br = brush(self.dc, color)?;
+        let rad = radius.min(b.w.min(b.h) * 0.5) * self.scale;
+        unsafe { self.dc.DrawRoundedRectangle(&rrect(self.px(b), rad), &br, (1.0 * self.scale).max(1.0), None); }
+        Ok(())
+    }
+    fn row_bg(&self, row: RectF, selected: bool, hot: f32) -> Result<()> {
+        if selected { self.fill(row, 14., self.p.primary.with_alpha(0.14))?; }
+        if hot > 0. { self.fill(row, 14., self.p.primary.with_alpha(0.12 * hot))?; }
+        Ok(())
+    }
+    fn dismiss_btn(
+        &self, rect: RectF, icon_size: f32, hover: Hover, idle_color: Rgba,
+        action: PanelClickAction, hits: &mut Vec<PanelHitRegion>,
+    ) -> Result<()> {
+        let hot = hover.at(hits.len());
+        if hot > 0. { self.fill(rect, rect.h * 0.5, self.p.primary.with_alpha(0.18 * hot))?; }
+        self.icon(rect, "close", icon_size, if hot > 0. { self.p.on_surface } else { idle_color })?;
+        hits.push(PanelHitRegion { rect: self.px(rect), action });
         Ok(())
     }
     fn line(&self, x: f32, y: f32, w: f32) -> Result<()> {
         self.fill(r(x, y, w, 1. / self.scale), 0., self.p.outline.with_alpha(0.25))
     }
     fn text(
-        &self,
-        b: RectF,
-        txt: &str,
-        size: f32,
-        color: Rgba,
-        align: DWRITE_TEXT_ALIGNMENT,
-        strong: bool,
+        &self, b: RectF, txt: &str, size: f32, color: Rgba, align: DWRITE_TEXT_ALIGNMENT, strong: bool,
     ) -> Result<()> {
-        draw_text(
-            self.dc,
-            self.fonts,
-            txt,
-            FAMILY_SANS,
-            size * self.scale,
-            if strong { FontEngine::weight_semibold() } else { FontEngine::weight_normal() },
-            align,
-            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-            self.px(b),
-            color,
-            false,
-        )
+        let weight = if strong { FontEngine::weight_semibold() } else { FontEngine::weight_normal() };
+        draw_text(self.dc, self.fonts, txt, FAMILY_SANS, size * self.scale, weight, align, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, self.px(b), color, false)
     }
-    fn text_width(&self, text: &str, size: f32) -> Result<f32> {
-        let fmt = self.fonts.create_format(
-            FAMILY_SANS, size * self.scale, FontEngine::weight_normal(),
-            DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false,
-        )?;
+    fn text_width(&self, text: &str, size: f32) -> Result<f32> { self.text_width_with(text, size, false) }
+    fn text_width_with(&self, text: &str, size: f32, strong: bool) -> Result<f32> {
+        let weight = if strong { FontEngine::weight_semibold() } else { FontEngine::weight_normal() };
+        let fmt = self.fonts.create_format(FAMILY_SANS, size * self.scale, weight, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false)?;
         let layout = self.fonts.layout(&fmt, text, self.bounds.w, self.bounds.h)?;
         let mut metrics = Default::default();
         unsafe { layout.GetMetrics(&mut metrics)? };
@@ -204,27 +223,14 @@ impl<'a> Panel<'a> {
     fn sub(&self, b: RectF, txt: &str) -> Result<()> {
         self.text(b, txt, 12.5, self.p.on_surface_variant, DWRITE_TEXT_ALIGNMENT_LEADING, false)
     }
+    fn glyph(&self, family: PCWSTR, b: RectF, glyph: &str, size: f32, color: Rgba) -> Result<()> {
+        draw_text(self.dc, self.fonts, glyph, family, size * self.scale, FontEngine::weight_normal(), DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, self.px(b), color, false)
+    }
     fn symbol(&self, b: RectF, glyph: &str, size: f32, color: Rgba) -> Result<()> {
-        draw_text(
-            self.dc, self.fonts, glyph, crate::render::fonts::FAMILY_OUTLINED, size * self.scale,
-            FontEngine::weight_normal(), DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-            self.px(b), color, false,
-        )
+        self.glyph(crate::render::fonts::FAMILY_OUTLINED, b, glyph, size, color)
     }
     fn icon(&self, b: RectF, glyph: &str, size: f32, color: Rgba) -> Result<()> {
-        draw_text(
-            self.dc,
-            self.fonts,
-            glyph,
-            FAMILY_ICONS,
-            size * self.scale,
-            FontEngine::weight_normal(),
-            DWRITE_TEXT_ALIGNMENT_CENTER,
-            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-            self.px(b),
-            color,
-            false,
-        )
+        self.glyph(FAMILY_ICONS, b, glyph, size, color)
     }
     fn settings(&self, label: &str, uri: &'static str, hover: Hover, hits: &mut Vec<PanelHitRegion>) -> Result<()> {
         let (w, y) = (self.width(), self.height() - 55.);
@@ -291,8 +297,9 @@ impl<'a> Panel<'a> {
         let x = 76.;
         let span = self.width() - x - 25.;
         self.text(r(x, y, span - 55., 22.), name, 14., p.on_surface, DWRITE_TEXT_ALIGNMENT_LEADING, true)?;
-        let number = if muted { "Muted".into() } else { format!("{:.0}%", level * 100.) };
-        self.text(r(x + span - 60., y, 65., 22.), &number, 13., color, DWRITE_TEXT_ALIGNMENT_TRAILING, true)?;
+        let pct = stack_fmt!(8, "{:.0}%", level * 100.);
+        let number = if muted { "Muted" } else { pct.as_str() };
+        self.text(r(x + span - 60., y, 65., 22.), number, 13., color, DWRITE_TEXT_ALIGNMENT_TRAILING, true)?;
         let track_y = y + 37.;
         let handle = x + span * level;
         let rad = 6. + 2. * hover.at(hits.len());
@@ -328,16 +335,17 @@ impl<'a> Panel<'a> {
         self.line(18., y, w - 36.)?;
         self.text(r(20., y + 6., w - 40., 18.), "Output", 12., p.on_surface_variant, DWRITE_TEXT_ALIGNMENT_LEADING, true)?;
         // Keep the device in use visible when there are more than fit.
-        let mut shown: Vec<&AudioOutput> = outputs.iter().take(OUTPUT_ROWS).collect();
-        if let Some(active) = outputs.iter().skip(OUTPUT_ROWS).find(|o| o.active) {
-            shown[OUTPUT_ROWS - 1] = active;
+        let mut shown: [Option<&AudioOutput>; OUTPUT_ROWS] = [None; OUTPUT_ROWS];
+        let count = outputs.len().min(OUTPUT_ROWS);
+        for (slot, out) in shown.iter_mut().zip(outputs.iter().take(count)) {
+            *slot = Some(out);
         }
-        for (i, output) in shown.into_iter().enumerate() {
+        if let Some(active) = outputs.iter().skip(OUTPUT_ROWS).find(|o| o.active) {
+            shown[OUTPUT_ROWS - 1] = Some(active);
+        }
+        for (i, output) in shown.into_iter().flatten().enumerate() {
             let row = r(14., y + 27. + i as f32 * OUTPUT_ROW, w - 28., OUTPUT_ROW - 2.);
-            if output.active {
-                self.fill(row, 14., p.primary.with_alpha(0.14))?;
-            }
-            self.fill(row, 14., p.primary.with_alpha(0.12 * hover.at(hits.len())))?;
+            self.row_bg(row, output.active, hover.at(hits.len()))?;
             let tint = if output.active { p.primary } else { p.on_surface_variant };
             self.icon(r(row.x + 10., row.y, 24., row.h), output_icon(output.form), 19., tint)?;
             let (x, width) = (row.x + 44., row.w - 80.);
@@ -368,6 +376,7 @@ pub(super) fn media_slider(
     Panel::new(dc, fonts, snap.palette, bounds, scale).slider(4., false, snap.audio, hover, hits)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn draw_popout_panel(
     dc: &ID2D1DeviceContext,
     offset: POINT,
@@ -399,7 +408,10 @@ pub fn draw_popout_panel(
             let icon = r(20., 16., 38., 38.);
             if !draw_active_icon(dc, cache, snap, ui.px(icon)) {
                 ui.fill(icon, 13., p.primary.with_alpha(0.14))?;
-                ui.icon(icon, app_category_icon(app), 21., p.primary)?;
+                let glyph = focused.map_or("desktop_windows", |f| {
+                    window_category_icon(&f.process_name, &f.title, &f.class_name)
+                });
+                ui.icon(icon, glyph, 21., p.primary)?;
             }
             if title.is_empty() || title.eq_ignore_ascii_case(app) {
                 ui.title(r(72., 14., w - 90., if h < 85. { 48. } else { 42. }), app)?;
@@ -461,10 +473,15 @@ pub fn draw_popout_panel(
             ui.settings("Power settings", "ms-settings:powersleep", hover, hits)?;
         }
         PopoutKind::TrayOverflow => {
-            let tip = hover_tray
-                .and_then(|i| snap.tray_icons.get(i))
-                .map(|i| i.tooltip.split_whitespace().collect::<Vec<_>>().join(" "))
-                .unwrap_or_default();
+            let mut tip = String::new();
+            if let Some(raw) = hover_tray.and_then(|i| snap.tray_icons.get(i)).map(|i| i.tooltip.as_str()) {
+                for word in raw.split_whitespace() {
+                    if !tip.is_empty() {
+                        tip.push(' ');
+                    }
+                    tip.push_str(word);
+                }
+            }
             ui.text(
                 r(16., 7., w - 32., 20.),
                 if tip.is_empty() { "System tray" } else { &tip },
@@ -485,22 +502,15 @@ pub fn draw_popout_panel(
                 hits.push(PanelHitRegion { rect: ui.px(tile), action: PanelClickAction::TrayClick(i) });
             }
         }
-        PopoutKind::None => {}
+        PopoutKind::Notifications | PopoutKind::None => {}
     }
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn draw_session_panel(
-    dc: &ID2D1DeviceContext,
-    offset: POINT,
-    fonts: &FontEngine,
-    snap: &RenderSnapshot<'_>,
-    w: f32,
-    h: f32,
-    scale: f32,
-    switch: f32,
-    hover: Hover,
-    hits: &mut Vec<PanelHitRegion>,
+    dc: &ID2D1DeviceContext, offset: POINT, fonts: &FontEngine, snap: &RenderSnapshot<'_>,
+    w: f32, h: f32, scale: f32, switch: f32, hover: Hover, hits: &mut Vec<PanelHitRegion>,
 ) -> Result<()> {
     hits.clear();
     start(dc, offset);
@@ -518,51 +528,33 @@ pub fn draw_session_panel(
     hits.push(PanelHitRegion { rect: ui.px(awake), action: PanelClickAction::KeepAwake });
     ui.line(24., 96., w - 48.)?;
     let items = [
-        ("lock", "Lock", "lock"),
-        ("bedtime", "Sleep", "sleep"),
-        ("logout", "Sign out", "logout"),
-        ("restart_alt", "Restart", "reboot"),
-        ("power_settings_new", "Shut down", "shutdown"),
+        ("lock", "Lock", "lock"), ("bedtime", "Sleep", "sleep"), ("logout", "Sign out", "logout"),
+        ("restart_alt", "Restart", "reboot"), ("power_settings_new", "Shut down", "shutdown"),
     ];
     let row = (ui.height() - 135.) / 5.;
     for (i, (icon, label, action)) in items.into_iter().enumerate() {
         let y = 104. + i as f32 * row + if i >= 3 { 16. } else { 0. };
-        if i == 3 {
-            ui.line(24., y - 9., w - 48.)?;
-        }
+        if i == 3 { ui.line(24., y - 9., w - 48.)?; }
         let rect = r(12., y, w - 24., row - 2.);
         let color = if i == 4 { p.error } else { p.primary };
         ui.fill(rect, 14., color.with_alpha(0.14 * hover.at(hits.len())))?;
         ui.icon(r(24., y, 26., rect.h), icon, 21., color)?;
-        ui.text(
-            r(64., y, w - 80., rect.h),
-            label,
-            14.,
-            if i == 4 { color } else { p.on_surface },
-            DWRITE_TEXT_ALIGNMENT_LEADING,
-            true,
-        )?;
+        ui.text(r(64., y, w - 80., rect.h), label, 14., if i == 4 { color } else { p.on_surface }, DWRITE_TEXT_ALIGNMENT_LEADING, true)?;
         hits.push(PanelHitRegion { rect: ui.px(rect), action: PanelClickAction::SessionAction(action) });
     }
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn draw_osd_panel(
-    dc: &ID2D1DeviceContext,
-    offset: POINT,
-    fonts: &FontEngine,
-    snap: &RenderSnapshot<'_>,
-    kind: OsdKind,
-    w: f32,
-    h: f32,
-    scale: f32,
+    dc: &ID2D1DeviceContext, offset: POINT, fonts: &FontEngine, snap: &RenderSnapshot<'_>,
+    kind: OsdKind, w: f32, h: f32, scale: f32,
 ) -> Result<()> {
     start(dc, offset);
     let p = snap.palette;
     let ui = Panel::new(dc, fonts, p, r(0., 0., w, h), scale);
     let (w, h) = (ui.width(), ui.height());
-    let a = snap.audio;
-    let keys = snap.lock_keys;
+    let (a, keys) = (snap.audio, snap.lock_keys);
     let (icon, level, muted) = match kind {
         OsdKind::Volume => (volume_icon(a.volume, a.muted), a.volume, a.muted),
         OsdKind::Microphone => (if a.mic_muted { "mic_off" } else { "mic" }, a.mic_volume, a.mic_muted),
@@ -575,59 +567,39 @@ pub fn draw_osd_panel(
             };
             ui.icon(r(16., 0., 36., h), icon, 25., if on { p.primary } else { p.outline })?;
             ui.title(r(61., 0., w - 118., h), label)?;
-            return ui.text(
-                r(w - 56., 0., 36., h),
-                if on { "On" } else { "Off" },
-                13.,
-                p.primary,
-                DWRITE_TEXT_ALIGNMENT_TRAILING,
-                true,
-            );
+            return ui.text(r(w - 56., 0., 36., h), if on { "On" } else { "Off" }, 13., p.primary, DWRITE_TEXT_ALIGNMENT_TRAILING, true);
         }
     };
-    let level = level.clamp(0., 1.);
-    let accent = if muted { p.error } else { p.primary };
+    let (level, accent) = (level.clamp(0., 1.), if muted { p.error } else { p.primary });
     ui.icon(r(0., 13., w, 28.), icon, 22., accent)?;
-    let len = h - 98.;
-    let x = w * 0.5 - 7.;
+    let (len, x) = (h - 98., w * 0.5 - 7.);
     ui.fill(r(x, 50., 14., len), 7., p.surface_container_highest)?;
     let used = if muted { 0. } else { len * level };
     ui.fill(r(x, 50. + len - used, 14., used), 7., accent)?;
-    let label = if muted { "Muted".into() } else { format!("{:.0}%", level * 100.) };
-    ui.text(r(0., h - 39., w, 23.), &label, 13., accent, DWRITE_TEXT_ALIGNMENT_CENTER, true)
+    let pct = stack_fmt!(8, "{:.0}%", level * 100.);
+    ui.text(r(0., h - 39., w, 23.), if muted { "Muted" } else { pct.as_str() }, 13., accent, DWRITE_TEXT_ALIGNMENT_CENTER, true)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn dashboard_header(
-    dc: &ID2D1DeviceContext,
-    fonts: &FontEngine,
-    snap: &RenderSnapshot<'_>,
-    dashboard: &Dashboard,
-    cache: &RenderCache,
-    hovered: Option<usize>,
-    hits: &mut Vec<PanelHitRegion>,
-    update_left: i32,
+    dc: &ID2D1DeviceContext, fonts: &FontEngine, snap: &RenderSnapshot<'_>, dashboard: &Dashboard,
+    cache: &RenderCache, hovered: Option<usize>, hits: &mut Vec<PanelHitRegion>, update_left: i32,
 ) -> Result<()> {
-    let p = snap.palette;
-    let scale = dashboard.scale;
+    let (p, scale) = (snap.palette, dashboard.scale);
     let (w, _) = dashboard.size();
     let h = dashboard.body_top() - 1.;
     let ui = Panel::new(dc, fonts, p, r(0., 0., w, h), scale);
-    let cy = ui.height() * 0.5;
-    let first = dashboard.tab_bounds(0).x;
-    // The overview shows the date here; its profile card has the avatar.
-    let show_avatar = dashboard.tab() != 0;
+    let (cy, first, show_avatar) = (ui.height() * 0.5, dashboard.tab_bounds(0).x, dashboard.tab() != 0);
     if first > update_left as f32 {
-        let available = first / scale - 92.;
-        let avatar = r(29., cy - 16., 32., 32.);
+        let (available, avatar) = (first / scale - 92., r(29., cy - 16., 32., 32.));
         if !show_avatar {
             let now = unsafe { GetLocalTime() };
             let day = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"][now.wDayOfWeek as usize];
-            let month = MONTHS[now.wMonth as usize - 1];
+            let date = stack_fmt!(32, "{} {}, {}", MONTHS[now.wMonth as usize - 1], now.wDay, now.wYear);
             ui.icon(avatar, "calendar_today", 24., p.primary)?;
             ui.title(r(70., cy - 18., available, 20.), day)?;
-            ui.sub(r(70., cy + 1., available, 18.), &format!("{month} {}, {}", now.wDay, now.wYear))?;
+            ui.sub(r(70., cy + 1., available, 18.), date.as_str())?;
         } else {
-            // Highlight the avatar as the button that opens the settings.
             let button = r(21., cy - 21., 56. + available.clamp(0., 118.), 42.);
             if dashboard.tab() == SETTINGS_TAB {
                 ui.fill(button, 13., p.primary.with_alpha(0.12))?;
@@ -652,27 +624,20 @@ pub(super) fn dashboard_header(
         let hit = r(tab.x - 14. * scale, 0., tab.w + 28. * scale, h);
         hits.push(PanelHitRegion { rect: hit, action: PanelClickAction::DashTab(i as u8) });
         if hit.right() < update_left as f32 { continue; }
-        let selected = i == dashboard.tab() as usize;
-        let hot = hovered == Some(i);
+        let (selected, hot) = (i == dashboard.tab() as usize, hovered == Some(i));
         let color = if selected { p.primary } else if hot { p.on_surface } else { p.on_surface_variant };
-        let x = tab.x / scale;
-        let width = tab.w / scale;
-        if hot && !selected {
-            ui.fill(r(x - 10., cy - 17., width + 20., 34.), 10., p.on_surface.with_alpha(0.06))?;
-        }
+        let (x, width) = (tab.x / scale, tab.w / scale);
+        if hot && !selected { ui.fill(r(x - 10., cy - 17., width + 20., 34.), 10., p.on_surface.with_alpha(0.06))?; }
         ui.symbol(r(x, cy - 11., 16., 22.), icon, 15., color)?;
         ui.text(r(x + 21., cy - 12., width - 20., 24.), label, 13., color, DWRITE_TEXT_ALIGNMENT_LEADING, selected)?;
     }
     if show_avatar {
-        // Pushed after the tabs, so its hover index is `HEADER_TABS`.
         let width = (56. + (first / scale - 92.).clamp(0., 118.)) * scale;
-        let rect = r(21. * scale, 0., width, h);
-        hits.push(PanelHitRegion { rect, action: PanelClickAction::DashTab(SETTINGS_TAB) });
+        hits.push(PanelHitRegion { rect: r(21. * scale, 0., width, h), action: PanelClickAction::DashTab(SETTINGS_TAB) });
     }
     ui.line(0., ui.height(), ui.width())
 }
 
-/// The small gear on an avatar that opens the settings.
 fn gear_badge(ui: &Panel<'_>, cx: f32, cy: f32, radius: f32) -> Result<()> {
     let p = ui.p;
     ui.fill(r(cx - radius - 1.5, cy - radius - 1.5, 2. * radius + 3., 2. * radius + 3.), radius + 1.5, p.surface)?;
@@ -681,44 +646,35 @@ fn gear_badge(ui: &Panel<'_>, cx: f32, cy: f32, radius: f32) -> Result<()> {
     ui.icon(badge, "settings", radius * 1.4, p.primary)
 }
 
-/// Where a click on the profile card's avatar lands, in physical pixels.
 pub(super) fn profile_avatar_hit(bounds: RectF, scale: f32) -> RectF {
     let (cx, cy, radius) = profile_avatar(bounds, scale);
     let reach = radius + 4. * scale;
     RectF::new(cx - reach, cy - reach, 2. * reach, 2. * reach)
 }
 
-/// Center and radius of the profile card's avatar, in physical pixels.
 fn profile_avatar(bounds: RectF, scale: f32) -> (f32, f32, f32) {
     ((bounds.x + 59. * scale).round(), (bounds.y + bounds.h * 0.5).round(), (39. * scale).round())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn profile(
-    dc: &ID2D1DeviceContext,
-    fonts: &FontEngine,
-    snap: &RenderSnapshot<'_>,
-    bounds: RectF,
-    scale: f32,
-    cache: &RenderCache,
-    update_left: f32,
-    hovered: bool,
+    dc: &ID2D1DeviceContext, fonts: &FontEngine, snap: &RenderSnapshot<'_>, bounds: RectF,
+    scale: f32, cache: &RenderCache, update_left: f32, hovered: bool,
 ) -> Result<()> {
     let p = snap.palette;
     let ui = Panel::new(dc, fonts, p, bounds, scale);
     let (cx, cy, radius) = profile_avatar(bounds, scale);
-    let frame =
-        D2D1_ELLIPSE { point: Vector2::new(cx, cy), radiusX: radius + 3. * scale, radiusY: radius + 3. * scale };
+    let frame = D2D1_ELLIPSE { point: Vector2::new(cx, cy), radiusX: radius + 3. * scale, radiusY: radius + 3. * scale };
     let ring = brush(dc, p.primary.with_alpha(0.52))?;
     unsafe { dc.DrawEllipse(&frame, &ring, 1.25 * scale, None) };
     if cx + radius + 2. > update_left {
+        let avatar = r(20., (ui.height() - 78.) * 0.5, 78., 78.);
         if let Some(bitmap) = cache.portrait(dc) {
             draw_circular_bgra_bitmap(dc, bitmap, cx, cy, radius)?;
         } else {
-            let avatar = r(20., (ui.height() - 78.) * 0.5, 78., 78.);
             ui.fill(avatar, 39., p.primary_container)?;
             ui.icon(avatar, "nightlight", 44., p.primary)?;
         }
-        let avatar = r(20., (ui.height() - 78.) * 0.5, 78., 78.);
         if hovered {
             ui.fill(avatar, 39., p.surface.with_alpha(0.78))?;
             ui.icon(avatar, "settings", 30., p.on_surface)?;
@@ -727,15 +683,12 @@ pub(super) fn profile(
         }
     }
     let x = 118.;
-    ui.text(
-        r(x, 16., ui.width() - x - 14., 28.), &snap.config.appearance.profile_name,
-        21., p.on_surface, DWRITE_TEXT_ALIGNMENT_LEADING, true,
-    )?;
+    ui.text(r(x, 16., ui.width() - x - 14., 28.), &snap.config.appearance.profile_name, 21., p.on_surface, DWRITE_TEXT_ALIGNMENT_LEADING, true)?;
     let minutes = snap.gauges.uptime_secs / 60;
     let uptime = if minutes >= 1440 {
-        format!("Uptime  {}d {}h", minutes / 1440, minutes / 60 % 24)
+        stack_fmt!(24, "Uptime  {}d {}h", minutes / 1440, minutes / 60 % 24)
     } else {
-        format!("Uptime  {}h {}m", minutes / 60, minutes % 60)
+        stack_fmt!(24, "Uptime  {}h {}m", minutes / 60, minutes % 60)
     };
     let platform = if snap.motionwm.connected { "Windows 11  ·  MotionWM" } else { "Windows 11" };
     for (glyph, label, y) in [("desktop_windows", platform, 49.), ("schedule", uptime.as_str(), 74.)] {
@@ -751,29 +704,13 @@ pub(super) fn vinyl(
     x: f32, y: f32, radius: f32, phase: f32,
 ) -> Result<()> {
     let circle = |k: f32| D2D1_ELLIPSE { point: Vector2::new(x, y), radiusX: radius * k, radiusY: radius * k };
-    let base = brush(dc, Rgba::from_rgb(31, 28, 43))?;
-    let gold = brush(dc, p.primary)?;
-    let groove = brush(dc, Rgba::from_rgb(78, 73, 92))?;
+    let (base, gold, groove) = (brush(dc, Rgba::from_rgb(31, 28, 43))?, brush(dc, p.primary)?, brush(dc, Rgba::from_rgb(78, 73, 92))?);
     unsafe {
         dc.FillEllipse(&circle(1.), &base);
         dc.DrawEllipse(&circle(0.99), &groove, radius * 0.014, None);
-        for i in 0..11 {
-            dc.DrawEllipse(&circle(0.45 + 0.048 * i as f32), &groove, radius * 0.009, None);
-        }
+        for i in 0..11 { dc.DrawEllipse(&circle(0.45 + 0.048 * i as f32), &groove, radius * 0.009, None); }
         for i in 0..2 {
-            draw_m3_segmented_arc(
-                dc,
-                style,
-                x,
-                y,
-                radius * 0.705,
-                radius * 0.50,
-                phase * 26. + i as f32 * 180. + 107.,
-                29.,
-                1.,
-                Rgba::from_rgb(227, 211, 255).with_alpha(0.09),
-                p.surface,
-            )?;
+            draw_m3_segmented_arc(dc, style, x, y, radius * 0.705, radius * 0.50, phase * 26. + i as f32 * 180. + 107., 29., 1., Rgba::from_rgb(227, 211, 255).with_alpha(0.09), p.surface)?;
         }
         dc.FillEllipse(&circle(0.39), &gold);
         dc.DrawEllipse(&circle(0.31), &groove, radius * 0.011, None);

@@ -1,11 +1,11 @@
-use super::{Capsule, GraphicsEngine, MonitorVisualTree};
+use super::{Capsule, GraphicsEngine, MonitorVisualTree, top_left_surface_brush};
 use crate::render::{dashboard::{Dashboard, TABS}, draw::PanelHitRegion};
 use caelestia_core::color::Rgba;
 use windows::Graphics::DirectX::{DirectXAlphaMode, DirectXPixelFormat};
 use windows::Graphics::SizeInt32;
 use windows::UI::Color;
 use windows::UI::Composition::{
-    CompositionStretch, CompositionSurfaceBrush, ContainerVisual, SpriteVisual,
+    CompositionDrawingSurface, CompositionSurfaceBrush, ContainerVisual, SpriteVisual,
 };
 use windows::Win32::Foundation::POINT;
 use windows::Win32::Graphics::Direct2D::ID2D1DeviceContext;
@@ -17,6 +17,8 @@ use windows_numerics::Vector3;
 /// samples the selected page. Each body samples the portion below the header.
 struct Page {
     body: SpriteVisual,
+    surface: CompositionDrawingSurface,
+    size: SizeInt32,
     brush: CompositionSurfaceBrush,
     hits: Vec<PanelHitRegion>,
 }
@@ -78,48 +80,58 @@ impl Slide {
         let selected = dashboard.tab() as usize;
         let frame = dashboard.frame();
         let c = &gfx.compositor;
+        let target_size = SizeInt32 { Width: w as i32, Height: h as i32 };
+        let children = self.viewport.Children()?;
+        // Retire off-screen pages first and recycle matching-size surfaces into
+        // newly entered tabs to avoid churning multi-MB GPU allocations.
+        let mut recycled: Vec<CompositionDrawingSurface> = Vec::new();
         for (i, dx) in frame.left.iter().enumerate() {
+            if dx.is_none() && i != selected
+                && let Some(page) = self.pages[i].take()
+            {
+                let _ = children.Remove(&page.body);
+                if page.size == target_size {
+                    recycled.push(page.surface);
+                }
+            }
+        }
+        for (i, dx) in frame.left.iter().enumerate() {
+            if dx.is_none() && i != selected {
+                continue;
+            }
             // A third click can put the destination beyond the current viewport.
             // Prepare it now so revealing its first pixel requires no new paint.
-            if self.pages[i].is_none() && (dx.is_some() || i == selected) {
-                let surface = gfx.gfx_device.CreateDrawingSurface2(
-                    SizeInt32 {
-                        Width: w as i32,
-                        Height: h as i32,
-                    },
-                    DirectXPixelFormat::B8G8R8A8UIntNormalized,
-                    DirectXAlphaMode::Premultiplied,
-                )?;
+            if self.pages[i].is_none() {
+                let surface = match recycled.pop() {
+                    Some(reused) => reused,
+                    None => gfx.gfx_device.CreateDrawingSurface2(
+                        target_size,
+                        DirectXPixelFormat::B8G8R8A8UIntNormalized,
+                        DirectXAlphaMode::Premultiplied,
+                    )?,
+                };
                 let mut regions = Vec::new();
                 MonitorVisualTree::paint_surface(&surface, |dc, off| {
                     paint(dc, off, &dashboard.snapshot(i as u8), &mut regions)
                 })?;
                 // Only the header stays put while pages move, so only it takes clicks.
                 regions.retain(|hit| is_header_hit(hit, split));
-                let brush = c.CreateSurfaceBrushWithSurface(&surface)?;
-                brush.SetStretch(CompositionStretch::None)?;
-                brush.SetHorizontalAlignmentRatio(0.)?;
-                brush.SetVerticalAlignmentRatio(0.)?;
+                let brush = top_left_surface_brush(c, &surface)?;
                 let body = c.CreateSpriteVisual()?;
                 body.SetSize(Vector2::new(w, (h - split).max(1.0)))?;
-                let body_brush = c.CreateSurfaceBrushWithSurface(&surface)?;
-                body_brush.SetStretch(CompositionStretch::None)?;
-                body_brush.SetHorizontalAlignmentRatio(0.)?;
-                body_brush.SetVerticalAlignmentRatio(0.)?;
+                let body_brush = top_left_surface_brush(c, &surface)?;
                 body_brush.SetOffset(Vector2::new(0., -split))?;
                 body.SetBrush(&body_brush)?;
-                self.viewport.Children()?.InsertAtBottom(&body)?;
+                children.InsertAtBottom(&body)?;
                 self.pages[i] = Some(Page {
                     body,
+                    surface,
+                    size: target_size,
                     brush,
                     hits: regions,
                 });
             }
-            if dx.is_none() && i != selected {
-                if let Some(page) = self.pages[i].take() {
-                    let _ = self.viewport.Children()?.Remove(&page.body);
-                }
-            } else if let Some(page) = &self.pages[i] {
+            if let Some(page) = &self.pages[i] {
                 page.body.SetIsVisible(dx.is_some())?;
                 if let Some(dx) = dx {
                     page.body.SetOffset(Vector3::new(*dx, split, 0.))?;

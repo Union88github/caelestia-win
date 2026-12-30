@@ -434,10 +434,10 @@ pub fn solve_hct_to_argb(hue: f64, chroma: f64, tone: f64) -> u32 {
     };
 
     // Fast path: requested chroma is already inside sRGB gamut
-    if let Some((xyz, _)) = find_j_for_chroma(chroma) {
-        if in_srgb_gamut(xyz) {
-            return xyz_to_argb(xyz);
-        }
+    if let Some((xyz, _)) = find_j_for_chroma(chroma)
+        && in_srgb_gamut(xyz)
+    {
+        return xyz_to_argb(xyz);
     }
 
     // Binary search for maximum in-gamut chroma at (hue, tone)
@@ -724,7 +724,7 @@ pub fn extract_seed_from_rgba(rgba: &[u8]) -> (Rgba, f32) {
     let mut lum_sum = 0.0_f64;
     let mut total_px = 0u32;
 
-    for px in rgba.chunks_exact(4) {
+    for px in rgba.as_chunks::<4>().0 {
         if px[3] < 128 {
             continue;
         }

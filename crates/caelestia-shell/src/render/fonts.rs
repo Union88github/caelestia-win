@@ -145,7 +145,14 @@ impl FontEngine {
                 )?;
             }
         }
-        self.format_cache.borrow_mut().insert(key, fmt.clone());
+        let mut formats = self.format_cache.borrow_mut();
+        // Reset both caches together if the format table ever grows very large so
+        // pointer-keyed layouts never miss or alias a freed IDWriteTextFormat.
+        if formats.len() >= 512 {
+            self.layouts.borrow_mut().clear();
+            formats.clear();
+        }
+        formats.insert(key, fmt.clone());
         Ok(fmt)
     }
 
@@ -202,13 +209,19 @@ impl FontEngine {
     }
 
     fn evict_oldest(cache: &mut HashMap<LayoutKey<'static>, (Cell<u64>, IDWriteTextLayout)>, keep: usize) {
-        if cache.len() <= keep {
-            return;
-        }
-        let mut ticks: Vec<u64> = cache.values().map(|(t, _)| t.get()).collect();
-        let drop_count = cache.len() - keep;
+        let len = cache.len();
+        if len <= keep { return; }
+        let drop_count = len - keep;
+        let mut stack = [0u64; 256];
+        let mut overflow = Vec::new();
+        let ticks: &mut [u64] = if len <= stack.len() { &mut stack[..len] } else { overflow.resize(len, 0); &mut overflow };
+        for (slot, (t, _)) in ticks.iter_mut().zip(cache.values()) { *slot = t.get(); }
         let (_, &mut cutoff, _) = ticks.select_nth_unstable(drop_count - 1);
-        cache.retain(|_, (t, _)| t.get() > cutoff);
+        let mut drop_ties = drop_count - ticks[..drop_count - 1].iter().filter(|&&t| t < cutoff).count();
+        cache.retain(|_, (t, _)| {
+            let tick = t.get();
+            tick > cutoff || (tick == cutoff && drop_ties == 0) || { if tick == cutoff { drop_ties -= 1; } false }
+        });
     }
 
     pub fn weight_normal() -> DWRITE_FONT_WEIGHT {

@@ -92,6 +92,9 @@ static EXPLORER_HWND: AtomicIsize = AtomicIsize::new(0);
 static PROXY_HWND: AtomicIsize = AtomicIsize::new(0);
 static SELF_BROADCASTING: AtomicBool = AtomicBool::new(false);
 static TRAY_COPYDATA_COUNT: AtomicU32 = AtomicU32::new(0);
+// A full event queue must not make a dropped update look like a duplicate
+// on the next tray message.
+static TRAY_RETRY: AtomicBool = AtomicBool::new(false);
 
 pub fn tray_debug_counts() -> (u32, usize) {
     let n = map().lock().map(|g| g.len()).unwrap_or(0);
@@ -222,11 +225,10 @@ pub(super) fn rasterize_icon<const SZ:i32>(icon:HICON) -> Option<(u32, u32, Vec<
         if ok {
             std::ptr::copy_nonoverlapping(bits as *const u8, buf.as_mut_ptr(), buf.len());
             // Detect legacy GDI icons where DrawIconEx writes RGB but leaves alpha=0 everywhere.
-            let any_alpha = buf.chunks_exact(4).any(|px| px[3] != 0);
+            let any_alpha = buf.as_chunks::<4>().0.iter().any(|px| px[3] != 0);
             if !any_alpha {
                 // Recover exact mask alpha by drawing the same HICON onto a white background.
-                let mut white = vec![0xFFu8; (SZ * SZ * 4) as usize];
-                std::ptr::copy_nonoverlapping(white.as_ptr(), bits as *mut u8, white.len());
+                std::ptr::write_bytes(bits as *mut u8, 0xFF, buf.len());
                 if DrawIconEx(
                     hdc,
                     0,
@@ -240,8 +242,8 @@ pub(super) fn rasterize_icon<const SZ:i32>(icon:HICON) -> Option<(u32, u32, Vec<
                 )
                 .is_ok()
                 {
-                    std::ptr::copy_nonoverlapping(bits as *const u8, white.as_mut_ptr(), white.len());
-                    for (b_px, w_px) in buf.chunks_exact_mut(4).zip(white.chunks_exact(4)) {
+                    let white = std::slice::from_raw_parts(bits as *const u8, buf.len());
+                    for (b_px, w_px) in buf.as_chunks_mut::<4>().0.iter_mut().zip(white.as_chunks::<4>().0) {
                         // On black bg: C*a; on white bg: C*a + 255*(1-a) => a = 255 - (W - B)
                         let ab = 255i32 - (w_px[0] as i32 - b_px[0] as i32);
                         let ag = 255i32 - (w_px[1] as i32 - b_px[1] as i32);
@@ -252,7 +254,7 @@ pub(super) fn rasterize_icon<const SZ:i32>(icon:HICON) -> Option<(u32, u32, Vec<
                 }
             } else {
                 // Premultiply straight alpha for Direct2D B8G8R8A8_UNORM premultiplied surfaces
-                for px in buf.chunks_exact_mut(4) {
+                for px in buf.as_chunks_mut::<4>().0 {
                     let a = px[3] as u32;
                     if a < 255 {
                         px[0] = ((px[0] as u32 * a + 127) / 255) as u8;
@@ -294,19 +296,16 @@ fn duplicate_pixels_keep_the_shared_snapshot() {
 }
 
 fn publish_snapshot(changed: bool) {
-    // A full event queue must not make a dropped update look like a duplicate
-    // on the next tray message. Accessed under the tray map lock.
-    static RETRY: AtomicBool = AtomicBool::new(false);
     if let (Ok(mut g), Some(tx)) = (map().lock(), TRAY_SENDER.get()) {
         // Prune dead HWNDs (e.g. crashed apps or old explorer.exe instances)
         let previous_len = g.len();
         g.retain(|&(h, _), _| unsafe { IsWindow(Some(HWND(h as *mut _))) }.as_bool());
-        if !changed && g.len() == previous_len && !RETRY.load(Ordering::Relaxed) {
+        if !changed && g.len() == previous_len && !TRAY_RETRY.load(Ordering::Relaxed) {
             return;
         }
         let mut list: Vec<TrayIconInfo> = g.values().filter(|i| !i.hidden && i.icon_bgra.is_some()).cloned().collect();
         list.sort_by_cached_key(|icon| (icon.tooltip.to_lowercase(), icon.uid));
-        RETRY.store(!tx.try_send(ShellEvent::TrayUpdated(list)), Ordering::Relaxed);
+        TRAY_RETRY.store(!tx.try_send(ShellEvent::TrayUpdated(list)), Ordering::Relaxed);
     }
 }
 
@@ -395,15 +394,18 @@ unsafe extern "system" fn tray_wnd_proc(
                 if let Ok(mut g) = map().lock() {
                     match hdr.dwMessage {
                         NIM_ADD | NIM_MODIFY => {
-                            let entry = g.entry(key).or_insert_with(|| TrayIconInfo {
-                                hwnd: nid.hWnd as usize,
-                                uid: nid.uID,
-                                pid,
-                                callback_msg: 0,
-                                version: 0,
-                                tooltip: String::new(),
-                                hidden: false,
-                                icon_bgra: None,
+                            let entry = g.entry(key).or_insert_with(|| {
+                                changed = true;
+                                TrayIconInfo {
+                                    hwnd: nid.hWnd as usize,
+                                    uid: nid.uID,
+                                    pid,
+                                    callback_msg: 0,
+                                    version: 0,
+                                    tooltip: String::new(),
+                                    hidden: false,
+                                    icon_bgra: None,
+                                }
                             });
                             if entry.pid == 0 && pid != 0 {
                                 entry.pid = pid;
@@ -413,10 +415,11 @@ unsafe extern "system" fn tray_wnd_proc(
                                 changed |= entry.callback_msg != nid.uCallbackMessage;
                                 entry.callback_msg = nid.uCallbackMessage;
                             }
-                            if (nid.uFlags & NIF_ICON) != 0 && nid.hIcon != 0 {
-                                if let Some(bmp) = rasterize_tray_icon(nid.hIcon) {
-                                    changed |= update_icon_pixels(entry, bmp);
-                                }
+                            if (nid.uFlags & NIF_ICON) != 0
+                                && nid.hIcon != 0
+                                && let Some(bmp) = rasterize_tray_icon(nid.hIcon)
+                            {
+                                changed |= update_icon_pixels(entry, bmp);
                             }
                             if (nid.uFlags & NIF_TIP) != 0 {
                                 let end = nid.szTip.iter().position(|&c| c == 0).unwrap_or(nid.szTip.len());
@@ -442,7 +445,10 @@ unsafe extern "system" fn tray_wnd_proc(
                         _ => {}
                     }
                 }
-                if changed || matches!(hdr.dwMessage, NIM_ADD | NIM_MODIFY) {
+                if changed
+                    || matches!(hdr.dwMessage, NIM_ADD | NIM_MODIFY)
+                    || TRAY_RETRY.load(Ordering::Relaxed)
+                {
                     publish_snapshot(changed);
                 }
             }
@@ -743,37 +749,27 @@ pub fn dispatch_tray_click(icon: &TrayIconInfo, screen_pt: POINT, right_click: b
         }
 
         const NIN_SELECT: u32 = WM_USER; // 0x0400
-        if icon.version >= 4 {
-            let xy = ((screen_pt.x as u32 & 0xFFFF) | (((screen_pt.y as u32) & 0xFFFF) << 16)) as usize;
-            if right_click {
-                let lp_down = ((WM_RBUTTONDOWN & 0xFFFF) | ((icon.uid & 0xFFFF) << 16)) as isize;
-                let lp_up = ((WM_RBUTTONUP & 0xFFFF) | ((icon.uid & 0xFFFF) << 16)) as isize;
-                let lp_ctx = ((WM_CONTEXTMENU & 0xFFFF) | ((icon.uid & 0xFFFF) << 16)) as isize;
-                let _ = PostMessageW(Some(target), icon.callback_msg, WPARAM(xy), LPARAM(lp_down));
-                let _ = PostMessageW(Some(target), icon.callback_msg, WPARAM(xy), LPARAM(lp_up));
-                let _ = PostMessageW(Some(target), icon.callback_msg, WPARAM(xy), LPARAM(lp_ctx));
-            } else if double_click {
-                let lp_dbl = ((WM_LBUTTONDBLCLK & 0xFFFF) | ((icon.uid & 0xFFFF) << 16)) as isize;
-                let lp_up = ((WM_LBUTTONUP & 0xFFFF) | ((icon.uid & 0xFFFF) << 16)) as isize;
-                let _ = PostMessageW(Some(target), icon.callback_msg, WPARAM(xy), LPARAM(lp_dbl));
-                let _ = PostMessageW(Some(target), icon.callback_msg, WPARAM(xy), LPARAM(lp_up));
+        let msgs: &[u32] = if right_click {
+            if icon.version >= 4 {
+                &[WM_RBUTTONDOWN, WM_RBUTTONUP, WM_CONTEXTMENU]
             } else {
-                let lp_down = ((WM_LBUTTONDOWN & 0xFFFF) | ((icon.uid & 0xFFFF) << 16)) as isize;
-                let lp_up = ((WM_LBUTTONUP & 0xFFFF) | ((icon.uid & 0xFFFF) << 16)) as isize;
-                let lp_sel = ((NIN_SELECT & 0xFFFF) | ((icon.uid & 0xFFFF) << 16)) as isize;
-                let _ = PostMessageW(Some(target), icon.callback_msg, WPARAM(xy), LPARAM(lp_down));
-                let _ = PostMessageW(Some(target), icon.callback_msg, WPARAM(xy), LPARAM(lp_up));
-                let _ = PostMessageW(Some(target), icon.callback_msg, WPARAM(xy), LPARAM(lp_sel));
+                &[WM_RBUTTONDOWN, WM_RBUTTONUP]
             }
-        } else if right_click {
-            let _ = PostMessageW(Some(target), icon.callback_msg, WPARAM(icon.uid as usize), LPARAM(WM_RBUTTONDOWN as isize));
-            let _ = PostMessageW(Some(target), icon.callback_msg, WPARAM(icon.uid as usize), LPARAM(WM_RBUTTONUP as isize));
         } else if double_click {
-            let _ = PostMessageW(Some(target), icon.callback_msg, WPARAM(icon.uid as usize), LPARAM(WM_LBUTTONDBLCLK as isize));
-            let _ = PostMessageW(Some(target), icon.callback_msg, WPARAM(icon.uid as usize), LPARAM(WM_LBUTTONUP as isize));
+            &[WM_LBUTTONDBLCLK, WM_LBUTTONUP]
+        } else if icon.version >= 4 {
+            &[WM_LBUTTONDOWN, WM_LBUTTONUP, NIN_SELECT]
         } else {
-            let _ = PostMessageW(Some(target), icon.callback_msg, WPARAM(icon.uid as usize), LPARAM(WM_LBUTTONDOWN as isize));
-            let _ = PostMessageW(Some(target), icon.callback_msg, WPARAM(icon.uid as usize), LPARAM(WM_LBUTTONUP as isize));
+            &[WM_LBUTTONDOWN, WM_LBUTTONUP]
+        };
+        let xy = ((screen_pt.x as u32 & 0xFFFF) | (((screen_pt.y as u32) & 0xFFFF) << 16)) as usize;
+        for &m in msgs {
+            let (wp, lp) = if icon.version >= 4 {
+                (WPARAM(xy), LPARAM(((m & 0xFFFF) | ((icon.uid & 0xFFFF) << 16)) as isize))
+            } else {
+                (WPARAM(icon.uid as usize), LPARAM(m as isize))
+            };
+            let _ = PostMessageW(Some(target), icon.callback_msg, wp, lp);
         }
     }
 }

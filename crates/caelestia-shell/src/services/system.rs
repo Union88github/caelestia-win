@@ -51,8 +51,7 @@ use windows::Win32::System::Power::{
     ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED, EXECUTION_STATE,
 };
 use windows::Win32::System::Shutdown::{
-    ExitWindowsEx, LockWorkStation, EWX_FORCEIFHUNG, EWX_LOGOFF, EWX_POWEROFF, EWX_REBOOT,
-    SHTDN_REASON_MAJOR_OTHER,
+    ExitWindowsEx, LockWorkStation, EWX_FORCEIFHUNG, EWX_LOGOFF, SHTDN_REASON_MAJOR_OTHER,
 };
 use windows::Win32::System::SystemInformation::{
     GetTickCount64, GlobalMemoryStatusEx, MEMORYSTATUSEX,
@@ -105,6 +104,7 @@ pub fn read_lock_keys() -> LockKeysState {
 // ============================================================================
 
 static WLAN_SENDER: OnceLock<EventSender> = OnceLock::new();
+static WLAN_HANDLE: OnceLock<isize> = OnceLock::new();
 
 unsafe extern "system" fn wlan_callback(data: *mut L2_NOTIFICATION_DATA, ctx: *mut c_void) {
     if data.is_null() {
@@ -120,59 +120,39 @@ unsafe extern "system" fn wlan_callback(data: *mut L2_NOTIFICATION_DATA, ctx: *m
     }
 }
 
+fn ethernet_state() -> NetworkState {
+    NetworkState { connected: true, is_ethernet: true, ssid: "Ethernet".into(), signal_pct: 100 }
+}
+
 fn query_network_state_with_handle(h_client: HANDLE) -> NetworkState {
     unsafe {
         let mut list_ptr: *mut WLAN_INTERFACE_INFO_LIST = std::ptr::null_mut();
-        let mut result = NetworkState { connected: false, is_ethernet: false, ssid: String::new(), signal_pct: 0 };
-        if WlanEnumInterfaces(h_client, None, &mut list_ptr) == 0 && !list_ptr.is_null() {
-            let count = (*list_ptr).dwNumberOfItems as usize;
-            let items = std::slice::from_raw_parts((*list_ptr).InterfaceInfo.as_ptr(), count);
-            for iface in items {
-                let mut data_size = 0u32;
-                let mut data_ptr: *mut c_void = std::ptr::null_mut();
-                if WlanQueryInterface(
-                    h_client,
-                    &iface.InterfaceGuid,
-                    wlan_intf_opcode_current_connection,
-                    None,
-                    &mut data_size,
-                    &mut data_ptr,
-                    None,
-                ) == 0
-                    && !data_ptr.is_null()
-                {
-                    let attrs = &*(data_ptr as *const WLAN_CONNECTION_ATTRIBUTES);
-                    let ssid_len = (attrs.wlanAssociationAttributes.dot11Ssid.uSSIDLength as usize).min(32);
-                    let ssid = String::from_utf8_lossy(
-                        &attrs.wlanAssociationAttributes.dot11Ssid.ucSSID[..ssid_len],
-                    )
-                    .to_string();
-                    let sig = attrs.wlanAssociationAttributes.wlanSignalQuality.min(100) as u8;
-                    WlanFreeMemory(data_ptr);
-                    result = NetworkState {
-                        connected: true,
-                        is_ethernet: false,
-                        ssid,
-                        signal_pct: sig,
-                    };
-                    break;
-                }
-            }
-            WlanFreeMemory(list_ptr as *const c_void);
-        } else {
-            // No WLAN interfaces -> assume wired Ethernet on desktop
-            result = NetworkState { connected: true, is_ethernet: true, ssid: "Ethernet".into(), signal_pct: 100 };
+        if WlanEnumInterfaces(h_client, None, &mut list_ptr) != 0 || list_ptr.is_null() {
+            return ethernet_state();
         }
+        let mut result = NetworkState { connected: false, is_ethernet: false, ssid: String::new(), signal_pct: 0 };
+        let items = std::slice::from_raw_parts((*list_ptr).InterfaceInfo.as_ptr(), (*list_ptr).dwNumberOfItems as usize);
+        for iface in items {
+            let (mut data_size, mut data_ptr) = (0u32, std::ptr::null_mut());
+            if WlanQueryInterface(h_client, &iface.InterfaceGuid, wlan_intf_opcode_current_connection, None, &mut data_size, &mut data_ptr, None) == 0 && !data_ptr.is_null() {
+                let assoc = &(*(data_ptr as *const WLAN_CONNECTION_ATTRIBUTES)).wlanAssociationAttributes;
+                let ssid = String::from_utf8_lossy(&assoc.dot11Ssid.ucSSID[..(assoc.dot11Ssid.uSSIDLength as usize).min(32)]).into_owned();
+                let signal_pct = assoc.wlanSignalQuality.min(100) as u8;
+                WlanFreeMemory(data_ptr);
+                result = NetworkState { connected: true, is_ethernet: false, ssid, signal_pct };
+                break;
+            }
+        }
+        WlanFreeMemory(list_ptr.cast());
         result
     }
 }
 
 pub fn query_network_state() -> NetworkState {
     unsafe {
-        let mut neg_ver = 0u32;
-        let mut h_client = HANDLE::default();
+        let (mut neg_ver, mut h_client) = (0u32, HANDLE::default());
         if WlanOpenHandle(2, None, &mut neg_ver, &mut h_client) != 0 {
-            return NetworkState { connected: true, is_ethernet: true, ssid: "Ethernet".into(), signal_pct: 100 };
+            return ethernet_state();
         }
         let result = query_network_state_with_handle(h_client);
         let _ = windows::Win32::NetworkManagement::WiFi::WlanCloseHandle(h_client, None);
@@ -182,47 +162,41 @@ pub fn query_network_state() -> NetworkState {
 
 pub fn spawn_network_and_bluetooth_services(sender: EventSender) -> RadioController {
     let _ = WLAN_SENDER.set(sender.clone());
-    // Wi-Fi notification listener (stays alive with handle open; zero polling!)
-    let tx_wifi = sender.clone();
-    thread::Builder::new()
-        .name("wlan-events".into())
-        .spawn(move || {
-            unsafe {
-                let mut neg = 0u32;
-                let mut h = HANDLE::default();
-                if WlanOpenHandle(2, None, &mut neg, &mut h) == 0 {
-                    tx_wifi.send(ShellEvent::NetworkUpdated(query_network_state_with_handle(h)));
-                    let _ = WlanRegisterNotification(
-                        h,
-                        WLAN_NOTIFICATION_SOURCE_ACM,
-                        true,
-                        Some(wlan_callback),
-                        Some(h.0),
-                        None,
-                        None,
-                    );
-                    // Park thread indefinitely so the Wlan notification handle stays registered at 0% CPU
-                    loop {
-                        thread::park();
-                    }
-                } else {
-                    tx_wifi.send(ShellEvent::NetworkUpdated(NetworkState {
-                        connected: true,
-                        is_ethernet: true,
-                        ssid: "Ethernet".into(),
-                        signal_pct: 100,
-                    }));
-                }
-            }
-        })
-        .ok();
-
     let (tx, rx) = std::sync::mpsc::channel();
     thread::Builder::new()
         .name("winrt-radios".into())
-        .spawn(move || radio_thread(sender, rx))
+        .spawn(move || {
+            init_wlan_notifications(&sender);
+            radio_thread(sender, rx);
+        })
         .ok();
     RadioController { tx }
+}
+
+fn init_wlan_notifications(sender: &EventSender) {
+    if WLAN_HANDLE.get().is_some() {
+        return;
+    }
+    unsafe {
+        let mut neg = 0u32;
+        let mut h = HANDLE::default();
+        if WlanOpenHandle(2, None, &mut neg, &mut h) == 0 {
+            sender.send(ShellEvent::NetworkUpdated(query_network_state_with_handle(h)));
+            let _ = WlanRegisterNotification(
+                h,
+                WLAN_NOTIFICATION_SOURCE_ACM,
+                true,
+                Some(wlan_callback),
+                Some(h.0),
+                None,
+                None,
+            );
+            // Keep the handle open for the process lifetime without dedicating a parked thread.
+            let _ = WLAN_HANDLE.set(h.0 as isize);
+        } else {
+            sender.send(ShellEvent::NetworkUpdated(ethernet_state()));
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -382,10 +356,7 @@ mod brightness_tests {
 
     #[test]
     fn brightness_only_pops_up_for_changes() {
-        let mut listener = BrightnessNotifications {
-            _registration: Owned::default(),
-            previous: None,
-        };
+        let mut listener = BrightnessNotifications { _registration: Owned::default(), previous: None };
         let mut update = |level| match listener.update(level) {
             Some(ShellEvent::BrightnessUpdated { percent, show_osd }) => Some((percent, show_osd)),
             None => None,
@@ -400,32 +371,21 @@ mod brightness_tests {
 
     #[test]
     fn brightness_requires_a_valid_windows_percentage() {
-        // POWERBROADCAST_SETTING with its trailing Data array sized for a DWORD.
         #[repr(C)]
-        struct Message {
-            guid: GUID,
-            length: u32,
-            value: u32,
-        }
+        struct Message { guid: GUID, length: u32, value: u32 }
         let read = |guid, length, value| {
             let msg = Message { guid, length, value };
             unsafe { brightness_level((&raw const msg).cast()) }
         };
         let guid = GUID_VIDEO_CURRENT_MONITOR_BRIGHTNESS;
-        assert_eq!(read(guid, 4, 75), Some(75));
-        assert_eq!(read(guid, 4, 256), None);
-        assert_eq!(read(guid, 1, 75), None);
-        assert_eq!(read(GUID::default(), 4, 75), None);
+        assert_eq!((read(guid, 4, 75), read(guid, 4, 256), read(guid, 1, 75), read(GUID::default(), 4, 75)), (Some(75), None, None, None));
         assert_eq!(unsafe { brightness_level(std::ptr::null()) }, None);
     }
 
     #[test]
     fn brightness_steps_preserve_clamping_and_rounding_in_order() {
-        // At ceiling 100, +5 clamps to 100, then -5 reaches 95 (must not cancel to 100).
         assert_eq!(apply_brightness_steps(0, 100, 100, &[5, -5]), Some(95));
-        // At floor 0, -5 clamps to 0, then +5 reaches 5.
         assert_eq!(apply_brightness_steps(0, 0, 100, &[-5, 5]), Some(5));
-        // Non-100 span preserves per-step integer truncation.
         assert_eq!(apply_brightness_steps(0, 10, 50, &[5, 5]), Some(14));
         assert_eq!(apply_brightness_steps(10, 10, 10, &[5]), None);
         assert_eq!(apply_brightness_steps(0, 50, 100, &[]), None);
@@ -440,15 +400,9 @@ mod brightness_tests {
             enqueue_brightness_step(&mut queue, 1, 5);
         }
         enqueue_brightness_step(&mut queue, 2, -5);
-
         let (hmon1, deltas1) = queue.pop_front().unwrap();
-        assert_eq!(hmon1, 1);
-        assert_eq!(deltas1.len(), 65);
-        assert_eq!(apply_brightness_steps(0, 50, 100, &deltas1), Some(55));
-
-        let (hmon2, deltas2) = queue.pop_front().unwrap();
-        assert_eq!(hmon2, 2);
-        assert_eq!(deltas2, vec![-5]);
+        assert_eq!((hmon1, deltas1.len(), apply_brightness_steps(0, 50, 100, &deltas1)), (1, 65, Some(55)));
+        assert_eq!(queue.pop_front().unwrap(), (2, vec![-5]));
     }
 }
 
@@ -502,9 +456,11 @@ fn enqueue_brightness_step(pending: &mut VecDeque<(isize, Vec<i32>)>, hmon: isiz
     }
 }
 
+type BrightnessQueue = Arc<(Mutex<VecDeque<(isize, Vec<i32>)>>, Condvar)>;
+
 #[derive(Clone)]
 pub struct BrightnessController {
-    pending: Arc<(Mutex<VecDeque<(isize, Vec<i32>)>>, Condvar)>,
+    pending: BrightnessQueue,
 }
 
 impl BrightnessController {
@@ -599,9 +555,11 @@ struct NetSampleState {
     needs_baseline: bool,
     down_bps: f32,
     up_bps: f32,
-    down_hist: Vec<f32>,
-    up_hist: Vec<f32>,
+    down_hist: VecDeque<f32>,
+    up_hist: VecDeque<f32>,
 }
+
+const NET_HIST_LEN: usize = 24;
 
 impl NetSampleState {
     fn new(cur_in: u64, cur_out: u64, now: Instant) -> Self {
@@ -612,37 +570,34 @@ impl NetSampleState {
             needs_baseline: false,
             down_bps: 0.0,
             up_bps: 0.0,
-            down_hist: Vec::with_capacity(28),
-            up_hist: Vec::with_capacity(28),
+            down_hist: VecDeque::with_capacity(NET_HIST_LEN),
+            up_hist: VecDeque::with_capacity(NET_HIST_LEN),
         }
     }
 
     fn update(&mut self, cur_in: u64, cur_out: u64, now: Instant, record_point: bool) {
         if !record_point || self.needs_baseline {
-            self.prev_in = cur_in;
-            self.prev_out = cur_out;
-            self.prev_at = now;
-            self.needs_baseline = false;
+            (self.prev_in, self.prev_out, self.prev_at, self.needs_baseline) = (cur_in, cur_out, now, false);
             return;
         }
         let dt = now.duration_since(self.prev_at).as_secs_f32();
         if dt >= 0.2 {
-            let din = cur_in.saturating_sub(self.prev_in) as f32 / dt;
-            let dout = cur_out.saturating_sub(self.prev_out) as f32 / dt;
-            self.prev_in = cur_in;
-            self.prev_out = cur_out;
-            self.prev_at = now;
-            self.down_bps = din;
-            self.up_bps = dout;
-            self.down_hist.push(din);
-            self.up_hist.push(dout);
-            if self.down_hist.len() > 24 {
-                self.down_hist.remove(0);
-            }
-            if self.up_hist.len() > 24 {
-                self.up_hist.remove(0);
+            let (din, dout) = (cur_in.saturating_sub(self.prev_in) as f32 / dt, cur_out.saturating_sub(self.prev_out) as f32 / dt);
+            (self.prev_in, self.prev_out, self.prev_at, self.down_bps, self.up_bps) = (cur_in, cur_out, now, din, dout);
+            for (hist, v) in [(&mut self.down_hist, din), (&mut self.up_hist, dout)] {
+                if hist.len() >= NET_HIST_LEN { hist.pop_front(); }
+                hist.push_back(v);
             }
         }
+    }
+
+    fn snapshot(&self) -> (f32, f32, Vec<f32>, Vec<f32>) {
+        (
+            self.down_bps,
+            self.up_bps,
+            self.down_hist.iter().copied().collect(),
+            self.up_hist.iter().copied().collect(),
+        )
     }
 }
 
@@ -676,7 +631,7 @@ fn nt_query_system_information_ex() -> Option<NtQuerySystemInformationExFn> {
             .or_else(|_| LoadLibraryW(w!("ntdll.dll")))
             .ok()?;
         let proc = GetProcAddress(dll, s!("NtQuerySystemInformationEx"))?;
-        Some(std::mem::transmute::<_, NtQuerySystemInformationExFn>(proc))
+        Some(std::mem::transmute::<unsafe extern "system" fn() -> isize, NtQuerySystemInformationExFn>(proc))
     })
 }
 
@@ -781,7 +736,7 @@ fn sample_network_throughput(record_point: bool) -> (f32, f32, Vec<f32>, Vec<f32
     let lock = NET_THROUGHPUT.get_or_init(|| Mutex::new(NetSampleState::new(cur_in, cur_out, now)));
     if let Ok(mut st) = lock.lock() {
         st.update(cur_in, cur_out, now, record_point);
-        (st.down_bps, st.up_bps, st.down_hist.clone(), st.up_hist.clone())
+        st.snapshot()
     } else {
         (0.0, 0.0, Vec::new(), Vec::new())
     }
@@ -807,7 +762,7 @@ fn cached_network_throughput() -> (f32, f32, Vec<f32>, Vec<f32>) {
     };
     if let Ok(mut st) = lock.lock() {
         st.needs_baseline = true;
-        (st.down_bps, st.up_bps, st.down_hist.clone(), st.up_hist.clone())
+        st.snapshot()
     } else {
         (0.0, 0.0, Vec::new(), Vec::new())
     }
@@ -839,33 +794,20 @@ pub fn sample_sys_gauges_with_network(include_network: bool) -> SysGaugesState {
 
     let mut ms: MEMORYSTATUSEX = unsafe { zeroed() };
     ms.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
+    const GIB: f32 = 1024.0 * 1024.0 * 1024.0;
     let (ram_used_gb, ram_total_gb) = if unsafe { GlobalMemoryStatusEx(&mut ms) }.is_ok() {
-        let total = ms.ullTotalPhys as f32 / (1024.0 * 1024.0 * 1024.0);
-        let used = (ms.ullTotalPhys - ms.ullAvailPhys) as f32 / (1024.0 * 1024.0 * 1024.0);
-        (used, total)
+        ((ms.ullTotalPhys - ms.ullAvailPhys) as f32 / GIB, ms.ullTotalPhys as f32 / GIB)
     } else {
         (0.0, 0.0)
     };
 
-    let mut free_avail = 0u64;
-    let mut total_bytes = 0u64;
-    let mut total_free = 0u64;
+    let (mut free_avail, mut total_bytes, mut total_free) = (0u64, 0u64, 0u64);
     let (disk_used_pct, disk_used_gb, disk_total_gb) = if unsafe {
-        GetDiskFreeSpaceExW(
-            windows::core::w!("C:\\"),
-            Some(&mut free_avail),
-            Some(&mut total_bytes),
-            Some(&mut total_free),
-        )
-    }
-    .is_ok()
-        && total_bytes > 0
-    {
+        GetDiskFreeSpaceExW(w!("C:\\"), Some(&mut free_avail), Some(&mut total_bytes), Some(&mut total_free))
+    }.is_ok() && total_bytes > 0 {
         let used = total_bytes.saturating_sub(total_free);
-        let pct = ((used as f64 / total_bytes as f64) * 100.0) as f32;
-        let used_gb = used as f32 / (1024.0 * 1024.0 * 1024.0);
-        let total_gb = total_bytes as f32 / (1024.0 * 1024.0 * 1024.0);
-        (pct, used_gb, total_gb)
+        const GIB: f32 = 1024.0 * 1024.0 * 1024.0;
+        (((used as f64 / total_bytes as f64) * 100.0) as f32, used as f32 / GIB, total_bytes as f32 / GIB)
     } else {
         (0.0, 0.0, 0.0)
     };
@@ -952,7 +894,28 @@ pub(crate) fn executable_icon(path: &[u16; 260]) -> Option<(u32, u32, Vec<u8>)> 
 
 /// Capture the scaled window off-thread only when the popout opens.
 pub fn capture_window_preview(hwnd_raw: u64, max_w: u32, max_h: u32) -> Option<WindowPreview> {
+    use windows::Win32::Graphics::Gdi::{HBITMAP, HDC, HGDIOBJ};
     use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsIconic, IsWindow};
+
+    enum GdiGuard {
+        ScreenDc(HDC),
+        MemDc(HDC),
+        Bmp(HBITMAP),
+        Sel(HDC, HGDIOBJ),
+    }
+    impl Drop for GdiGuard {
+        fn drop(&mut self) {
+            unsafe {
+                match *self {
+                    Self::ScreenDc(dc) => { let _ = ReleaseDC(None, dc); }
+                    Self::MemDc(dc) => { let _ = DeleteDC(dc); }
+                    Self::Bmp(bm) => { let _ = DeleteObject(bm.into()); }
+                    Self::Sel(dc, old) => { let _ = SelectObject(dc, old); }
+                }
+            }
+        }
+    }
+
     if hwnd_raw == 0 {
         return None;
     }
@@ -962,105 +925,67 @@ pub fn capture_window_preview(hwnd_raw: u64, max_w: u32, max_h: u32) -> Option<W
             return None;
         }
         let mut wr = RECT::default();
-        if GetWindowRect(hwnd, &mut wr).is_err() {
-            return None;
-        }
-        let sw = (wr.right - wr.left).max(0) as u32;
-        let sh = (wr.bottom - wr.top).max(0) as u32;
+        GetWindowRect(hwnd, &mut wr).ok()?;
+        let (sw, sh) = ((wr.right - wr.left).max(0) as u32, (wr.bottom - wr.top).max(0) as u32);
         if sw < 32 || sh < 32 {
             return None;
         }
         let scale = (max_w as f32 / sw as f32).min(max_h as f32 / sh as f32).min(1.0);
-        let dw = ((sw as f32 * scale).round() as u32).max(16);
-        let dh = ((sh as f32 * scale).round() as u32).max(16);
+        let (dw, dh) = (((sw as f32 * scale).round() as u32).max(16), ((sh as f32 * scale).round() as u32).max(16));
 
         let screen_dc = GetDC(None);
-        if screen_dc.is_invalid() {
-            return None;
-        }
-        let src_dc = CreateCompatibleDC(Some(screen_dc));
-        if src_dc.is_invalid() {
-            let _ = ReleaseDC(None, screen_dc);
-            return None;
-        }
-        let src_bmp = CreateCompatibleBitmap(screen_dc, sw as i32, sh as i32);
-        if src_bmp.is_invalid() {
-            let _ = DeleteDC(src_dc);
-            let _ = ReleaseDC(None, screen_dc);
-            return None;
-        }
-        let old_src = SelectObject(src_dc, src_bmp.into());
+        if screen_dc.is_invalid() { return None; }
+        let _screen_dc = GdiGuard::ScreenDc(screen_dc);
 
-        // PW_RENDERFULLCONTENT (2) captures DirectComposition/Electron/Chromium GPU windows on Win11!
-        let printed = windows::Win32::Storage::Xps::PrintWindow(hwnd, src_dc, PRINT_WINDOW_FLAGS(2)).as_bool();
-        if !printed {
-            let _ = SelectObject(src_dc, old_src);
-            let _ = DeleteObject(src_bmp.into());
-            let _ = DeleteDC(src_dc);
-            let _ = ReleaseDC(None, screen_dc);
+        let src_dc = CreateCompatibleDC(Some(screen_dc));
+        if src_dc.is_invalid() { return None; }
+        let _src_dc = GdiGuard::MemDc(src_dc);
+        let src_bmp = CreateCompatibleBitmap(screen_dc, sw as i32, sh as i32);
+        if src_bmp.is_invalid() { return None; }
+        let _src_bmp = GdiGuard::Bmp(src_bmp);
+        let _src_sel = GdiGuard::Sel(src_dc, SelectObject(src_dc, src_bmp.into()));
+
+        // PW_RENDERFULLCONTENT (2) captures DirectComposition/Electron/Chromium GPU windows on Win11.
+        if !windows::Win32::Storage::Xps::PrintWindow(hwnd, src_dc, PRINT_WINDOW_FLAGS(2)).as_bool() {
             return None;
         }
 
         let dst_dc = CreateCompatibleDC(Some(screen_dc));
-        if dst_dc.is_invalid() {
-            let _ = SelectObject(src_dc, old_src);
-            let _ = DeleteObject(src_bmp.into());
-            let _ = DeleteDC(src_dc);
-            let _ = ReleaseDC(None, screen_dc);
-            return None;
-        }
+        if dst_dc.is_invalid() { return None; }
+        let _dst_dc = GdiGuard::MemDc(dst_dc);
         let dst_bmp = CreateCompatibleBitmap(screen_dc, dw as i32, dh as i32);
-        if dst_bmp.is_invalid() {
-            let _ = DeleteDC(dst_dc);
-            let _ = SelectObject(src_dc, old_src);
-            let _ = DeleteObject(src_bmp.into());
-            let _ = DeleteDC(src_dc);
-            let _ = ReleaseDC(None, screen_dc);
-            return None;
-        }
-        let old_dst = SelectObject(dst_dc, dst_bmp.into());
+        if dst_bmp.is_invalid() { return None; }
+        let _dst_bmp = GdiGuard::Bmp(dst_bmp);
+
+        let _dst_sel = GdiGuard::Sel(dst_dc, SelectObject(dst_dc, dst_bmp.into()));
         let _ = SetStretchBltMode(dst_dc, HALFTONE);
         let _ = SetBrushOrgEx(dst_dc, 0, 0, None);
-        let _ = StretchBlt(
-            dst_dc, 0, 0, dw as i32, dh as i32,
-            Some(src_dc), 0, 0, sw as i32, sh as i32,
-            SRCCOPY,
-        );
+        let _ = StretchBlt(dst_dc, 0, 0, dw as i32, dh as i32, Some(src_dc), 0, 0, sw as i32, sh as i32, SRCCOPY);
+        drop(_dst_sel);
 
         let mut bi: BITMAPINFO = zeroed();
-        bi.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
-        bi.bmiHeader.biWidth = dw as i32;
-        bi.bmiHeader.biHeight = -(dh as i32); // top-down BGRA
-        bi.bmiHeader.biPlanes = 1;
-        bi.bmiHeader.biBitCount = 32;
-        bi.bmiHeader.biCompression = BI_RGB.0;
-
+        bi.bmiHeader = BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: dw as i32,
+            biHeight: -(dh as i32), // top-down BGRA
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        };
         let mut bgra = vec![0u8; (dw * dh * 4) as usize];
-        let _ = SelectObject(dst_dc, old_dst);
-        let lines = GetDIBits(dst_dc, dst_bmp, 0, dh, Some(bgra.as_mut_ptr() as *mut c_void), &mut bi, DIB_RGB_COLORS);
-
-        let _ = DeleteObject(dst_bmp.into());
-        let _ = DeleteDC(dst_dc);
-        let _ = SelectObject(src_dc, old_src);
-        let _ = DeleteObject(src_bmp.into());
-        let _ = DeleteDC(src_dc);
-        let _ = ReleaseDC(None, screen_dc);
-
-        if lines == 0 {
+        if GetDIBits(dst_dc, dst_bmp, 0, dh, Some(bgra.as_mut_ptr().cast()), &mut bi, DIB_RGB_COLORS) == 0 {
             return None;
         }
-        // Force opaque alpha = 255 and check it's not an empty all-black frame
+        // Force opaque alpha = 255 and reject empty all-black frames.
         let mut non_zero = 0u32;
-        for px in bgra.chunks_exact_mut(4) {
+        for px in bgra.as_chunks_mut::<4>().0 {
             if px[0] > 4 || px[1] > 4 || px[2] > 4 {
                 non_zero += 1;
             }
             px[3] = 255;
         }
-        if non_zero < 16 {
-            return None;
-        }
-        Some(WindowPreview { hwnd: hwnd_raw, width: dw, height: dh, bgra })
+        (non_zero >= 16).then_some(WindowPreview { hwnd: hwnd_raw, width: dw, height: dh, bgra })
     }
 }
 
@@ -1096,11 +1021,9 @@ pub fn perform_session_action(action: &str) {
             }
             "reboot" => {
                 let _ = std::process::Command::new("shutdown.exe").args(["/r", "/t", "0"]).spawn();
-                let _ = EWX_REBOOT;
             }
             "shutdown" => {
                 let _ = std::process::Command::new("shutdown.exe").args(["/s", "/t", "0"]).spawn();
-                let _ = EWX_POWEROFF;
             }
             _ => {}
         }
@@ -1263,24 +1186,19 @@ fn fetch_open_meteo(cfg: &WeatherConfig) -> Option<WeatherState> {
         daily["temperature_2m_min"].as_array(),
     ) {
         let rains = daily["precipitation_probability_max"].as_array();
-        for i in 0..dates.len().min(5) {
-            let date_s = dates[i].as_str().unwrap_or("");
-            let day_label = if i == 0 {
-                "Today".to_string()
-            } else if i == 1 {
-                "Tomorrow".to_string()
-            } else {
-                weekday_short_from_iso(date_s).to_string()
-            };
+        for (i, date) in dates.iter().take(5).enumerate() {
+            let day_label = match i {
+                0 => "Today",
+                1 => "Tomorrow",
+                _ => weekday_short_from_iso(date.as_str().unwrap_or("")),
+            }
+            .to_string();
             forecast.push(ForecastDay {
                 day_label,
                 wmo_code: codes.get(i).and_then(|x| x.as_u64()).unwrap_or(0) as u16,
                 temp_max_c: maxs.get(i).and_then(|x| x.as_f64()).unwrap_or(temp_c as f64) as f32,
                 temp_min_c: mins.get(i).and_then(|x| x.as_f64()).unwrap_or(temp_c as f64) as f32,
-                rain_prob_pct: rains
-                    .and_then(|r| r.get(i))
-                    .and_then(|x| x.as_u64())
-                    .unwrap_or(0) as u8,
+                rain_prob_pct: rains.and_then(|r| r.get(i)).and_then(|x| x.as_u64()).unwrap_or(0) as u8,
             });
         }
     }
@@ -1341,74 +1259,40 @@ pub fn wmo_icon(code: u16) -> &'static str {
 }
 
 pub(crate) fn winhttp_get(host: &str, path: &str, https: bool) -> Option<String> {
+    struct WinHttpHandle(*mut c_void);
+    impl Drop for WinHttpHandle {
+        fn drop(&mut self) {
+            if !self.0.is_null() { unsafe { let _ = WinHttpCloseHandle(self.0); } }
+        }
+    }
     unsafe {
-        let ua = HSTRING::from("caelestia-win/0.1");
-        let h_sess = WinHttpOpen(
-            &ua,
-            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-            None,
-            None,
-            0,
-        );
-        if h_sess.is_null() {
-            return None;
-        }
+        let h_sess = WinHttpOpen(&HSTRING::from("caelestia-win/0.1"), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, None, None, 0);
+        if h_sess.is_null() { return None; }
+        let _sess = WinHttpHandle(h_sess);
         let _ = WinHttpSetTimeouts(h_sess, 5_000, 5_000, 5_000, 10_000);
-        let host_h = HSTRING::from(host);
-        let port = if https { 443 } else { 80 };
-        let h_conn = WinHttpConnect(h_sess, &host_h, port, 0);
-        if h_conn.is_null() {
-            let _ = WinHttpCloseHandle(h_sess);
-            return None;
-        }
-        let path_h = HSTRING::from(path);
-        let verb = HSTRING::from("GET");
+        let h_conn = WinHttpConnect(h_sess, &HSTRING::from(host), if https { 443 } else { 80 }, 0);
+        if h_conn.is_null() { return None; }
+        let _conn = WinHttpHandle(h_conn);
         let flags = if https { WINHTTP_FLAG_SECURE } else { windows::Win32::Networking::WinHttp::WINHTTP_OPEN_REQUEST_FLAGS(0) };
-        let h_req = WinHttpOpenRequest(
-            h_conn,
-            &verb,
-            &path_h,
-            None,
-            None,
-            std::ptr::null(),
-            flags,
-        );
-        if h_req.is_null() {
-            let _ = WinHttpCloseHandle(h_conn);
-            let _ = WinHttpCloseHandle(h_sess);
+        let h_req = WinHttpOpenRequest(h_conn, &HSTRING::from("GET"), &HSTRING::from(path), None, None, std::ptr::null(), flags);
+        if h_req.is_null() { return None; }
+        let _req = WinHttpHandle(h_req);
+        if WinHttpSendRequest(h_req, None, None, 0, 0, 0).is_err()
+            || WinHttpReceiveResponse(h_req, std::ptr::null_mut()).is_err()
+        {
             return None;
         }
-        let ok = WinHttpSendRequest(h_req, None, None, 0, 0, 0).is_ok()
-            && WinHttpReceiveResponse(h_req, std::ptr::null_mut()).is_ok();
         let mut out = Vec::new();
-        if ok {
-            loop {
-                let mut avail = 0u32;
-                if WinHttpQueryDataAvailable(h_req, &mut avail).is_err() || avail == 0 {
-                    break;
-                }
-                let to_read = avail.min(16384) as usize;
-                let mut chunk = vec![0u8; to_read];
-                let mut read = 0u32;
-                if WinHttpReadData(h_req, chunk.as_mut_ptr() as *mut c_void, to_read as u32, &mut read).is_err()
-                    || read == 0
-                {
-                    break;
-                }
-                out.extend_from_slice(&chunk[..read as usize]);
-                if out.len() > 1024 * 1024 {
-                    break;
-                }
-            }
+        let mut chunk = [0u8; 8192];
+        loop {
+            let (mut avail, mut read) = (0u32, 0u32);
+            if WinHttpQueryDataAvailable(h_req, &mut avail).is_err() || avail == 0 { break; }
+            let to_read = (avail as usize).min(chunk.len()) as u32;
+            if WinHttpReadData(h_req, chunk.as_mut_ptr().cast(), to_read, &mut read).is_err() || read == 0 { break; }
+            out.extend_from_slice(&chunk[..read as usize]);
+            if out.len() > 1024 * 1024 { break; }
         }
-        let _ = WinHttpCloseHandle(h_req);
-        let _ = WinHttpCloseHandle(h_conn);
-        let _ = WinHttpCloseHandle(h_sess);
-        if ok && !out.is_empty() {
-            String::from_utf8(out).ok()
-        } else {
-            None
-        }
+        (!out.is_empty()).then(|| String::from_utf8(out).ok()).flatten()
     }
 }
 
@@ -1437,7 +1321,7 @@ mod gauge_tests {
         st.update(99_003_000, 1_500, t0 + Duration::from_secs(101), true);
         assert_eq!(st.down_hist.len(), 2);
         assert_eq!(st.down_bps, 0.0);
-        assert_eq!(*st.down_hist.last().unwrap(), 0.0);
+        assert_eq!(*st.down_hist.back().unwrap(), 0.0);
     }
 
     #[test]

@@ -18,7 +18,7 @@ use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSessionPlaybackStatus, MediaPropertiesChangedEventArgs,
     PlaybackInfoChangedEventArgs, SessionsChangedEventArgs, TimelinePropertiesChangedEventArgs,
 };
-use windows::Storage::Streams::DataReader;
+use windows::Storage::Streams::{DataReader, IRandomAccessStreamWithContentType};
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory,
     WICBitmapDitherTypeNone, WICBitmapInterpolationModeFant, WICBitmapPaletteTypeCustom,
@@ -83,13 +83,13 @@ enum PlaybackState {
 
 impl PlaybackState {
     fn from_winrt(status: Option<GlobalSystemMediaTransportControlsSessionPlaybackStatus>) -> Self {
+        use GlobalSystemMediaTransportControlsSessionPlaybackStatus as S;
         match status {
-            Some(GlobalSystemMediaTransportControlsSessionPlaybackStatus::Closed) => Self::Closed,
-            Some(GlobalSystemMediaTransportControlsSessionPlaybackStatus::Opened) => Self::Opened,
-            Some(GlobalSystemMediaTransportControlsSessionPlaybackStatus::Changing) => Self::Changing,
-            Some(GlobalSystemMediaTransportControlsSessionPlaybackStatus::Stopped) => Self::Stopped,
-            Some(GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing) => Self::Playing,
-            Some(GlobalSystemMediaTransportControlsSessionPlaybackStatus::Paused) => Self::Paused,
+            Some(S::Closed) => Self::Closed,
+            Some(S::Changing) => Self::Changing,
+            Some(S::Stopped) => Self::Stopped,
+            Some(S::Playing) => Self::Playing,
+            Some(S::Paused) => Self::Paused,
             _ => Self::Opened,
         }
     }
@@ -472,6 +472,101 @@ fn snapshot_candidates(
         .collect()
 }
 
+struct SmtcLoopState {
+    rebind: bool,
+    reevaluate: bool,
+    refresh: bool,
+    timeline: bool,
+    has_enumerated: bool,
+    init_epoch: Option<u64>,
+    tracked: Vec<TrackedSession>,
+    next_occurrence: HashMap<String, usize>,
+    selected_key: Option<SessionKey>,
+    current_sessions: Vec<MediaSessionInfo>,
+    selector: SessionSelector,
+    rate: f64,
+}
+
+impl SmtcLoopState {
+    fn new(preferred_players: Vec<String>) -> Self {
+        Self {
+            rebind: false,
+            reevaluate: false,
+            refresh: false,
+            timeline: false,
+            has_enumerated: false,
+            init_epoch: None,
+            tracked: Vec::new(),
+            next_occurrence: HashMap::new(),
+            selected_key: None,
+            current_sessions: Vec::new(),
+            selector: SessionSelector::new(preferred_players),
+            rate: 0.,
+        }
+    }
+
+    fn apply_selection(&mut self, outcome: SelectionOutcome, tx: &Sender<MediaCommand>) {
+        if self.selected_key != outcome.selected {
+            if let Some(old_key) = self.selected_key.as_ref()
+                && let Some(old) = self.tracked.iter_mut().find(|t| &t.key == old_key)
+            {
+                old.detach_selected();
+            }
+            if let Some(new_key) = outcome.selected.as_ref()
+                && let Some(new_sess) = self.tracked.iter_mut().find(|t| &t.key == new_key)
+            {
+                new_sess.attach_selected(tx);
+            }
+            self.selected_key = outcome.selected;
+            self.rate = 0.;
+        }
+        if self.current_sessions != outcome.sessions {
+            self.current_sessions = outcome.sessions;
+        }
+    }
+
+    fn selected_tracked(&self) -> Option<&TrackedSession> {
+        self.selected_key
+            .as_ref()
+            .and_then(|k| self.tracked.iter().find(|t| &t.key == k))
+    }
+
+    fn flush_pending(
+        &mut self,
+        manager: &GlobalSystemMediaTransportControlsSessionManager,
+        tx: &Sender<MediaCommand>,
+    ) {
+        if self.rebind {
+            reconcile_sessions(manager, &mut self.tracked, &mut self.next_occurrence, tx);
+            if self
+                .selected_key
+                .as_ref()
+                .is_some_and(|k| !self.tracked.iter().any(|t| &t.key == k))
+            {
+                self.selected_key = None;
+            }
+            self.has_enumerated = true;
+            self.rebind = false;
+            self.reevaluate = true;
+        }
+        if self.reevaluate && self.has_enumerated && self.init_epoch.is_some() {
+            let candidates = snapshot_candidates(manager, &self.tracked);
+            let outcome = self.selector.resolve_with_titles(&candidates, |key| {
+                self.tracked
+                    .iter()
+                    .find(|t| &t.key == key)
+                    .and_then(|t| t.session.TryGetMediaPropertiesAsync().ok())
+                    .and_then(|op| op.get().ok())
+                    .and_then(|props| props.Title().ok())
+                    .map(|h| h.to_string())
+            });
+            self.apply_selection(outcome, tx);
+            self.reevaluate = false;
+            self.refresh = true;
+        }
+    }
+}
+
 fn smtc_thread(tx: Sender<MediaCommand>, rx: Receiver<MediaCommand>) {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
@@ -501,48 +596,13 @@ fn smtc_thread(tx: Sender<MediaCommand>, rx: Receiver<MediaCommand>) {
         Ok(())
     }));
 
-    let mut selector = SessionSelector::new(MediaConfig::default().preferred_players);
-    let mut tracked: Vec<TrackedSession> = Vec::new();
-    let mut next_occurrence: HashMap<String, usize> = HashMap::new();
-    let mut has_enumerated = false;
-    let mut init_epoch: Option<u64> = None;
-    let mut selected_key: Option<SessionKey> = None;
-    let mut current_sessions: Vec<MediaSessionInfo> = Vec::new();
+    let mut st = SmtcLoopState::new(MediaConfig::default().preferred_players);
     let mut last_published_pin: Option<(u64, Option<PersistedPin>)> = None;
-    let mut rate = 0.;
     let mut last_art_key = String::new();
     let mut cached_art: Option<SharedBitmap> = None;
     let mut sent_art: Option<SharedBitmap> = None;
-
-    let apply_selection = |outcome: SelectionOutcome,
-                           tracked: &mut [TrackedSession],
-                           selected_key: &mut Option<SessionKey>,
-                           current_sessions: &mut Vec<MediaSessionInfo>,
-                           rate: &mut f64,
-                           tx: &Sender<MediaCommand>|
-     -> bool {
-        let mut changed = false;
-        if *selected_key != outcome.selected {
-            if let Some(old_key) = selected_key.as_ref()
-                && let Some(old) = tracked.iter_mut().find(|t| &t.key == old_key)
-            {
-                old.detach_selected();
-            }
-            if let Some(new_key) = outcome.selected.as_ref()
-                && let Some(new_sess) = tracked.iter_mut().find(|t| &t.key == new_key)
-            {
-                new_sess.attach_selected(tx);
-            }
-            *selected_key = outcome.selected;
-            *rate = 0.;
-            changed = true;
-        }
-        if *current_sessions != outcome.sessions {
-            *current_sessions = outcome.sessions;
-            changed = true;
-        }
-        changed
-    };
+    let mut wic_cache: Option<IWICImagingFactory> = None;
+    let mut write_buf: Vec<u8> = Vec::with_capacity(512);
 
     let _ = tx.send(MediaCommand::RebindSessions);
 
@@ -550,11 +610,11 @@ fn smtc_thread(tx: Sender<MediaCommand>, rx: Receiver<MediaCommand>) {
         let cmd = match rx.recv_timeout(std::time::Duration::from_secs(5)) {
             Ok(cmd) => cmd,
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                worker::publish(Update::Alive, &mut sent_art);
+                worker::publish(Update::Alive, &mut sent_art, &mut write_buf);
                 continue;
             }
             Err(_) => {
-                for t in &mut tracked {
+                for t in &mut st.tracked {
                     t.detach_all();
                 }
                 return;
@@ -562,231 +622,85 @@ fn smtc_thread(tx: Sender<MediaCommand>, rx: Receiver<MediaCommand>) {
         };
         // A track change raises several events at once. Coalesce reads while
         // preserving order for explicit user selection and transport commands.
-        let (mut refresh, mut timeline, mut rebind, mut reevaluate) = (false, false, false, false);
-        let flush_pending = |rebind: &mut bool,
-                             reevaluate: &mut bool,
-                             refresh: &mut bool,
-                             has_enumerated: &mut bool,
-                             init_epoch: Option<u64>,
-                             tracked: &mut Vec<TrackedSession>,
-                             next_occurrence: &mut HashMap<String, usize>,
-                             selected_key: &mut Option<SessionKey>,
-                             current_sessions: &mut Vec<MediaSessionInfo>,
-                             selector: &mut SessionSelector,
-                             rate: &mut f64| {
-            if *rebind {
-                reconcile_sessions(&manager, tracked, next_occurrence, &tx);
-                if selected_key
-                    .as_ref()
-                    .is_some_and(|k| !tracked.iter().any(|t| &t.key == k))
-                {
-                    *selected_key = None;
-                }
-                *has_enumerated = true;
-                *rebind = false;
-                *reevaluate = true;
-            }
-            if *reevaluate && *has_enumerated && init_epoch.is_some() {
-                let candidates = snapshot_candidates(&manager, tracked);
-                let outcome = selector.resolve_with_titles(&candidates, |key| {
-                    tracked
-                        .iter()
-                        .find(|t| &t.key == key)
-                        .and_then(|t| t.session.TryGetMediaPropertiesAsync().ok())
-                        .and_then(|op| op.get().ok())
-                        .and_then(|props| props.Title().ok())
-                        .map(|h| h.to_string())
-                });
-                apply_selection(outcome, tracked, selected_key, current_sessions, rate, &tx);
-                *reevaluate = false;
-                *refresh = true;
-            }
-        };
+        st.refresh = false;
+        st.timeline = false;
+        st.rebind = false;
+        st.reevaluate = false;
 
         for cmd in std::iter::once(cmd).chain(rx.try_iter()) {
             match cmd {
                 MediaCommand::Init { epoch, preferred_players, pin } => {
-                    init_epoch = Some(epoch);
-                    selector.set_preferred_players(preferred_players);
+                    st.init_epoch = Some(epoch);
+                    st.selector.set_preferred_players(preferred_players);
                     if let Some(pin) = pin {
-                        selector.set_pending_restore(pin);
+                        st.selector.set_pending_restore(pin);
                     }
-                    reevaluate = true;
+                    st.reevaluate = true;
                 }
-                MediaCommand::RebindSessions => {
-                    rebind = true;
-                }
-                MediaCommand::ReevaluateSessions => {
-                    reevaluate = true;
-                }
+                MediaCommand::RebindSessions => st.rebind = true,
+                MediaCommand::ReevaluateSessions => st.reevaluate = true,
                 MediaCommand::SetPreferredPlayers(players) => {
-                    selector.set_preferred_players(players);
-                    reevaluate = true;
+                    st.selector.set_preferred_players(players);
+                    st.reevaluate = true;
                 }
                 MediaCommand::SelectSession { app_id, occurrence } => {
-                    if rebind {
-                        flush_pending(
-                            &mut rebind,
-                            &mut reevaluate,
-                            &mut refresh,
-                            &mut has_enumerated,
-                            init_epoch,
-                            &mut tracked,
-                            &mut next_occurrence,
-                            &mut selected_key,
-                            &mut current_sessions,
-                            &mut selector,
-                            &mut rate,
-                        );
+                    if st.rebind {
+                        st.flush_pending(&manager, &tx);
                     }
-                    let candidates = snapshot_candidates(&manager, &tracked);
-                    let outcome = selector.select(&candidates, SessionKey { app_id, occurrence });
-                    apply_selection(outcome, &mut tracked, &mut selected_key, &mut current_sessions, &mut rate, &tx);
-                    reevaluate = false;
-                    refresh = true;
+                    let candidates = snapshot_candidates(&manager, &st.tracked);
+                    let outcome = st.selector.select(&candidates, SessionKey { app_id, occurrence });
+                    st.apply_selection(outcome, &tx);
+                    st.reevaluate = false;
+                    st.refresh = true;
                 }
                 MediaCommand::CycleSession(delta) => {
-                    if rebind {
-                        flush_pending(
-                            &mut rebind,
-                            &mut reevaluate,
-                            &mut refresh,
-                            &mut has_enumerated,
-                            init_epoch,
-                            &mut tracked,
-                            &mut next_occurrence,
-                            &mut selected_key,
-                            &mut current_sessions,
-                            &mut selector,
-                            &mut rate,
-                        );
+                    if st.rebind {
+                        st.flush_pending(&manager, &tx);
                     }
-                    let candidates = snapshot_candidates(&manager, &tracked);
-                    let outcome = selector.cycle(&candidates, delta);
-                    apply_selection(outcome, &mut tracked, &mut selected_key, &mut current_sessions, &mut rate, &tx);
-                    reevaluate = false;
-                    refresh = true;
+                    let candidates = snapshot_candidates(&manager, &st.tracked);
+                    let outcome = st.selector.cycle(&candidates, delta);
+                    st.apply_selection(outcome, &tx);
+                    st.reevaluate = false;
+                    st.refresh = true;
                 }
-                MediaCommand::PlayPause => {
-                    flush_pending(
-                        &mut rebind,
-                        &mut reevaluate,
-                        &mut refresh,
-                        &mut has_enumerated,
-                        init_epoch,
-                        &mut tracked,
-                        &mut next_occurrence,
-                        &mut selected_key,
-                        &mut current_sessions,
-                        &mut selector,
-                        &mut rate,
-                    );
-                    if let Some(s) = selected_key
-                        .as_ref()
-                        .and_then(|k| tracked.iter().find(|t| &t.key == k))
-                        .map(|t| &t.session)
-                        && let Ok(op) = s.TryTogglePlayPauseAsync()
-                    {
-                        let _ = op.get();
-                    }
-                }
-                MediaCommand::Next => {
-                    flush_pending(
-                        &mut rebind,
-                        &mut reevaluate,
-                        &mut refresh,
-                        &mut has_enumerated,
-                        init_epoch,
-                        &mut tracked,
-                        &mut next_occurrence,
-                        &mut selected_key,
-                        &mut current_sessions,
-                        &mut selector,
-                        &mut rate,
-                    );
-                    if let Some(s) = selected_key
-                        .as_ref()
-                        .and_then(|k| tracked.iter().find(|t| &t.key == k))
-                        .map(|t| &t.session)
-                        && let Ok(op) = s.TrySkipNextAsync()
-                    {
-                        let _ = op.get();
-                    }
-                }
-                MediaCommand::Prev => {
-                    flush_pending(
-                        &mut rebind,
-                        &mut reevaluate,
-                        &mut refresh,
-                        &mut has_enumerated,
-                        init_epoch,
-                        &mut tracked,
-                        &mut next_occurrence,
-                        &mut selected_key,
-                        &mut current_sessions,
-                        &mut selector,
-                        &mut rate,
-                    );
-                    if let Some(s) = selected_key
-                        .as_ref()
-                        .and_then(|k| tracked.iter().find(|t| &t.key == k))
-                        .map(|t| &t.session)
-                        && let Ok(op) = s.TrySkipPreviousAsync()
-                    {
-                        let _ = op.get();
+                MediaCommand::PlayPause | MediaCommand::Next | MediaCommand::Prev => {
+                    st.flush_pending(&manager, &tx);
+                    if let Some(t) = st.selected_tracked() {
+                        let res = match cmd {
+                            MediaCommand::PlayPause => t.session.TryTogglePlayPauseAsync(),
+                            MediaCommand::Next => t.session.TrySkipNextAsync(),
+                            MediaCommand::Prev => t.session.TrySkipPreviousAsync(),
+                            _ => unreachable!(),
+                        };
+                        if let Ok(op) = res {
+                            let _ = op.get();
+                        }
                     }
                 }
                 MediaCommand::Seek(fraction) => {
-                    flush_pending(
-                        &mut rebind,
-                        &mut reevaluate,
-                        &mut refresh,
-                        &mut has_enumerated,
-                        init_epoch,
-                        &mut tracked,
-                        &mut next_occurrence,
-                        &mut selected_key,
-                        &mut current_sessions,
-                        &mut selector,
-                        &mut rate,
-                    );
+                    st.flush_pending(&manager, &tx);
                     // The player announces the new position itself. Reading it
                     // back now could return the old one and jump the bar back,
                     // unless the player rejects the seek or no session exists.
-                    let accepted = selected_key
-                        .as_ref()
-                        .and_then(|k| tracked.iter().find(|t| &t.key == k))
-                        .and_then(|t| seek(&t.session, fraction))
-                        .is_some();
-                    if !accepted {
-                        timeline = true;
+                    if st.selected_tracked().and_then(|t| seek(&t.session, fraction)).is_none() {
+                        st.timeline = true;
                     }
                 }
-                MediaCommand::Timeline => timeline = true,
-                MediaCommand::Refresh => refresh = true,
+                MediaCommand::Timeline => st.timeline = true,
+                MediaCommand::Refresh => st.refresh = true,
             }
         }
 
-        flush_pending(
-            &mut rebind,
-            &mut reevaluate,
-            &mut refresh,
-            &mut has_enumerated,
-            init_epoch,
-            &mut tracked,
-            &mut next_occurrence,
-            &mut selected_key,
-            &mut current_sessions,
-            &mut selector,
-            &mut rate,
-        );
+        st.flush_pending(&manager, &tx);
 
-        let selected = selected_key
+        let selected_idx = st
+            .selected_key
             .as_ref()
-            .and_then(|k| tracked.iter().find(|t| &t.key == k));
+            .and_then(|k| st.tracked.iter().position(|t| &t.key == k));
 
-        if refresh && let Some(epoch) = init_epoch {
-            let state = if let Some(t) = selected {
+        if st.refresh && let Some(epoch) = st.init_epoch {
+            let state = if let Some(idx) = selected_idx {
+                let t = &st.tracked[idx];
                 let s = &t.session;
                 let app_id = t.key.app_id.clone();
                 let occurrence = t.key.occurrence;
@@ -801,13 +715,15 @@ fn smtc_thread(tx: Sender<MediaCommand>, rx: Receiver<MediaCommand>) {
                     .as_ref()
                     .ok()
                     .and_then(|pi| pi.PlaybackStatus().ok())
-                    .map(|st| st == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing)
+                    .map(|ps| ps == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing)
                     .unwrap_or(false);
-                rate = if playing {
+                let rate = if playing {
                     playback.and_then(|pi| pi.PlaybackRate()).and_then(|v| v.Value()).unwrap_or(1.)
                 } else {
                     0.
                 };
+                st.rate = rate;
+                let s = &st.tracked[idx].session;
                 if let Ok(prop_op) = s.TryGetMediaPropertiesAsync()
                     && let Ok(props) = prop_op.get()
                 {
@@ -820,7 +736,7 @@ fn smtc_thread(tx: Sender<MediaCommand>, rx: Receiver<MediaCommand>) {
                         cached_art = props
                             .Thumbnail()
                             .ok()
-                            .and_then(|thumb| decode_thumbnail(&thumb))
+                            .and_then(|thumb| decode_thumbnail(&thumb, &mut wic_cache))
                             .map(SharedBitmap::new);
                     }
                     MediaState {
@@ -832,12 +748,12 @@ fn smtc_thread(tx: Sender<MediaCommand>, rx: Receiver<MediaCommand>) {
                         app_id,
                         timeline: read_timeline(s, rate),
                         can_seek,
-                        sessions: current_sessions.clone(),
+                        sessions: st.current_sessions.clone(),
                         art_bgra: cached_art.clone(),
                     }
                 } else {
                     MediaState {
-                        sessions: current_sessions.clone(),
+                        sessions: st.current_sessions.clone(),
                         ..Default::default()
                     }
                 }
@@ -846,19 +762,19 @@ fn smtc_thread(tx: Sender<MediaCommand>, rx: Receiver<MediaCommand>) {
                 cached_art = None;
                 MediaState::default()
             };
-            let effective_pin = selector.pinned_key().map(|k| PersistedPin {
+            let effective_pin = st.selector.pinned_key().map(|k| PersistedPin {
                 app_id: k.app_id.clone(),
                 title: state.title.clone(),
             });
             let tagged_pin = (epoch, effective_pin.clone());
             if last_published_pin.as_ref() != Some(&tagged_pin) {
                 last_published_pin = Some(tagged_pin);
-                worker::publish(Update::Pin { epoch, pin: effective_pin }, &mut sent_art);
+                worker::publish(Update::Pin { epoch, pin: effective_pin }, &mut sent_art, &mut write_buf);
             }
-            worker::publish(Update::Media(state), &mut sent_art);
-        } else if timeline && init_epoch.is_some() {
-            let timeline = selected.and_then(|t| read_timeline(&t.session, rate));
-            worker::publish(Update::Timeline(timeline), &mut sent_art);
+            worker::publish(Update::Media(state), &mut sent_art, &mut write_buf);
+        } else if st.timeline && st.init_epoch.is_some() {
+            let timeline = selected_idx.and_then(|idx| read_timeline(&st.tracked[idx].session, st.rate));
+            worker::publish(Update::Timeline(timeline), &mut sent_art, &mut write_buf);
         }
     }
 }
@@ -902,18 +818,55 @@ fn read_timeline(session: &GlobalSystemMediaTransportControlsSession, rate: f64)
     })
 }
 
-fn decode_thumbnail(thumb: &windows::Storage::Streams::IRandomAccessStreamReference) -> Option<(u32, u32, Vec<u8>)> {
-    let stream = thumb.OpenReadAsync().ok()?.get().ok()?;
-    let size = stream.Size().ok()?.min(4 * 1024 * 1024) as u32;
-    if size == 0 {
+pub(crate) fn read_winrt_stream_bytes(
+    stream: &IRandomAccessStreamWithContentType,
+    max_bytes: u64,
+) -> Option<Vec<u8>> {
+    let size = stream.Size().ok()?;
+    if size == 0 || size > max_bytes {
         return None;
     }
-    let reader = DataReader::CreateDataReader(&stream).ok()?;
-    reader.LoadAsync(size).ok()?.get().ok()?;
-    let mut bytes = vec![0u8; size as usize];
-    reader.ReadBytes(&mut bytes).ok()?;
+    let total = size as usize;
+    let reader = DataReader::CreateDataReader(stream).ok()?;
+    let mut bytes = Vec::with_capacity(total);
+    while bytes.len() < total {
+        let remaining = (total - bytes.len()) as u32;
+        let loaded = reader.LoadAsync(remaining).ok()?.get().ok()? as usize;
+        if loaded == 0 {
+            break;
+        }
+        let start = bytes.len();
+        bytes.resize(start + loaded, 0);
+        reader.ReadBytes(&mut bytes[start..]).ok()?;
+    }
+    (!bytes.is_empty()).then_some(bytes)
+}
 
-    decode_square(&bytes)
+pub(crate) fn fit_logo_size(w: u32, h: u32, max_px: u32) -> Option<(u32, u32)> {
+    if w == 0 || h == 0 || max_px == 0 {
+        return None;
+    }
+    if w <= max_px && h <= max_px {
+        return Some((w, h));
+    }
+    if w >= h {
+        let scaled_h =
+            ((u64::from(h) * u64::from(max_px) + u64::from(w) / 2) / u64::from(w)).max(1) as u32;
+        Some((max_px, scaled_h))
+    } else {
+        let scaled_w =
+            ((u64::from(w) * u64::from(max_px) + u64::from(h) / 2) / u64::from(h)).max(1) as u32;
+        Some((scaled_w, max_px))
+    }
+}
+
+fn decode_thumbnail(
+    thumb: &windows::Storage::Streams::IRandomAccessStreamReference,
+    wic_cache: &mut Option<IWICImagingFactory>,
+) -> Option<(u32, u32, Vec<u8>)> {
+    let stream = thumb.OpenReadAsync().ok()?.get().ok()?;
+    let bytes = read_winrt_stream_bytes(&stream, 4 * 1024 * 1024)?;
+    decode_image_with_wic(wic_cache, &bytes, (256, 256), false)
 }
 
 /// Decode embedded profile images and media thumbnails at the same texture size.
@@ -922,16 +875,42 @@ pub(crate) fn decode_square(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
 }
 
 pub(crate) fn decode_texture(bytes: &[u8], width: u32, height: u32) -> Option<(u32, u32, Vec<u8>)> {
+    decode_image_with_wic(&mut None, bytes, (width, height), false)
+}
+
+/// Decodes image bytes to premultiplied 32bpp BGRA using a cached `IWICImagingFactory`.
+/// When `preserve_aspect` is true, fits inside `target.0.max(target.1)` without upscaling.
+pub(crate) fn decode_image_with_wic(
+    wic_cache: &mut Option<IWICImagingFactory>,
+    bytes: &[u8],
+    target: (u32, u32),
+    preserve_aspect: bool,
+) -> Option<(u32, u32, Vec<u8>)> {
+    if bytes.is_empty() {
+        return None;
+    }
     unsafe {
+        if wic_cache.is_none() {
+            *wic_cache =
+                CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok();
+        }
+        let wic = wic_cache.as_ref()?;
         let mem = SHCreateMemStream(Some(bytes))?;
-        let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
-        let dec = wic.CreateDecoderFromStream(&mem, std::ptr::null(), WICDecodeMetadataCacheOnLoad).ok()?;
+        let dec = wic
+            .CreateDecoderFromStream(&mem, std::ptr::null(), WICDecodeMetadataCacheOnLoad)
+            .ok()?;
         let frame = dec.GetFrame(0).ok()?;
-        let scaler = wic.CreateBitmapScaler().ok()?;
-        scaler.Initialize(&frame, width, height, WICBitmapInterpolationModeFant).ok()?;
+        let (mut orig_w, mut orig_h) = (0u32, 0u32);
+        frame.GetSize(&mut orig_w, &mut orig_h).ok()?;
+        let (dst_w, dst_h) = if preserve_aspect {
+            fit_logo_size(orig_w, orig_h, target.0.max(target.1))?
+        } else {
+            target
+        };
+
         let conv = wic.CreateFormatConverter().ok()?;
         conv.Initialize(
-            &scaler,
+            &frame,
             &GUID_WICPixelFormat32bppPBGRA,
             WICBitmapDitherTypeNone,
             None,
@@ -939,10 +918,18 @@ pub(crate) fn decode_texture(bytes: &[u8], width: u32, height: u32) -> Option<(u
             WICBitmapPaletteTypeCustom,
         )
         .ok()?;
-        let stride = width.checked_mul(4)?;
-        let mut bgra = vec![0u8; stride.checked_mul(height)? as usize];
-        conv.CopyPixels(std::ptr::null(), stride, &mut bgra).ok()?;
-        Some((width, height, bgra))
+        let stride = dst_w.checked_mul(4)?;
+        let mut bgra = vec![0u8; stride.checked_mul(dst_h)? as usize];
+        if dst_w != orig_w || dst_h != orig_h {
+            let scaler = wic.CreateBitmapScaler().ok()?;
+            scaler
+                .Initialize(&conv, dst_w, dst_h, WICBitmapInterpolationModeFant)
+                .ok()?;
+            scaler.CopyPixels(std::ptr::null(), stride, &mut bgra).ok()?;
+        } else {
+            conv.CopyPixels(std::ptr::null(), stride, &mut bgra).ok()?;
+        }
+        Some((dst_w, dst_h, bgra))
     }
 }
 
@@ -1067,21 +1054,11 @@ mod tests {
     fn duplicate_app_ids_have_distinct_occurrences() {
         let mut selector = SessionSelector::new(vec!["spotify".into()]);
         let candidates = vec![
-            SessionCandidate {
-                key: SessionKey { app_id: "Chrome".into(), occurrence: 0 },
-                status: PlaybackState::Playing,
-                is_windows_current: true,
-            },
-            SessionCandidate {
-                key: SessionKey { app_id: "Chrome".into(), occurrence: 1 },
-                status: PlaybackState::Playing,
-                is_windows_current: false,
-            },
+            SessionCandidate { key: SessionKey { app_id: "Chrome".into(), occurrence: 0 }, status: PlaybackState::Playing, is_windows_current: true },
+            SessionCandidate { key: SessionKey { app_id: "Chrome".into(), occurrence: 1 }, status: PlaybackState::Playing, is_windows_current: false },
         ];
-        let first = selector.resolve(&candidates);
-        assert_eq!(first.selected.unwrap().occurrence, 0);
-        let next = selector.cycle(&candidates, 1);
-        assert_eq!(next.selected.unwrap().occurrence, 1);
+        assert_eq!(selector.resolve(&candidates).selected.unwrap().occurrence, 0);
+        assert_eq!(selector.cycle(&candidates, 1).selected.unwrap().occurrence, 1);
     }
 
     #[test]
@@ -1089,148 +1066,66 @@ mod tests {
         let mut selector = SessionSelector::new(vec!["spotify".into()]);
         let candidates = vec![
             candidate("Chrome", true, true),
-            SessionCandidate {
-                key: SessionKey { app_id: "Spotify.exe".into(), occurrence: 0 },
-                status: PlaybackState::Changing,
-                is_windows_current: false,
-            },
+            SessionCandidate { key: SessionKey { app_id: "Spotify.exe".into(), occurrence: 0 }, status: PlaybackState::Changing, is_windows_current: false },
         ];
-        let out = selector.resolve(&candidates);
-        assert_eq!(out.selected.as_ref().map(|k| k.app_id.as_str()), Some("Spotify.exe"));
+        assert_eq!(selector.resolve(&candidates).selected.as_ref().map(|k| k.app_id.as_str()), Some("Spotify.exe"));
     }
 
     #[test]
     fn reconciling_sessions_preserves_surviving_keys_and_never_reuses_departed_occurrences() {
-        let mut tracked: Vec<(SessionKey, u32)> = Vec::new();
-        let mut next_occ = HashMap::new();
-        let mut dropped = Vec::new();
-        let mut created = Vec::new();
+        let (mut tracked, mut next_occ, mut dropped, mut created) = (Vec::<(SessionKey, u32)>::new(), HashMap::new(), Vec::new(), Vec::new());
+        let key = |app: &str, occurrence| SessionKey { app_id: app.into(), occurrence };
+        let to_cands = |items: &[(SessionKey, u32)]| -> Vec<SessionCandidate> {
+            items.iter().map(|(k, _)| SessionCandidate { key: k.clone(), status: PlaybackState::Playing, is_windows_current: false }).collect()
+        };
 
         // Chrome A (id=10), Chrome B (id=20), Spotify (id=30).
-        reconcile_tracked_entries(
-            &mut tracked,
-            vec![
-                ("Chrome".into(), 10),
-                ("Chrome".into(), 20),
-                ("Spotify.exe".into(), 30),
-            ],
-            &mut next_occ,
-            |a, b| a == b,
-            |d| dropped.push(*d),
-            |c| created.push(*c),
-        );
-        assert_eq!(tracked[0].0, SessionKey { app_id: "Chrome".into(), occurrence: 0 });
-        assert_eq!(tracked[1].0, SessionKey { app_id: "Chrome".into(), occurrence: 1 });
-        assert_eq!(created, [10, 20, 30]);
+        reconcile_tracked_entries(&mut tracked, vec![("Chrome".into(), 10), ("Chrome".into(), 20), ("Spotify.exe".into(), 30)], &mut next_occ, |a, b| a == b, |d| dropped.push(*d), |c| created.push(*c));
+        assert_eq!((&tracked[0].0, &tracked[1].0, created.as_slice()), (&key("Chrome", 0), &key("Chrome", 1), [10, 20, 30].as_slice()));
 
         // Pin Chrome B (occurrence 1), then Chrome A closes.
         let mut selector = SessionSelector::new(vec!["spotify".into()]);
-        let to_candidates = |items: &[(SessionKey, u32)]| -> Vec<SessionCandidate> {
-            items
-                .iter()
-                .map(|(k, _)| SessionCandidate {
-                    key: k.clone(),
-                    status: PlaybackState::Playing,
-                    is_windows_current: false,
-                })
-                .collect()
-        };
-        let out = selector.select(
-            &to_candidates(&tracked),
-            SessionKey { app_id: "Chrome".into(), occurrence: 1 },
-        );
-        assert_eq!(out.selected, Some(SessionKey { app_id: "Chrome".into(), occurrence: 1 }));
+        assert_eq!(selector.select(&to_cands(&tracked), key("Chrome", 1)).selected, Some(key("Chrome", 1)));
+        reconcile_tracked_entries(&mut tracked, vec![("Chrome".into(), 20), ("Spotify.exe".into(), 30)], &mut next_occ, |a, b| a == b, |d| dropped.push(*d), |c| created.push(*c));
+        assert_eq!((dropped.as_slice(), &tracked[0].0), ([10].as_slice(), &key("Chrome", 1)));
+        assert_eq!(selector.resolve(&to_cands(&tracked)).selected, Some(key("Chrome", 1)));
 
-        reconcile_tracked_entries(
-            &mut tracked,
-            vec![("Chrome".into(), 20), ("Spotify.exe".into(), 30)],
-            &mut next_occ,
-            |a, b| a == b,
-            |d| dropped.push(*d),
-            |c| created.push(*c),
-        );
-        assert_eq!(dropped, [10]);
-        // Surviving Chrome B keeps occurrence 1, so the pin remains intact.
-        assert_eq!(tracked[0].0, SessionKey { app_id: "Chrome".into(), occurrence: 1 });
-        let out = selector.resolve(&to_candidates(&tracked));
-        assert_eq!(out.selected, Some(SessionKey { app_id: "Chrome".into(), occurrence: 1 }));
-
-        // If Chrome A (occurrence 0) was pinned instead and closes, surviving Chrome B (occurrence 1)
-        // does not inherit occurrence 0, so the pin releases cleanly back to Spotify.
+        // If Chrome A (occurrence 0) was pinned instead and closes, surviving Chrome B does not inherit it.
         let mut selector_a = SessionSelector::new(vec!["spotify".into()]);
-        selector_a.select(
-            &[
-                SessionCandidate {
-                    key: SessionKey { app_id: "Chrome".into(), occurrence: 0 },
-                    status: PlaybackState::Playing,
-                    is_windows_current: false,
-                },
-                SessionCandidate {
-                    key: SessionKey { app_id: "Chrome".into(), occurrence: 1 },
-                    status: PlaybackState::Playing,
-                    is_windows_current: false,
-                },
-                candidate("Spotify.exe", true, false),
-            ],
-            SessionKey { app_id: "Chrome".into(), occurrence: 0 },
-        );
-        let after_a_closed = selector_a.resolve(&to_candidates(&tracked));
-        assert_eq!(after_a_closed.selected.as_ref().map(|k| k.app_id.as_str()), Some("Spotify.exe"));
+        selector_a.select(&[
+            SessionCandidate { key: key("Chrome", 0), status: PlaybackState::Playing, is_windows_current: false },
+            SessionCandidate { key: key("Chrome", 1), status: PlaybackState::Playing, is_windows_current: false },
+            candidate("Spotify.exe", true, false),
+        ], key("Chrome", 0));
+        assert_eq!(selector_a.resolve(&to_cands(&tracked)).selected.as_ref().map(|k| k.app_id.as_str()), Some("Spotify.exe"));
 
         // A new Chrome session gets occurrence 2 (never reuses 0 or 1).
-        reconcile_tracked_entries(
-            &mut tracked,
-            vec![("Chrome".into(), 20), ("Chrome".into(), 40), ("Spotify.exe".into(), 30)],
-            &mut next_occ,
-            |a, b| a == b,
-            |d| dropped.push(*d),
-            |c| created.push(*c),
-        );
-        assert_eq!(tracked[1].0, SessionKey { app_id: "Chrome".into(), occurrence: 2 });
+        reconcile_tracked_entries(&mut tracked, vec![("Chrome".into(), 20), ("Chrome".into(), 40), ("Spotify.exe".into(), 30)], &mut next_occ, |a, b| a == b, |d| dropped.push(*d), |c| created.push(*c));
+        assert_eq!(tracked[1].0, key("Chrome", 2));
     }
 
     #[test]
     fn persisted_pin_restores_safely_after_restart() {
         let mut selector = SessionSelector::new(vec!["spotify".into()]);
-        selector.set_pending_restore(PersistedPin {
-            app_id: "Chrome".into(),
-            title: "Podcast".into(),
-        });
+        selector.set_pending_restore(PersistedPin { app_id: "Chrome".into(), title: "Podcast".into() });
         let both = vec![candidate("Chrome", true, true), candidate("Spotify.exe", true, false)];
-        let out = selector.resolve_with_titles(&both, |_| Some("Podcast".into()));
-        assert_eq!(out.selected.as_ref().map(|k| k.app_id.as_str()), Some("Chrome"));
+        assert_eq!(selector.resolve_with_titles(&both, |_| Some("Podcast".into())).selected.as_ref().map(|k| k.app_id.as_str()), Some("Chrome"));
         assert_eq!(selector.pinned_key().map(|k| k.app_id.as_str()), Some("Chrome"));
 
-        // Duplicate app_ids disambiguate by title; ambiguous duplicates fall back to priority.
-        let mut dup_selector = SessionSelector::new(vec!["spotify".into()]);
-        dup_selector.set_pending_restore(PersistedPin {
-            app_id: "Chrome".into(),
-            title: "Video B".into(),
-        });
         let dups = vec![
-            SessionCandidate {
-                key: SessionKey { app_id: "Chrome".into(), occurrence: 0 },
-                status: PlaybackState::Playing,
-                is_windows_current: true,
-            },
-            SessionCandidate {
-                key: SessionKey { app_id: "Chrome".into(), occurrence: 1 },
-                status: PlaybackState::Playing,
-                is_windows_current: false,
-            },
+            SessionCandidate { key: SessionKey { app_id: "Chrome".into(), occurrence: 0 }, status: PlaybackState::Playing, is_windows_current: true },
+            SessionCandidate { key: SessionKey { app_id: "Chrome".into(), occurrence: 1 }, status: PlaybackState::Playing, is_windows_current: false },
             candidate("Spotify.exe", true, false),
         ];
-        let out = dup_selector.resolve_with_titles(&dups, |k| {
-            Some(if k.occurrence == 1 { "Video B" } else { "Video A" }.into())
-        });
-        assert_eq!(out.selected, Some(SessionKey { app_id: "Chrome".into(), occurrence: 1 }));
-
+        // Duplicate app_ids disambiguate by title; ambiguous duplicates fall back to priority.
+        let mut dup_selector = SessionSelector::new(vec!["spotify".into()]);
+        dup_selector.set_pending_restore(PersistedPin { app_id: "Chrome".into(), title: "Video B".into() });
+        assert_eq!(
+            dup_selector.resolve_with_titles(&dups, |k| Some(if k.occurrence == 1 { "Video B" } else { "Video A" }.into())).selected,
+            Some(SessionKey { app_id: "Chrome".into(), occurrence: 1 })
+        );
         let mut ambiguous = SessionSelector::new(vec!["spotify".into()]);
-        ambiguous.set_pending_restore(PersistedPin {
-            app_id: "Chrome".into(),
-            title: "Same Title".into(),
-        });
-        let out = ambiguous.resolve_with_titles(&dups, |_| Some("Same Title".into()));
-        assert_eq!(out.selected.as_ref().map(|k| k.app_id.as_str()), Some("Spotify.exe"));
+        ambiguous.set_pending_restore(PersistedPin { app_id: "Chrome".into(), title: "Same Title".into() });
+        assert_eq!(ambiguous.resolve_with_titles(&dups, |_| Some("Same Title".into())).selected.as_ref().map(|k| k.app_id.as_str()), Some("Spotify.exe"));
     }
 }
