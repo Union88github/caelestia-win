@@ -4,7 +4,7 @@ Caelestia Win is an independent Windows project inspired by [Caelestia Shell](ht
 
 ## Color and typography
 
-The original code in this repository is distributed under the [MIT license](LICENSE). The following components retain their own terms. Font files are embedded in the Windows executable, except JetBrains Mono, which is only kept in the repository.
+The original code in this repository is distributed under the [GNU General Public License v3.0](LICENSE). The following components retain their own terms. Font files are embedded in the Windows executable, except JetBrains Mono, which is only kept in the repository.
 
 | Component | Attribution | Terms |
 | --- | --- | --- |

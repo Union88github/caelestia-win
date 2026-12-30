@@ -6,7 +6,7 @@
 
 [![Windows build](https://github.com/braces157/caelestia-win/actions/workflows/windows.yml/badge.svg)](https://github.com/braces157/caelestia-win/actions/workflows/windows.yml)
 [![Latest release](https://img.shields.io/github/v/release/braces157/caelestia-win?color=c9b3f5&label=Windows%20x64)](https://github.com/braces157/caelestia-win/releases/latest)
-[![License](https://img.shields.io/badge/license-MIT-a8d8c2)](LICENSE)
+[![License](https://img.shields.io/badge/license-GPL--3.0-a8d8c2)](LICENSE)
 
 [**Download for Windows x64**](https://github.com/braces157/caelestia-win/releases/latest/download/caelestia-win-x64.zip) · [Screenshots](#screenshots) · [Start with Windows](#start-with-windows) · [Customize](#customize) · [Build](#build-from-source)
 
@@ -207,4 +207,4 @@ The [core crate](crates/caelestia-core) handles layout, color, animation, preset
 
 ## Credits and license
 
-Caelestia Win is an independent Windows project inspired by [Caelestia](https://github.com/caelestia-dots/shell). Original code is [MIT licensed](LICENSE). See [third-party notices](THIRD_PARTY.md) for the fonts, Material Symbols, color utilities, weather and lyrics attribution.
+Caelestia Win is an independent Windows project inspired by [Caelestia](https://github.com/caelestia-dots/shell). Original code is licensed under [GPL-3.0](LICENSE). See [third-party notices](THIRD_PARTY.md) for the fonts, Material Symbols, color utilities, weather and lyrics attribution.

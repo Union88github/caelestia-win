@@ -72,7 +72,7 @@ BEGIN
             VALUE "FileDescription", "Caelestia Win Desktop Bar and Dashboard"
             VALUE "FileVersion", "{version}"
             VALUE "InternalName", "caelestia-shell"
-            VALUE "LegalCopyright", "Copyright (c) Caelestia Win contributors (MIT)"
+            VALUE "LegalCopyright", "Copyright (c) Caelestia Win contributors (GPL-3.0)"
             VALUE "OriginalFilename", "caelestia-shell.exe"
             VALUE "ProductName", "Caelestia Win"
             VALUE "ProductVersion", "{version}"

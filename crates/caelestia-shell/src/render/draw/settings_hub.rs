@@ -1996,7 +1996,7 @@ fn draw_page_about(
     ctx.text(r(tx, hero.y + 55.0, hero.w - 148.0, 19.0), "Native Rust + Direct2D Material 3 desktop shell for Windows 11", 12.6, p.on_surface_variant, DWRITE_TEXT_ALIGNMENT_LEADING, FontEngine::weight_normal())?;
 
     let mut bx = tx;
-    for (label, primary_style) in [("v0.3", true), ("MIT License", false), ("Direct2D 1.1", false), ("Open Source", false)] {
+    for (label, primary_style) in [("v0.3", true), ("GPL-3.0 License", false), ("Direct2D 1.1", false), ("Open Source", false)] {
         let bw = (label.len() as f32 * 6.8 + 20.0).max(50.0);
         let pill = r(bx, hero.y + 84.0, bw, 22.0);
         ctx.fill(pill, 11.0, if primary_style { p.primary } else { p.surface.with_alpha(0.55) })?;
