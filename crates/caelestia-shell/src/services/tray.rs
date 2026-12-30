@@ -163,6 +163,7 @@ static SELF_BROADCAST_DEPTH: AtomicU32 = AtomicU32::new(0);
 static TRAY_COPYDATA_COUNT: AtomicU32 = AtomicU32::new(0);
 static ZORDER_LIMITER: Mutex<BroadcastLimiter> = Mutex::new(BroadcastLimiter::new());
 static STALE_RECONCILE_DEADLINE: Mutex<Option<Instant>> = Mutex::new(None);
+static MARK_STALE_ON_STOP: AtomicBool = AtomicBool::new(false);
 // A full event queue must not make a dropped update look like a duplicate
 // on the next tray message.
 static TRAY_RETRY: AtomicBool = AtomicBool::new(false);
@@ -731,17 +732,41 @@ fn prune_stale_entries_if_due(
     map.len() != before
 }
 
-/// Marks all cached tray icons stale when the bar is explicitly hidden so icons
-/// removed by apps while hidden are pruned after the `TaskbarCreated` replay settles
-/// upon showing the bar again.
-pub fn mark_cached_icons_stale() {
-    if let Ok(mut g) = map().lock() {
-        for entry in g.values_mut() {
-            entry.stale = true;
+fn mark_entries_stale(
+    entries: &mut HashMap<TrayKey, TrayEntry>,
+    deadline: &mut Option<Instant>,
+) {
+    for entry in entries.values_mut() {
+        entry.stale = true;
+    }
+    *deadline = None;
+}
+
+fn finalize_stale_on_proxy_stop(
+    mark_on_stop: &AtomicBool,
+    entries: &Mutex<HashMap<TrayKey, TrayEntry>>,
+    deadline: &Mutex<Option<Instant>>,
+) {
+    if mark_on_stop.swap(false, Ordering::AcqRel) {
+        if let Ok(mut g) = entries.lock()
+            && let Ok(mut dl) = deadline.lock()
+        {
+            mark_entries_stale(&mut g, &mut dl);
         }
     }
-    if let Ok(mut dl) = STALE_RECONCILE_DEADLINE.lock() {
-        *dl = None;
+}
+
+/// Marks all cached tray icons stale after stopping the proxy for an explicit bar
+/// hide so icons removed by apps while hidden are pruned after the `TaskbarCreated`
+/// replay settles upon showing the bar again. Also arms `MARK_STALE_ON_STOP` so if
+/// the stopping proxy is still draining a concurrent `WM_COPYDATA`, every entry is
+/// re-marked stale once its window is destroyed and before any replacement starts.
+pub fn mark_cached_icons_stale() {
+    MARK_STALE_ON_STOP.store(true, Ordering::Release);
+    if let Ok(mut g) = map().lock()
+        && let Ok(mut dl) = STALE_RECONCILE_DEADLINE.lock()
+    {
+        mark_entries_stale(&mut g, &mut dl);
     }
 }
 
@@ -1073,6 +1098,11 @@ impl<'a> ProxySlot<'a> {
 
 impl Drop for ProxySlot<'_> {
     fn drop(&mut self) {
+        if std::ptr::eq(self.0, &PROXY_STATE) {
+            // Re-mark entries stale after DestroyWindow and before IDLE/replacement start
+            // so a concurrent WM_COPYDATA during proxy teardown cannot clear a stale mark.
+            finalize_stale_on_proxy_stop(&MARK_STALE_ON_STOP, map(), &STALE_RECONCILE_DEADLINE);
+        }
         self.0.store(IDLE, Ordering::Release);
         let pending = PENDING_TRAY_SENDER.lock().ok().and_then(|mut sender| sender.take());
         if let Some(sender) = pending {
@@ -1095,6 +1125,9 @@ pub fn spawn_tray_service(sender: EventSender) {
         }
         return;
     };
+    // Any stale marking from an already-idle hide has already been applied to TRAY_MAP;
+    // clear the flag so a later non-hide stop (e.g. ensure_appbars) does not inherit it.
+    MARK_STALE_ON_STOP.store(false, Ordering::Release);
     let _ = TRAY_SENDER.set(sender);
     thread::Builder::new()
         .name("tray-proxy".into())
@@ -1614,5 +1647,65 @@ mod tests {
         assert!(deadline.is_none());
         assert_eq!(g.len(), 1);
         assert!(g.contains_key(&TrayKey::HwndUid(0x3001, 1)));
+    }
+
+    #[test]
+    fn concurrent_modify_during_proxy_shutdown_is_remarked_stale_on_teardown() {
+        let map = Mutex::new(HashMap::new());
+        let deadline = Mutex::new(None);
+        let mark_on_stop = AtomicBool::new(false);
+
+        let mut icon: NotifyIconData32W = unsafe { zeroed() };
+        icon.hWnd = 0x4001;
+        icon.uID = 1;
+        icon.uFlags = NIF_TIP;
+        set_tip(&mut icon, "Transient");
+        {
+            let mut g = map.lock().unwrap();
+            assert!(apply_tray_packet(
+                &mut g,
+                NIM_ADD,
+                &nid_bytes(&icon, size_of::<NotifyIconData32W>()),
+                11,
+                |_| None
+            ));
+        }
+
+        // Hide arms mark_on_stop and marks existing entries stale while proxy is still shutting down.
+        mark_on_stop.store(true, Ordering::Release);
+        {
+            let mut g = map.lock().unwrap();
+            let mut dl = deadline.lock().unwrap();
+            mark_entries_stale(&mut g, &mut dl);
+        }
+
+        // Concurrent NIM_MODIFY arrives before the proxy finishes closing and clears `stale`.
+        set_tip(&mut icon, "Transient Updated");
+        {
+            let mut g = map.lock().unwrap();
+            assert!(apply_tray_packet(
+                &mut g,
+                NIM_MODIFY,
+                &nid_bytes(&icon, size_of::<NotifyIconData32W>()),
+                11,
+                |_| None
+            ));
+            assert!(!g.get(&TrayKey::HwndUid(0x4001, 1)).unwrap().stale);
+        }
+
+        // Proxy finishes DestroyWindow and runs teardown finalization before going IDLE.
+        finalize_stale_on_proxy_stop(&mark_on_stop, &map, &deadline);
+        assert!(!mark_on_stop.load(Ordering::Acquire));
+        assert!(map.lock().unwrap().get(&TrayKey::HwndUid(0x4001, 1)).unwrap().stale);
+
+        // App deletes its icon while proxy is stopped (no re-add after show) -> pruned after settle.
+        let t0 = Instant::now();
+        *deadline.lock().unwrap() = Some(t0 + RECONCILE_SETTLE);
+        assert!(prune_stale_entries_if_due(
+            &mut map.lock().unwrap(),
+            &mut deadline.lock().unwrap(),
+            t0 + RECONCILE_SETTLE
+        ));
+        assert!(map.lock().unwrap().is_empty());
     }
 }

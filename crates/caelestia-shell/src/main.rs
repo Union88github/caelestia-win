@@ -1801,9 +1801,9 @@ impl ShellApp {
             self.input_reveal_retry_at = None;
             self.input_reveal_failures = 0;
             self.device_recovery_retry_at = None;
-            mark_cached_icons_stale();
             self.destroy_hosts();
             cancel_pending_tray_start();
+            mark_cached_icons_stale();
             self.sync_spectrum();
             self.gpu_trim_at = Some(Instant::now() + GPU_TRIM_DELAY);
         }
