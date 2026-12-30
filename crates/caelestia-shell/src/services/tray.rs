@@ -6,13 +6,14 @@
 //! 3. On `explorer.exe` restart, prune ONLY dead HWNDs (`!IsWindow`), reclaim `HWND_TOPMOST`,
 //!    and re-broadcast `TaskbarCreated` after a 1.5s settle delay.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::mem::{size_of, zeroed};
+use std::mem::{offset_of, size_of, zeroed};
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU8, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use windows::core::{w, GUID};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
@@ -25,17 +26,20 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
+use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::Shell::{SHAllocShared, SHFreeShared, SHLockShared, SHUnlockShared};
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-    DrawIconEx, FindWindowExW, GetForegroundWindow, GetMessageW, GetShellWindow,
-    GetWindowThreadProcessId,
-    IsHungAppWindow, IsWindow, PostMessageW, RegisterClassW, RegisterWindowMessageW,
-    SendMessageTimeoutW, SetCursorPos, SetForegroundWindow, SetWindowPos, TranslateMessage, ASFW_ANY, CS_HREDRAW,
-    CS_VREDRAW, DI_NORMAL, HICON, HWND_BROADCAST, HWND_TOPMOST, MSG, SMTO_ABORTIFHUNG,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, WM_CONTEXTMENU, WM_COPYDATA, WM_LBUTTONDBLCLK,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_USER, WNDCLASSW,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    AllowSetForegroundWindow, ChangeWindowMessageFilterEx, CreateWindowExW, DefWindowProcW,
+    DestroyWindow, DispatchMessageW, DrawIconEx, FindWindowExW, FindWindowW, GetForegroundWindow,
+    GetMessageW, GetShellWindow, GetWindowThreadProcessId, IsHungAppWindow, IsWindow, KillTimer,
+    PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SendMessageTimeoutW,
+    SetCursorPos, SetForegroundWindow, SetTimer, SetWindowPos, TranslateMessage, ASFW_ANY,
+    CS_HREDRAW, CS_VREDRAW, DI_NORMAL, EVENT_OBJECT_REORDER, EVENT_OBJECT_SHOW,
+    EVENT_SYSTEM_FOREGROUND, HICON, HWND_BROADCAST, HWND_TOPMOST, MSG, MSGFLT_ALLOW,
+    SMTO_ABORTIFHUNG, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, WINEVENT_OUTOFCONTEXT,
+    WINEVENT_SKIPOWNPROCESS, WM_CLOSE, WM_CONTEXTMENU, WM_COPYDATA, WM_LBUTTONDBLCLK,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_TIMER, WM_USER,
+    WM_WINDOWPOSCHANGED, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::event_bus::EventSender;
@@ -53,10 +57,16 @@ const NIM_MODIFY: u32 = 1;
 const NIM_DELETE: u32 = 2;
 const NIM_SETVERSION: u32 = 4;
 
+const WM_REFRESH_TRAY: u32 = WM_USER + 1;
+const TIMER_WATCHDOG: usize = 1;
+const WATCHDOG_INTERVAL_MS: u32 = 1500;
+const ZORDER_RECOVERY_COOLDOWN: Duration = Duration::from_secs(5);
+
 const NIF_MESSAGE: u32 = 0x01;
 const NIF_ICON: u32 = 0x02;
 const NIF_TIP: u32 = 0x04;
 const NIF_STATE: u32 = 0x08;
+const NIF_GUID: u32 = 0x20;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -85,13 +95,71 @@ struct ShellTrayDataHeader {
     dwMessage: u32,
 }
 
-static TRAY_MAP: OnceLock<Mutex<HashMap<(usize, u32), TrayIconInfo>>> = OnceLock::new();
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum TrayKey {
+    Guid(u128),
+    HwndUid(usize, u32),
+}
+
+#[derive(Clone, Debug)]
+struct TrayEntry {
+    guid: Option<u128>,
+    info: TrayIconInfo,
+}
+
+#[derive(Default)]
+struct BroadcastLimiter {
+    last_broadcast: Option<Instant>,
+}
+
+impl BroadcastLimiter {
+    const fn new() -> Self {
+        Self { last_broadcast: None }
+    }
+
+    fn allow_at(&mut self, now: Instant, cooldown: Duration) -> bool {
+        match self.last_broadcast {
+            Some(prev) if now.saturating_duration_since(prev) < cooldown => false,
+            _ => {
+                self.last_broadcast = Some(now);
+                true
+            }
+        }
+    }
+
+    fn mark(&mut self, now: Instant) {
+        self.last_broadcast = Some(now);
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct ExplorerHooks {
+    pid: u32,
+    fg: isize,
+    obj: isize,
+}
+
+thread_local! {
+    static EXPLORER_HOOKS: Cell<ExplorerHooks> = const { Cell::new(ExplorerHooks { pid: 0, fg: 0, obj: 0 }) };
+    static IN_ZORDER_CHECK: Cell<bool> = const { Cell::new(false) };
+}
+
+struct BoolGuard<'a>(&'a Cell<bool>);
+
+impl Drop for BoolGuard<'_> {
+    fn drop(&mut self) {
+        self.0.set(false);
+    }
+}
+
+static TRAY_MAP: OnceLock<Mutex<HashMap<TrayKey, TrayEntry>>> = OnceLock::new();
 static TRAY_SENDER: OnceLock<EventSender> = OnceLock::new();
 static WM_TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 static EXPLORER_HWND: AtomicIsize = AtomicIsize::new(0);
 static PROXY_HWND: AtomicIsize = AtomicIsize::new(0);
-static SELF_BROADCASTING: AtomicBool = AtomicBool::new(false);
+static SELF_BROADCAST_DEPTH: AtomicU32 = AtomicU32::new(0);
 static TRAY_COPYDATA_COUNT: AtomicU32 = AtomicU32::new(0);
+static ZORDER_LIMITER: Mutex<BroadcastLimiter> = Mutex::new(BroadcastLimiter::new());
 // A full event queue must not make a dropped update look like a duplicate
 // on the next tray message.
 static TRAY_RETRY: AtomicBool = AtomicBool::new(false);
@@ -101,8 +169,346 @@ pub fn tray_debug_counts() -> (u32, usize) {
     (TRAY_COPYDATA_COUNT.load(Ordering::Relaxed), n)
 }
 
-fn map() -> &'static Mutex<HashMap<(usize, u32), TrayIconInfo>> {
+fn map() -> &'static Mutex<HashMap<TrayKey, TrayEntry>> {
     TRAY_MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+#[inline]
+fn sign_extend_handle(raw: u32) -> isize {
+    raw as i32 as isize
+}
+
+#[inline]
+fn should_skip_self_pid(pid: u32, self_pid: u32) -> bool {
+    pid != 0 && pid == self_pid
+}
+
+fn is_self_broadcasting() -> bool {
+    SELF_BROADCAST_DEPTH.load(Ordering::Acquire) > 0
+}
+
+fn allow_zorder_broadcast(now: Instant) -> bool {
+    ZORDER_LIMITER
+        .lock()
+        .map(|mut lim| lim.allow_at(now, ZORDER_RECOVERY_COOLDOWN))
+        .unwrap_or(false)
+}
+
+fn mark_zorder_broadcast(now: Instant) {
+    if let Ok(mut lim) = ZORDER_LIMITER.lock() {
+        lim.mark(now);
+    }
+}
+
+fn broadcast_taskbar_created(wm_tc: u32, clear_after: Duration) {
+    if wm_tc == 0 {
+        return;
+    }
+    SELF_BROADCAST_DEPTH.fetch_add(1, Ordering::AcqRel);
+    let _ = unsafe { PostMessageW(Some(HWND_BROADCAST), wm_tc, WPARAM(0), LPARAM(0)) };
+    let spawned = thread::Builder::new().spawn(move || {
+        thread::sleep(clear_after);
+        SELF_BROADCAST_DEPTH.fetch_sub(1, Ordering::AcqRel);
+    });
+    if spawned.is_err() {
+        SELF_BROADCAST_DEPTH.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn sort_tray_icons(list: &mut [TrayIconInfo]) {
+    list.sort_by_cached_key(|icon| (icon.tooltip.to_lowercase(), icon.uid, icon.hwnd));
+}
+
+fn find_existing_key(
+    map: &HashMap<TrayKey, TrayEntry>,
+    hwnd: usize,
+    uid: u32,
+    guid: Option<u128>,
+) -> Option<TrayKey> {
+    if let Some(g) = guid {
+        let gk = TrayKey::Guid(g);
+        if map.contains_key(&gk) {
+            return Some(gk);
+        }
+        if let Some((&k, _)) = map.iter().find(|(_, e)| e.guid == Some(g)) {
+            return Some(k);
+        }
+    }
+    if hwnd != 0 {
+        let hk = TrayKey::HwndUid(hwnd, uid);
+        if map.contains_key(&hk) {
+            return Some(hk);
+        }
+        // Only fall back to matching a GUID-keyed entry when the incoming packet has no GUID,
+        // so two distinct GUID icons sharing `(hwnd, uID = 0)` never collide.
+        if guid.is_none()
+            && let Some((&k, _)) = map
+                .iter()
+                .find(|(_, e)| e.info.hwnd == hwnd && e.info.uid == uid)
+        {
+            return Some(k);
+        }
+    }
+    None
+}
+
+fn apply_tray_packet<F>(
+    map: &mut HashMap<TrayKey, TrayEntry>,
+    message: u32,
+    raw_nid: &[u8],
+    pid: u32,
+    mut rasterize: F,
+) -> bool
+where
+    F: FnMut(u32) -> Option<(u32, u32, Vec<u8>)>,
+{
+    let tip_start = offset_of!(NotifyIconData32W, szTip);
+    if raw_nid.len() < tip_start {
+        return false;
+    }
+
+    let mut nid: NotifyIconData32W = unsafe { zeroed() };
+    let copy_len = raw_nid.len().min(size_of::<NotifyIconData32W>());
+    unsafe {
+        std::ptr::copy_nonoverlapping(raw_nid.as_ptr(), &mut nid as *mut _ as *mut u8, copy_len);
+    }
+
+    let avail = raw_nid.len();
+    let tip_chars = avail
+        .saturating_sub(tip_start)
+        .min(size_of::<[u16; 128]>())
+        / size_of::<u16>();
+    let has_state = avail >= offset_of!(NotifyIconData32W, dwStateMask) + size_of::<u32>();
+    let has_version = avail >= offset_of!(NotifyIconData32W, uTimeoutOrVersion) + size_of::<u32>();
+    let has_guid = avail >= offset_of!(NotifyIconData32W, guidItem) + size_of::<GUID>();
+
+    let guid = if has_guid && (nid.uFlags & NIF_GUID) != 0 {
+        let g = nid.guidItem.to_u128();
+        (g != 0).then_some(g)
+    } else {
+        None
+    };
+
+    let hwnd = sign_extend_handle(nid.hWnd) as usize;
+    let uid = nid.uID;
+    let existing_key = find_existing_key(map, hwnd, uid, guid);
+
+    match message {
+        NIM_ADD | NIM_MODIFY => {
+            let key = match existing_key {
+                Some(k) => k,
+                None if hwnd != 0 => guid.map(TrayKey::Guid).unwrap_or(TrayKey::HwndUid(hwnd, uid)),
+                None => return false,
+            };
+            let mut changed = false;
+            let entry = map.entry(key).or_insert_with(|| {
+                changed = true;
+                TrayEntry {
+                    guid,
+                    info: TrayIconInfo {
+                        hwnd,
+                        uid,
+                        pid,
+                        callback_msg: 0,
+                        version: 0,
+                        tooltip: String::new(),
+                        hidden: false,
+                        icon_bgra: None,
+                    },
+                }
+            });
+            if let Some(g) = guid {
+                entry.guid = Some(g);
+            }
+            if hwnd != 0 {
+                if entry.info.hwnd != hwnd {
+                    entry.info.hwnd = hwnd;
+                    changed = true;
+                }
+                if entry.info.uid != uid {
+                    entry.info.uid = uid;
+                    changed = true;
+                }
+            }
+            if entry.info.pid == 0 && pid != 0 {
+                entry.info.pid = pid;
+                changed = true;
+            }
+            if (nid.uFlags & NIF_MESSAGE) != 0 {
+                changed |= entry.info.callback_msg != nid.uCallbackMessage;
+                entry.info.callback_msg = nid.uCallbackMessage;
+            }
+            if (nid.uFlags & NIF_ICON) != 0
+                && nid.hIcon != 0
+                && let Some(bmp) = rasterize(nid.hIcon)
+            {
+                changed |= update_icon_pixels(&mut entry.info, bmp);
+            }
+            if (nid.uFlags & NIF_TIP) != 0 && tip_chars > 0 {
+                let tip_slice = &nid.szTip[..tip_chars];
+                let end = tip_slice.iter().position(|&c| c == 0).unwrap_or(tip_slice.len());
+                let tip = String::from_utf16_lossy(&tip_slice[..end]);
+                changed |= entry.info.tooltip != tip;
+                entry.info.tooltip = tip;
+            }
+            if has_state && (nid.uFlags & NIF_STATE) != 0 && (nid.dwStateMask & 1) != 0 {
+                let hidden = (nid.dwState & 1) != 0;
+                changed |= entry.info.hidden != hidden;
+                entry.info.hidden = hidden;
+            }
+            changed
+        }
+        NIM_DELETE => existing_key.and_then(|k| map.remove(&k)).is_some(),
+        NIM_SETVERSION if has_version => {
+            if let Some(k) = existing_key
+                && let Some(entry) = map.get_mut(&k)
+            {
+                let changed = entry.info.version != nid.uTimeoutOrVersion;
+                entry.info.version = nid.uTimeoutOrVersion;
+                changed
+            } else {
+                false
+            }
+        }
+        _ => false,
+    }
+}
+
+fn unhook_explorer_events() {
+    EXPLORER_HOOKS.with(|cell| {
+        let prev = cell.replace(ExplorerHooks::default());
+        unsafe {
+            if prev.fg != 0 {
+                let _ = UnhookWinEvent(HWINEVENTHOOK(prev.fg as *mut _));
+            }
+            if prev.obj != 0 {
+                let _ = UnhookWinEvent(HWINEVENTHOOK(prev.obj as *mut _));
+            }
+        }
+    });
+}
+
+fn sync_explorer_hooks(proxy: HWND) {
+    let exp_pid = explorer_window(proxy)
+        .map(|exp| {
+            let mut pid = 0u32;
+            unsafe {
+                GetWindowThreadProcessId(exp, Some(&mut pid));
+            }
+            pid
+        })
+        .unwrap_or(0);
+
+    let current_pid = EXPLORER_HOOKS.with(|cell| cell.get().pid);
+    if exp_pid == current_pid {
+        return;
+    }
+
+    unhook_explorer_events();
+    if exp_pid == 0 {
+        return;
+    }
+
+    let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
+    let fg = unsafe {
+        SetWinEventHook(
+            EVENT_SYSTEM_FOREGROUND,
+            EVENT_SYSTEM_FOREGROUND,
+            None,
+            Some(win_event_proc),
+            exp_pid,
+            0,
+            flags,
+        )
+    };
+    let obj = unsafe {
+        SetWinEventHook(
+            EVENT_OBJECT_SHOW,
+            EVENT_OBJECT_REORDER,
+            None,
+            Some(win_event_proc),
+            exp_pid,
+            0,
+            flags,
+        )
+    };
+    EXPLORER_HOOKS.with(|cell| {
+        cell.set(ExplorerHooks {
+            pid: exp_pid,
+            fg: fg.0 as isize,
+            obj: obj.0 as isize,
+        });
+    });
+}
+
+fn reclaim_zorder_and_maybe_broadcast(proxy: HWND, wm_tc: u32, allow_broadcast: bool) {
+    if PROXY_STATE.load(Ordering::Acquire) != ACTIVE {
+        return;
+    }
+    if !unsafe { IsWindow(Some(proxy)) }.as_bool() {
+        return;
+    }
+    let entered = IN_ZORDER_CHECK.with(|flag| {
+        if flag.get() {
+            false
+        } else {
+            flag.set(true);
+            true
+        }
+    });
+    if !entered {
+        return;
+    }
+    IN_ZORDER_CHECK.with(|flag| {
+        let _guard = BoolGuard(flag);
+        let Some(top_hwnd) = (unsafe { FindWindowW(w!("Shell_TrayWnd"), None) }).ok() else {
+            return;
+        };
+        if top_hwnd == proxy {
+            return;
+        }
+        // Explorer (or another Shell_TrayWnd) moved above our proxy.
+        sync_explorer_hooks(proxy);
+        unsafe {
+            let _ = SetWindowPos(
+                proxy,
+                Some(HWND_TOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+        // Only re-broadcast on watchdog recovery (not instantaneous WinEvent reclaims)
+        // and only if reclaiming topmost actually succeeded, avoiding taskbar flicker/loops.
+        if allow_broadcast {
+            let verified_top = unsafe { FindWindowW(w!("Shell_TrayWnd"), None) }.ok();
+            if verified_top == Some(proxy) && wm_tc != 0 && allow_zorder_broadcast(Instant::now()) {
+                broadcast_taskbar_created(wm_tc, Duration::from_millis(600));
+            }
+        }
+    });
+}
+
+unsafe extern "system" fn win_event_proc(
+    _hook: HWINEVENTHOOK,
+    event: u32,
+    _hwnd: HWND,
+    _id_object: i32,
+    _id_child: i32,
+    _id_event_thread: u32,
+    _dwms_event_time: u32,
+) {
+    if !matches!(event, EVENT_OBJECT_REORDER | EVENT_OBJECT_SHOW | EVENT_SYSTEM_FOREGROUND) {
+        return;
+    }
+    let proxy = HWND(PROXY_HWND.load(Ordering::Acquire) as *mut _);
+    if proxy.is_invalid() {
+        return;
+    }
+    let wm_tc = WM_TASKBAR_CREATED.load(Ordering::Relaxed);
+    reclaim_zorder_and_maybe_broadcast(proxy, wm_tc, false);
 }
 
 fn is_explorer_process(pid: u32) -> bool {
@@ -173,8 +579,8 @@ pub fn explorer_tray_ready() -> bool {
     find_explorer_tray(HWND::default()).is_some()
 }
 
-fn rasterize_tray_icon(hicon_raw: u32) -> Option<(u32,u32,Vec<u8>)> {
-    rasterize_icon::<64>(HICON(hicon_raw as usize as *mut _))
+fn rasterize_tray_icon(hicon_raw: u32) -> Option<(u32, u32, Vec<u8>)> {
+    rasterize_icon::<64>(HICON(sign_extend_handle(hicon_raw) as *mut _))
 }
 
 /// Keep the source resolution for large application icons; tray tiles use 64px.
@@ -299,12 +705,20 @@ fn publish_snapshot(changed: bool) {
     if let (Ok(mut g), Some(tx)) = (map().lock(), TRAY_SENDER.get()) {
         // Prune dead HWNDs (e.g. crashed apps or old explorer.exe instances)
         let previous_len = g.len();
-        g.retain(|&(h, _), _| unsafe { IsWindow(Some(HWND(h as *mut _))) }.as_bool());
+        g.retain(|_, entry| {
+            entry.info.hwnd != 0
+                && unsafe { IsWindow(Some(HWND(entry.info.hwnd as *mut _))) }.as_bool()
+        });
         if !changed && g.len() == previous_len && !TRAY_RETRY.load(Ordering::Relaxed) {
             return;
         }
-        let mut list: Vec<TrayIconInfo> = g.values().filter(|i| !i.hidden && i.icon_bgra.is_some()).cloned().collect();
-        list.sort_by_cached_key(|icon| (icon.tooltip.to_lowercase(), icon.uid));
+        let mut list: Vec<TrayIconInfo> = g
+            .values()
+            .map(|e| &e.info)
+            .filter(|i| !i.hidden && i.icon_bgra.is_some())
+            .cloned()
+            .collect();
+        sort_tray_icons(&mut list);
         TRAY_RETRY.store(!tx.try_send(ShellEvent::TrayUpdated(list)), Ordering::Relaxed);
     }
 }
@@ -317,11 +731,12 @@ unsafe extern "system" fn tray_wnd_proc(
 ) -> LRESULT {
     let wm_tc = WM_TASKBAR_CREATED.load(Ordering::Relaxed);
     if wm_tc != 0 && msg == wm_tc {
-        if !SELF_BROADCASTING.load(Ordering::Relaxed) {
+        if !is_self_broadcasting() {
             // Explorer restarted! Re-discover Explorer, reclaim top Z-order, preserve living icons!
             if let Some(exp) = find_explorer_tray(hwnd) {
                 EXPLORER_HWND.store(exp.0 as isize, Ordering::Relaxed);
             }
+            sync_explorer_hooks(hwnd);
             unsafe {
                 let _ = SetWindowPos(
                     hwnd,
@@ -340,28 +755,74 @@ unsafe extern "system" fn tray_wnd_proc(
             // Schedule a delayed settle re-broadcast so newly restarted Explorer & apps synchronize
             thread::spawn(move || {
                 thread::sleep(Duration::from_millis(1500));
-                let p = HWND(PROXY_HWND.load(Ordering::Relaxed) as *mut _);
+                let p = HWND(PROXY_HWND.load(Ordering::Acquire) as *mut _);
                 if unsafe { IsWindow(Some(p)) }.as_bool() {
                     if let Some(exp) = find_explorer_tray(p) {
                         EXPLORER_HWND.store(exp.0 as isize, Ordering::Relaxed);
                     }
                     unsafe {
-                        let _ = SetWindowPos(p, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                        let _ = SetWindowPos(
+                            p,
+                            Some(HWND_TOPMOST),
+                            0,
+                            0,
+                            0,
+                            0,
+                            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                        );
                     }
-                    SELF_BROADCASTING.store(true, Ordering::Relaxed);
-                    let _ = unsafe { PostMessageW(Some(HWND_BROADCAST), wm_tc, WPARAM(0), LPARAM(0)) };
-                    thread::sleep(Duration::from_millis(300));
-                    SELF_BROADCASTING.store(false, Ordering::Relaxed);
+                    mark_zorder_broadcast(Instant::now());
+                    broadcast_taskbar_created(wm_tc, Duration::from_millis(300));
                 }
             });
         }
         return LRESULT(0);
     }
 
-    if msg == windows::Win32::UI::WindowsAndMessaging::WM_CLOSE {
+    if msg == WM_REFRESH_TRAY {
+        sync_explorer_hooks(hwnd);
+        if let Some(exp) = find_explorer_tray(hwnd) {
+            EXPLORER_HWND.store(exp.0 as isize, Ordering::Relaxed);
+        }
+        unsafe {
+            let _ = SetWindowPos(
+                hwnd,
+                Some(HWND_TOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+        publish_snapshot(false);
+        if wm_tc != 0 {
+            mark_zorder_broadcast(Instant::now());
+            broadcast_taskbar_created(wm_tc, Duration::from_millis(600));
+        }
+        return LRESULT(0);
+    }
+
+    if msg == WM_TIMER && wparam.0 == TIMER_WATCHDOG {
+        sync_explorer_hooks(hwnd);
+        reclaim_zorder_and_maybe_broadcast(hwnd, wm_tc, true);
+        publish_snapshot(false);
+        return LRESULT(0);
+    }
+
+    if msg == WM_WINDOWPOSCHANGED {
+        reclaim_zorder_and_maybe_broadcast(hwnd, wm_tc, false);
+        return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+    }
+
+    if msg == WM_CLOSE {
+        unsafe {
+            let _ = KillTimer(Some(hwnd), TIMER_WATCHDOG);
+        }
+        unhook_explorer_events();
         unsafe {
             let _ = DestroyWindow(hwnd);
-            windows::Win32::UI::WindowsAndMessaging::PostQuitMessage(0);
+            PostQuitMessage(0);
         }
         return LRESULT(0);
     }
@@ -374,82 +835,47 @@ unsafe extern "system" fn tray_wnd_proc(
         let cds = unsafe { std::ptr::read_unaligned(lparam.0 as *const COPYDATASTRUCT) };
         if cds.dwData == 1
             && !cds.lpData.is_null()
-            && cds.cbData as usize >= size_of::<ShellTrayDataHeader>() + 24
+            && cds.cbData as usize >= size_of::<ShellTrayDataHeader>() + offset_of!(NotifyIconData32W, szTip)
         {
             let hdr = unsafe { std::ptr::read_unaligned(cds.lpData as *const ShellTrayDataHeader) };
             if hdr.dwSignature == SHELL_TRAY_SIGNATURE {
-                let mut nid: NotifyIconData32W = unsafe { zeroed() };
                 let avail = cds.cbData as usize - size_of::<ShellTrayDataHeader>();
-                let copy_len = avail.min(size_of::<NotifyIconData32W>());
-                unsafe {
-                    let src = (cds.lpData as *const u8).add(size_of::<ShellTrayDataHeader>());
-                    std::ptr::copy_nonoverlapping(src, &mut nid as *mut _ as *mut u8, copy_len);
-                }
-                let key = (nid.hWnd as usize, nid.uID);
+                let raw_nid = unsafe {
+                    std::slice::from_raw_parts(
+                        (cds.lpData as *const u8).add(size_of::<ShellTrayDataHeader>()),
+                        avail,
+                    )
+                };
+                let hwnd_raw = unsafe {
+                    std::ptr::read_unaligned(
+                        raw_nid.as_ptr().add(offset_of!(NotifyIconData32W, hWnd)) as *const u32,
+                    )
+                };
+                let icon_hwnd = HWND(sign_extend_handle(hwnd_raw) as *mut _);
                 let mut pid = 0u32;
-                unsafe {
-                    GetWindowThreadProcessId(HWND(nid.hWnd as usize as *mut _), Some(&mut pid));
-                }
-                let mut changed = false;
-                if let Ok(mut g) = map().lock() {
-                    match hdr.dwMessage {
-                        NIM_ADD | NIM_MODIFY => {
-                            let entry = g.entry(key).or_insert_with(|| {
-                                changed = true;
-                                TrayIconInfo {
-                                    hwnd: nid.hWnd as usize,
-                                    uid: nid.uID,
-                                    pid,
-                                    callback_msg: 0,
-                                    version: 0,
-                                    tooltip: String::new(),
-                                    hidden: false,
-                                    icon_bgra: None,
-                                }
-                            });
-                            if entry.pid == 0 && pid != 0 {
-                                entry.pid = pid;
-                                changed = true;
-                            }
-                            if (nid.uFlags & NIF_MESSAGE) != 0 {
-                                changed |= entry.callback_msg != nid.uCallbackMessage;
-                                entry.callback_msg = nid.uCallbackMessage;
-                            }
-                            if (nid.uFlags & NIF_ICON) != 0
-                                && nid.hIcon != 0
-                                && let Some(bmp) = rasterize_tray_icon(nid.hIcon)
-                            {
-                                changed |= update_icon_pixels(entry, bmp);
-                            }
-                            if (nid.uFlags & NIF_TIP) != 0 {
-                                let end = nid.szTip.iter().position(|&c| c == 0).unwrap_or(nid.szTip.len());
-                                let tip = String::from_utf16_lossy(&nid.szTip[..end]);
-                                changed |= entry.tooltip != tip;
-                                entry.tooltip = tip;
-                            }
-                            if (nid.uFlags & NIF_STATE) != 0 && (nid.dwStateMask & 1) != 0 {
-                                let hidden = (nid.dwState & 1) != 0;
-                                changed |= entry.hidden != hidden;
-                                entry.hidden = hidden;
-                            }
-                        }
-                        NIM_DELETE => {
-                            changed = g.remove(&key).is_some();
-                        }
-                        NIM_SETVERSION => {
-                            if let Some(entry) = g.get_mut(&key) {
-                                changed = entry.version != nid.uTimeoutOrVersion;
-                                entry.version = nid.uTimeoutOrVersion;
-                            }
-                        }
-                        _ => {}
+                if !icon_hwnd.is_invalid() {
+                    unsafe {
+                        GetWindowThreadProcessId(icon_hwnd, Some(&mut pid));
                     }
                 }
-                if changed
-                    || matches!(hdr.dwMessage, NIM_ADD | NIM_MODIFY)
-                    || TRAY_RETRY.load(Ordering::Relaxed)
-                {
-                    publish_snapshot(changed);
+                // Skip Caelestia's own tray icon in TRAY_MAP, but still forward to Explorer below.
+                if !should_skip_self_pid(pid, std::process::id()) {
+                    let mut changed = false;
+                    if let Ok(mut g) = map().lock() {
+                        changed = apply_tray_packet(
+                            &mut g,
+                            hdr.dwMessage,
+                            raw_nid,
+                            pid,
+                            rasterize_tray_icon,
+                        );
+                    }
+                    if changed
+                        || matches!(hdr.dwMessage, NIM_ADD | NIM_MODIFY)
+                        || TRAY_RETRY.load(Ordering::Relaxed)
+                    {
+                        publish_snapshot(changed);
+                    }
                 }
             }
         }
@@ -662,6 +1088,10 @@ pub fn spawn_tray_service(sender: EventSender) {
                 return;
             }
             unsafe {
+                let _ = ChangeWindowMessageFilterEx(proxy, WM_COPYDATA, MSGFLT_ALLOW, None);
+                if wm_tc != 0 {
+                    let _ = ChangeWindowMessageFilterEx(proxy, wm_tc, MSGFLT_ALLOW, None);
+                }
                 let _ = SetWindowPos(
                     proxy,
                     Some(HWND_TOPMOST),
@@ -671,15 +1101,15 @@ pub fn spawn_tray_service(sender: EventSender) {
                     0,
                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
                 );
+                let _ = SetTimer(Some(proxy), TIMER_WATCHDOG, WATCHDOG_INTERVAL_MS, None);
             }
+            sync_explorer_hooks(proxy);
+            // Immediately prune any icons whose windows died while the proxy was stopped.
+            publish_snapshot(true);
 
             // Broadcast TaskbarCreated once to capture all existing tray apps
-            SELF_BROADCASTING.store(true, Ordering::Relaxed);
-            let _ = unsafe { PostMessageW(Some(HWND_BROADCAST), wm_tc, WPARAM(0), LPARAM(0)) };
-            thread::spawn(|| {
-                thread::sleep(Duration::from_millis(600));
-                SELF_BROADCASTING.store(false, Ordering::Relaxed);
-            });
+            mark_zorder_broadcast(Instant::now());
+            broadcast_taskbar_created(wm_tc, Duration::from_millis(600));
 
             // Blocking Win32 message loop — 0% CPU when idle!
             let mut msg = MSG::default();
@@ -688,11 +1118,35 @@ pub fn spawn_tray_service(sender: EventSender) {
                     let _ = TranslateMessage(&msg);
                     DispatchMessageW(&msg);
                 }
+                let _ = KillTimer(Some(proxy), TIMER_WATCHDOG);
+            }
+            unhook_explorer_events();
+            unsafe {
                 let _ = DestroyWindow(proxy);
             }
             PROXY_HWND.store(0, Ordering::Release);
         })
         .ok();
+}
+
+pub fn is_tray_service_active() -> bool {
+    matches!(PROXY_STATE.load(Ordering::Acquire), STARTING | ACTIVE)
+}
+
+pub fn refresh_tray_icons() {
+    if PROXY_STATE.load(Ordering::Acquire) != ACTIVE {
+        return;
+    }
+    let raw = PROXY_HWND.load(Ordering::Acquire);
+    let hwnd = HWND(raw as *mut _);
+    if hwnd.is_invalid() {
+        return;
+    }
+    unsafe {
+        if IsWindow(Some(hwnd)).as_bool() {
+            let _ = PostMessageW(Some(hwnd), WM_REFRESH_TRAY, WPARAM(0), LPARAM(0));
+        }
+    }
 }
 
 /// Keep the handle published until the window is gone, even on timeout.
@@ -706,12 +1160,7 @@ pub fn stop_tray_service() -> bool {
     let hwnd = HWND(raw as *mut _);
     unsafe {
         if IsWindow(Some(hwnd)).as_bool() {
-            let _ = PostMessageW(
-                Some(hwnd),
-                windows::Win32::UI::WindowsAndMessaging::WM_CLOSE,
-                WPARAM(0),
-                LPARAM(0),
-            );
+            let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
         }
     }
     for _ in 0..30 {
@@ -788,4 +1237,229 @@ fn late_tray_start_cannot_overlap_replacement() {
     assert!(ProxySlot::acquire(&state).is_none());
     drop(second);
     assert_eq!(cancel_start(&state), IDLE);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn nid_bytes(nid: &NotifyIconData32W, len: usize) -> Vec<u8> {
+        let full = unsafe {
+            std::slice::from_raw_parts(
+                nid as *const NotifyIconData32W as *const u8,
+                size_of::<NotifyIconData32W>(),
+            )
+        };
+        full[..len.min(full.len())].to_vec()
+    }
+
+    fn set_tip(nid: &mut NotifyIconData32W, tip: &str) {
+        nid.szTip.fill(0);
+        for (dst, ch) in nid.szTip.iter_mut().zip(tip.encode_utf16()) {
+            *dst = ch;
+        }
+    }
+
+    #[test]
+    fn nif_guid_add_modify_delete_and_shared_hwnd_uid() {
+        let mut g = HashMap::new();
+        let g1 = GUID::from_u128(0x1111_2222_3333_4444_5555_6666_7777_8888);
+        let g2 = GUID::from_u128(0xAAAA_BBBB_CCCC_DDDD_EEEE_FFFF_0000_1111);
+
+        let mut n1: NotifyIconData32W = unsafe { zeroed() };
+        n1.cbSize = size_of::<NotifyIconData32W>() as u32;
+        n1.hWnd = 0x1001;
+        n1.uID = 0;
+        n1.uFlags = NIF_TIP | NIF_GUID | NIF_MESSAGE;
+        n1.uCallbackMessage = 0x8001;
+        n1.guidItem = g1;
+        set_tip(&mut n1, "First");
+        assert!(apply_tray_packet(&mut g, NIM_ADD, &nid_bytes(&n1, size_of::<NotifyIconData32W>()), 42, |_| None));
+
+        let mut n2 = n1;
+        n2.guidItem = g2;
+        n2.uCallbackMessage = 0x8002;
+        set_tip(&mut n2, "Second");
+        assert!(apply_tray_packet(&mut g, NIM_ADD, &nid_bytes(&n2, size_of::<NotifyIconData32W>()), 42, |_| None));
+        assert_eq!(g.len(), 2);
+
+        // Modify by GUID alone (hWnd = 0, uID = 0) preserves hwnd and updates tooltip.
+        let mut mod_n1: NotifyIconData32W = unsafe { zeroed() };
+        mod_n1.uFlags = NIF_TIP | NIF_GUID;
+        mod_n1.guidItem = g1;
+        set_tip(&mut mod_n1, "First Updated");
+        assert!(apply_tray_packet(
+            &mut g,
+            NIM_MODIFY,
+            &nid_bytes(&mod_n1, size_of::<NotifyIconData32W>()),
+            0,
+            |_| None
+        ));
+        let e1 = g.get(&TrayKey::Guid(g1.to_u128())).unwrap();
+        assert_eq!(e1.info.hwnd, 0x1001);
+        assert_eq!(e1.info.tooltip, "First Updated");
+        assert_eq!(g.get(&TrayKey::Guid(g2.to_u128())).unwrap().info.tooltip, "Second");
+
+        // Unknown GUID with hWnd = 0 on NIM_MODIFY must not insert a ghost entry.
+        let mut ghost: NotifyIconData32W = unsafe { zeroed() };
+        ghost.uFlags = NIF_TIP | NIF_GUID;
+        ghost.guidItem = GUID::from_u128(0x9999);
+        set_tip(&mut ghost, "Ghost");
+        assert!(!apply_tray_packet(
+            &mut g,
+            NIM_MODIFY,
+            &nid_bytes(&ghost, size_of::<NotifyIconData32W>()),
+            0,
+            |_| None
+        ));
+        assert_eq!(g.len(), 2);
+
+        // Delete by GUID alone leaves sibling sharing (hwnd, uID = 0) intact.
+        let mut del_n1: NotifyIconData32W = unsafe { zeroed() };
+        del_n1.uFlags = NIF_GUID;
+        del_n1.guidItem = g1;
+        assert!(apply_tray_packet(
+            &mut g,
+            NIM_DELETE,
+            &nid_bytes(&del_n1, size_of::<NotifyIconData32W>()),
+            0,
+            |_| None
+        ));
+        assert_eq!(g.len(), 1);
+        assert!(g.contains_key(&TrayKey::Guid(g2.to_u128())));
+    }
+
+    #[test]
+    fn non_guid_and_guid_interop_and_sign_extension() {
+        let mut g = HashMap::new();
+        let guid = GUID::from_u128(0xDEAD_BEEF_1234_5678_9ABC_DEF0_1122_3344);
+
+        // Legacy add without GUID with high-bit 32-bit wire handle.
+        let mut add: NotifyIconData32W = unsafe { zeroed() };
+        add.hWnd = 0xFFFF_0010;
+        add.uID = 7;
+        add.uFlags = NIF_TIP;
+        set_tip(&mut add, "Legacy");
+        assert!(apply_tray_packet(&mut g, NIM_ADD, &nid_bytes(&add, 152), 99, |_| None));
+        let expected_hwnd = (0xFFFF_0010u32 as i32 as isize) as usize;
+        assert_eq!(expected_hwnd, 0xFFFF_FFFF_FFFF_0010usize);
+        assert_eq!(g.get(&TrayKey::HwndUid(expected_hwnd, 7)).unwrap().info.tooltip, "Legacy");
+
+        // Update same icon with NIF_GUID attaches GUID.
+        let mut upd = add;
+        upd.uFlags = NIF_TIP | NIF_GUID;
+        upd.guidItem = guid;
+        set_tip(&mut upd, "Upgraded");
+        assert!(apply_tray_packet(
+            &mut g,
+            NIM_MODIFY,
+            &nid_bytes(&upd, size_of::<NotifyIconData32W>()),
+            99,
+            |_| None
+        ));
+        assert_eq!(g.len(), 1);
+        let entry = g.get(&TrayKey::HwndUid(expected_hwnd, 7)).unwrap();
+        assert_eq!(entry.guid, Some(guid.to_u128()));
+        assert_eq!(entry.info.tooltip, "Upgraded");
+
+        // Subsequent delete by GUID alone removes it.
+        let mut del: NotifyIconData32W = unsafe { zeroed() };
+        del.uFlags = NIF_GUID;
+        del.guidItem = guid;
+        assert!(apply_tray_packet(
+            &mut g,
+            NIM_DELETE,
+            &nid_bytes(&del, size_of::<NotifyIconData32W>()),
+            0,
+            |_| None
+        ));
+        assert!(g.is_empty());
+    }
+
+    #[test]
+    fn short_legacy_payloads_bounds_check_tail_fields() {
+        let mut g = HashMap::new();
+        // Too short (< 24 bytes) is rejected cleanly.
+        assert!(!apply_tray_packet(&mut g, NIM_ADD, &[0u8; 20], 10, |_| None));
+        assert!(g.is_empty());
+
+        // V1-sized payload (152 bytes = 24-byte header + 64 UTF-16 szTip chars):
+        // tail flags (NIF_STATE | NIF_GUID) must be ignored safely.
+        let mut nid: NotifyIconData32W = unsafe { zeroed() };
+        nid.hWnd = 0x2002;
+        nid.uID = 3;
+        nid.uFlags = NIF_TIP | NIF_STATE | NIF_GUID;
+        nid.dwState = 1;
+        nid.dwStateMask = 1;
+        nid.guidItem = GUID::from_u128(0xABCD);
+        nid.uTimeoutOrVersion = 4;
+        set_tip(&mut nid, "OldApp");
+        let short = nid_bytes(&nid, offset_of!(NotifyIconData32W, szTip) + 64 * 2);
+        assert!(apply_tray_packet(&mut g, NIM_ADD, &short, 10, |_| None));
+        let entry = g.get(&TrayKey::HwndUid(0x2002, 3)).expect("stored under HwndUid");
+        assert_eq!(entry.guid, None);
+        assert!(!entry.info.hidden);
+        assert_eq!(entry.info.tooltip, "OldApp");
+
+        // NIM_SETVERSION with payload shorter than uTimeoutOrVersion end is ignored.
+        let short_ver = nid_bytes(&nid, offset_of!(NotifyIconData32W, uTimeoutOrVersion));
+        assert!(!apply_tray_packet(&mut g, NIM_SETVERSION, &short_ver, 10, |_| None));
+        assert_eq!(g.get(&TrayKey::HwndUid(0x2002, 3)).unwrap().info.version, 0);
+
+        // Full NIM_SETVERSION updates version.
+        let full_ver = nid_bytes(&nid, offset_of!(NotifyIconData32W, uTimeoutOrVersion) + 4);
+        assert!(apply_tray_packet(&mut g, NIM_SETVERSION, &full_ver, 10, |_| None));
+        assert_eq!(g.get(&TrayKey::HwndUid(0x2002, 3)).unwrap().info.version, 4);
+    }
+
+    #[test]
+    fn self_pid_filter_skips_own_process_only() {
+        assert!(should_skip_self_pid(1234, 1234));
+        assert!(!should_skip_self_pid(5678, 1234));
+        assert!(!should_skip_self_pid(0, 1234));
+    }
+
+    #[test]
+    fn broadcast_limiter_enforces_cooldown() {
+        let mut lim = BroadcastLimiter::new();
+        let t0 = Instant::now();
+        let cd = Duration::from_secs(5);
+        assert!(lim.allow_at(t0, cd));
+        assert!(!lim.allow_at(t0 + Duration::from_millis(4999), cd));
+        assert!(lim.allow_at(t0 + Duration::from_secs(5), cd));
+    }
+
+    #[test]
+    fn sort_tray_icons_is_deterministic_across_ties() {
+        let mk = |tooltip: &str, uid: u32, hwnd: usize| TrayIconInfo {
+            hwnd,
+            uid,
+            pid: 1,
+            callback_msg: 0,
+            version: 0,
+            tooltip: tooltip.into(),
+            hidden: false,
+            icon_bgra: None,
+        };
+        let mut list = vec![
+            mk("beta", 1, 20),
+            mk("", 0, 50),
+            mk("", 0, 10),
+            mk("Alpha", 2, 5),
+            mk("alpha", 1, 99),
+        ];
+        sort_tray_icons(&mut list);
+        let order: Vec<(&str, u32, usize)> =
+            list.iter().map(|i| (i.tooltip.as_str(), i.uid, i.hwnd)).collect();
+        assert_eq!(
+            order,
+            vec![
+                ("", 0, 10),
+                ("", 0, 50),
+                ("alpha", 1, 99),
+                ("Alpha", 2, 5),
+                ("beta", 1, 20),
+            ]
+        );
+    }
 }

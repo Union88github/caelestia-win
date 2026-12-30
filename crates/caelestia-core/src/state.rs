@@ -392,6 +392,18 @@ pub enum PopoutKind {
     Notifications,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShellControlCommand {
+    ToggleBar,
+    ShowBar,
+    HideBar,
+    WakeIfHidden,
+    Restart,
+    Exit,
+    RefreshTray,
+    OpenSettings,
+}
+
 #[derive(Clone, Debug)]
 pub enum ShellEvent {
     /// Lyrics for a track, or `None` when there are none (`failed` is true on transient/parse error).
@@ -418,6 +430,7 @@ pub enum ShellEvent {
     WindowPreviewReady(WindowPreview),
     FullscreenChanged { monitor_device: String, is_fullscreen: bool },
     HotkeyTriggered(String),
+    ControlCommand(ShellControlCommand),
     ClockTick,
     ExplorerRestarted,
 }

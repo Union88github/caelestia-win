@@ -516,7 +516,9 @@ pub fn draw_session_panel(
     start(dc, offset);
     let p = &layered(snap);
     let ui = Panel::new(dc, fonts, p, r(0., 0., w, h), scale);
-    let w = ui.width();
+    let (w, h) = (ui.width(), ui.height());
+    let compact = h < 410.;
+
     ui.title(r(24., 15., w - 48., 26.), "Session")?;
     let awake = r(12., 46., w - 24., 42.);
     let hot = hover.at(hits.len());
@@ -526,20 +528,61 @@ pub fn draw_session_panel(
     ui.text(r(58., awake.y, w - 122., awake.h), "Keep awake", 13., p.on_surface, DWRITE_TEXT_ALIGNMENT_LEADING, true)?;
     ui.switch(r(w - 62., 56., 40., 22.), switch, hot)?;
     hits.push(PanelHitRegion { rect: ui.px(awake), action: PanelClickAction::KeepAwake });
+
     ui.line(24., 96., w - 48.)?;
-    let items = [
-        ("lock", "Lock", "lock"), ("bedtime", "Sleep", "sleep"), ("logout", "Sign out", "logout"),
-        ("restart_alt", "Restart", "reboot"), ("power_settings_new", "Shut down", "shutdown"),
+    ui.text(r(16., 102., w - 32., 14.), "CAELESTIA BAR", 9.5, p.on_surface_variant.with_alpha(0.78), DWRITE_TEXT_ALIGNMENT_LEADING, true)?;
+
+    let bar_actions = [
+        ("visibility_off", "Hide bar", PanelClickAction::ToggleBar, false),
+        ("refresh", "Restart", PanelClickAction::RestartShell, false),
+        ("close", "Exit", PanelClickAction::ExitShell, true),
     ];
-    let row = (ui.height() - 135.) / 5.;
+    let gap = 6.;
+    let bar_y = 118.;
+    let bar_h = if compact { 44. } else { 52. };
+    let tile_w = (w - 24. - gap * 2.) / 3.;
+    for (i, (icon, label, action, is_exit)) in bar_actions.into_iter().enumerate() {
+        let tx = 12. + i as f32 * (tile_w + gap);
+        let tile = r(tx, bar_y, tile_w, bar_h);
+        let accent = if is_exit { p.error } else { p.primary };
+        let base_bg = if is_exit { p.error.with_alpha(0.08) } else { p.surface_container };
+        ui.fill(tile, 12., base_bg)?;
+        ui.fill(tile, 12., accent.with_alpha(0.16 * hover.at(hits.len())))?;
+        let (icon_y, icon_h, icon_sz, lbl_y, lbl_h, lbl_sz) = if compact {
+            (bar_y + 4., 18., 17., bar_y + 23., 17., 10.0)
+        } else {
+            (bar_y + 7., 20., 18., bar_y + 28., 18., 10.5)
+        };
+        ui.icon(r(tx, icon_y, tile_w, icon_h), icon, icon_sz, accent)?;
+        ui.text(r(tx + 2., lbl_y, tile_w - 4., lbl_h), label, lbl_sz, if is_exit { p.error } else { p.on_surface }, DWRITE_TEXT_ALIGNMENT_CENTER, true)?;
+        hits.push(PanelHitRegion { rect: ui.px(tile), action });
+    }
+
+    let pc_div_y = bar_y + bar_h + 9.;
+    ui.line(24., pc_div_y, w - 48.)?;
+    let pc_label_y = pc_div_y + 5.;
+    ui.text(r(16., pc_label_y, w - 32., 14.), "WINDOWS", 9.5, p.on_surface_variant.with_alpha(0.78), DWRITE_TEXT_ALIGNMENT_LEADING, true)?;
+
+    let items = [
+        ("lock", "Lock", "lock"),
+        ("bedtime", "Sleep", "sleep"),
+        ("logout", "Sign out", "logout"),
+        ("restart_alt", "Restart PC", "reboot"),
+        ("power_settings_new", "Shut down", "shutdown"),
+    ];
+    let list_top = pc_label_y + 16.;
+    let sep_gap = if compact { 10. } else { 14. };
+    let row = ((h - list_top - 10. - sep_gap) / 5.).max(28.);
     for (i, (icon, label, action)) in items.into_iter().enumerate() {
-        let y = 104. + i as f32 * row + if i >= 3 { 16. } else { 0. };
-        if i == 3 { ui.line(24., y - 9., w - 48.)?; }
+        let y = list_top + i as f32 * row + if i >= 3 { sep_gap } else { 0. };
+        if i == 3 {
+            ui.line(24., y - sep_gap * 0.5, w - 48.)?;
+        }
         let rect = r(12., y, w - 24., row - 2.);
         let color = if i == 4 { p.error } else { p.primary };
         ui.fill(rect, 14., color.with_alpha(0.14 * hover.at(hits.len())))?;
-        ui.icon(r(24., y, 26., rect.h), icon, 21., color)?;
-        ui.text(r(64., y, w - 80., rect.h), label, 14., if i == 4 { color } else { p.on_surface }, DWRITE_TEXT_ALIGNMENT_LEADING, true)?;
+        ui.icon(r(24., y, 26., rect.h), icon, if compact { 19. } else { 21. }, color)?;
+        ui.text(r(64., y, w - 80., rect.h), label, if compact { 13. } else { 14. }, if i == 4 { color } else { p.on_surface }, DWRITE_TEXT_ALIGNMENT_LEADING, true)?;
         hits.push(PanelHitRegion { rect: ui.px(rect), action: PanelClickAction::SessionAction(action) });
     }
     Ok(())

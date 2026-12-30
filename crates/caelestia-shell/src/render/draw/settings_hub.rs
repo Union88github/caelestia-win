@@ -30,6 +30,7 @@ pub struct SettingsHubState {
     pub max_scroll_px: f32,  // updated each draw pass
     pub hovered: Option<usize>,
     pub saved_flash: f32,    // 0..1 "Saved" badge opacity
+    pub bar_enabled: bool,
     pub viz_preview: bar_visualizer::VizAnimState,
     pub ws_anim_trail: caelestia_core::anim::WorkspaceTrailAnim,
     ws_anim_step_idx: usize,
@@ -59,6 +60,7 @@ impl Default for SettingsHubState {
             max_scroll_px: 0.0,
             hovered: None,
             saved_flash: 0.0,
+            bar_enabled: true,
             viz_preview: bar_visualizer::preview_snapshot_state(12, 1.15, None),
             ws_anim_trail,
             ws_anim_step_idx: 2,
@@ -723,7 +725,7 @@ pub fn draw_settings_hub(
             2 => draw_page_visualizer(&scroll_ctx, content_x, start_y, content_w, snap, &state.viz_preview, hits),
             3 => draw_page_modules(&scroll_ctx, content_x, start_y, content_w, snap.config, hits),
             4 => draw_page_theme(&scroll_ctx, content_x, start_y, content_w, snap.config, hits),
-            5 => draw_page_behavior(&scroll_ctx, content_x, start_y, content_w, snap.config, snap.startup_enabled, hits),
+            5 => draw_page_behavior(&scroll_ctx, content_x, start_y, content_w, snap.config, snap.startup_enabled, state.bar_enabled, hits),
             _ => draw_page_about(&scroll_ctx, content_x, start_y, content_w, snap),
         };
         dc.PopAxisAlignedClip();
@@ -768,10 +770,10 @@ fn page_content_height(section: usize) -> f32 {
         3 => 234.0 + 14.0 + 214.0 + 14.0 + 356.0,
         // Theme & Glass: theme card (202) + gap (14) + glass card (260) + gap (14) + geometry card (218)
         4 => 202.0 + 14.0 + 260.0 + 14.0 + 218.0,
-        // Behavior: interaction card (244) + gap (14) + media card (108) + gap (14) + utility card (106)
-        5 => 244.0 + 14.0 + 108.0 + 14.0 + 106.0,
-        // About: hero (130) + gap (16) + 2x2 hw cards (2*92+12) + gap (16) + shortcuts card (166)
-        _ => 130.0 + 16.0 + 196.0 + 16.0 + 166.0,
+        // Behavior: bar card (166) + gap (14) + interaction card (244) + gap (14) + media card (108) + gap (14) + utility card (106)
+        5 => 166.0 + 14.0 + 244.0 + 14.0 + 108.0 + 14.0 + 106.0,
+        // About: hero (130) + gap (16) + 2x2 hw cards (2*92+12) + gap (16) + shortcuts card (202)
+        _ => 130.0 + 16.0 + 196.0 + 16.0 + 202.0,
     }
 }
 
@@ -1914,9 +1916,34 @@ fn draw_page_behavior(
     w: f32,
     cfg: &ShellConfig,
     startup_enabled: bool,
+    bar_enabled: bool,
     hits: &mut Vec<PanelHitRegion>,
 ) -> Result<()> {
-    // 1. Interaction & Startup.
+    // 1. Caelestia Bar controls card.
+    let bar_card = r(x, y, w, 166.0);
+    ctx.card(bar_card, 18.0)?;
+    let by = ctx.card_header(x + 18.0, y + 16.0, w - 36.0, "dock_to_left", "Caelestia Bar", Some("Turn the bar on or off, refresh tray icons, restart, or exit the shell"))?;
+    ctx.toggle_row(
+        r(x + 18.0, by, w - 36.0, 44.0),
+        "Desktop bar",
+        Some("Turn the bar on or off without quitting (Alt+Shift+B or Windows tray icon)"),
+        bar_enabled,
+        PanelClickAction::ToggleBar,
+        hits,
+    )?;
+    ctx.line(x + 18.0, by + 48.0, w - 36.0, ctx.p.outline_variant.with_alpha(0.2))?;
+    let act_gap = 10.0;
+    let act_w = (w - 36.0 - act_gap * 2.0) / 3.0;
+    let act_y = by + 56.0;
+    let refresh_btn = r(x + 18.0, act_y, act_w, 38.0);
+    ctx.action_button(refresh_btn, 12.0, "refresh", "Refresh tray", None, 12.2, false, hits, PanelClickAction::RefreshTray)?;
+    let restart_btn = r(refresh_btn.right() + act_gap, act_y, act_w, 38.0);
+    ctx.action_button(restart_btn, 12.0, "restart_alt", "Restart bar", None, 12.2, false, hits, PanelClickAction::RestartShell)?;
+    let exit_btn = r(restart_btn.right() + act_gap, act_y, act_w, 38.0);
+    ctx.action_button(exit_btn, 12.0, "close", "Exit bar", None, 12.2, true, hits, PanelClickAction::ExitShell)?;
+    y += bar_card.h + 14.0;
+
+    // 2. Interaction & Startup.
     let card1 = r(x, y, w, 244.0);
     ctx.card(card1, 18.0)?;
     let cy = ctx.card_header(x + 18.0, y + 16.0, w - 36.0, "tune", "Interaction & Startup", Some("Hover triggers, fullscreen behavior, and Windows launch"))?;
@@ -2038,7 +2065,7 @@ fn draw_page_about(
     y += ch * 2.0 + gap + 16.0;
 
     // 3. Keyboard Shortcuts card.
-    let sc_card = r(x, y, w, 166.0);
+    let sc_card = r(x, y, w, 202.0);
     ctx.card(sc_card, 18.0)?;
     let mut sy = ctx.card_header(x + 18.0, y + 14.0, w - 36.0, "terminal", "Keyboard Shortcuts", None)?;
     let hk = &snap.config.hotkeys;
@@ -2046,6 +2073,7 @@ fn draw_page_about(
         ("Dashboard", hk.dashboard.trim()),
         ("Notifications", hk.notifications.trim()),
         ("Session Drawer", hk.session.trim()),
+        ("Toggle Bar", hk.toggle_bar.trim()),
     ];
     for (i, (label, raw_keys)) in bindings.into_iter().enumerate() {
         let disabled = raw_keys.is_empty();
@@ -2217,7 +2245,20 @@ mod tests {
                     encoder.Commit()?;
                 }
 
-                if sec == 0 || sec == 1 || sec == 2 || sec == 3 || sec == 4 {
+                if sec == 5 {
+                    for expected in [
+                        PanelClickAction::ToggleBar,
+                        PanelClickAction::RefreshTray,
+                        PanelClickAction::RestartShell,
+                        PanelClickAction::ExitShell,
+                    ] {
+                        assert!(
+                            hits.iter().any(|h| h.action == expected),
+                            "Behavior page missing hit {expected:?}"
+                        );
+                    }
+                }
+                if sec == 0 || sec == 1 || sec == 2 || sec == 3 || sec == 4 || sec == 5 {
                     assert!(state.max_scroll_px > 1.0, "expected section {sec} to be scrollable, got {}", state.max_scroll_px);
                     // Re-render scrolled down and verify clamping & bounded hit regions.
                     state.scroll_px = 9999.0;
