@@ -4019,15 +4019,15 @@ fn wait_for_frame() {
     use std::sync::OnceLock;
     use windows::Win32::Foundation::HANDLE;
     use windows::Win32::Graphics::Dwm::DwmFlush;
-    use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
+    use windows::Win32::System::LibraryLoader::{
+        GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32,
+    };
     use windows::core::{s, w};
 
     type WaitFn = unsafe extern "system" fn(u32, *const HANDLE, u32) -> u32;
     static WAIT_FN: OnceLock<Option<WaitFn>> = OnceLock::new();
     let func = *WAIT_FN.get_or_init(|| unsafe {
-        let module = GetModuleHandleW(w!("dcomp.dll"))
-            .or_else(|_| LoadLibraryW(w!("dcomp.dll")))
-            .ok()?;
+        let module = LoadLibraryExW(w!("dcomp.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32).ok()?;
         let proc = GetProcAddress(module, s!("DCompositionWaitForCompositorClock"))?;
         Some(std::mem::transmute::<unsafe extern "system" fn() -> isize, WaitFn>(proc))
     });
