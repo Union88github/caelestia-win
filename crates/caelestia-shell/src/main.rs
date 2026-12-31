@@ -4029,7 +4029,7 @@ fn wait_for_frame() {
             .or_else(|_| LoadLibraryW(w!("dcomp.dll")))
             .ok()?;
         let proc = GetProcAddress(module, s!("DCompositionWaitForCompositorClock"))?;
-        Some(std::mem::transmute::<_, WaitFn>(proc))
+        Some(std::mem::transmute::<unsafe extern "system" fn() -> isize, WaitFn>(proc))
     });
 
     if let Some(wait) = func {
